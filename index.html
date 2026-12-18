@@ -1,0 +1,108 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Экран 2K 60 — трансляция экрана другу</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+<main class="wrap">
+  <header class="hero">
+    <span class="badge">WebRTC · без сервера</span>
+    <h1>Трансляция экрана <span class="accent">2K · 60 кадров/с</span></h1>
+    <p class="lead">Вы показываете свой экран. Друг смотрит его в браузере и выбирает качество. Коды передаются вручную, например через мессенджер.</p>
+  </header>
+
+  <nav class="tabs" role="tablist" aria-label="Роль">
+    <button class="tab active" data-role="sender" type="button">Я транслирую</button>
+    <button class="tab" data-role="viewer" type="button">Я смотрю</button>
+  </nav>
+
+  <!-- Я транслирую -->
+  <section id="panel-sender" class="panel active">
+    <ol class="steps">
+      <li class="card">
+        <div class="step-head"><span class="num">1</span><h2>Запустите трансляцию</h2></div>
+        <p class="hint">Браузер спросит, какой экран показать. Выберите экран или окно и разрешите захват. Звук не передаётся.</p>
+        <button id="btnStart" class="btn primary" type="button">Начать трансляцию</button>
+        <div id="senderPreviewWrap" class="preview-wrap" hidden>
+          <video id="senderPreview" muted autoplay playsinline></video>
+        </div>
+        <p id="captureInfo" class="meta" hidden></p>
+      </li>
+
+      <li class="card">
+        <div class="step-head"><span class="num">2</span><h2>Отправьте код-приглашение</h2></div>
+        <p class="hint">Скопируйте код и отправьте другу. Друг вставит его на вкладке «Я смотрю».</p>
+        <textarea id="senderOffer" class="code" readonly spellcheck="false" rows="5" placeholder="Код появится здесь после начала трансляции"></textarea>
+        <button id="btnCopyOffer" class="btn" type="button" disabled>Скопировать код</button>
+      </li>
+
+      <li class="card">
+        <div class="step-head"><span class="num">3</span><h2>Вставьте ответ друга</h2></div>
+        <p class="hint">Друг пришлёт ответный код. Вставьте его сюда и нажмите «Подключить».</p>
+        <textarea id="senderAnswer" class="code" spellcheck="false" rows="5" placeholder="Вставьте сюда ответный код друга (начинается с v=0)"></textarea>
+        <button id="btnConnect" class="btn primary" type="button" disabled>Подключить</button>
+      </li>
+    </ol>
+
+    <div class="statusbar">
+      <span id="senderStatus" class="status" data-kind="idle">Ожидание</span>
+      <span id="senderQuality" class="pill" hidden>Качество: 2K</span>
+    </div>
+  </section>
+
+  <!-- Я смотрю -->
+  <section id="panel-viewer" class="panel">
+    <ol class="steps">
+      <li class="card">
+        <div class="step-head"><span class="num">1</span><h2>Вставьте код-приглашение</h2></div>
+        <p class="hint">Вставьте код, который прислал друг, и нажмите «Создать ответ».</p>
+        <textarea id="viewerOffer" class="code" spellcheck="false" rows="5" placeholder="Вставьте сюда код-приглашение (начинается с v=0)"></textarea>
+        <button id="btnAnswer" class="btn primary" type="button">Создать ответ</button>
+      </li>
+
+      <li class="card">
+        <div class="step-head"><span class="num">2</span><h2>Отправьте ответ другу</h2></div>
+        <p class="hint">Скопируйте ответный код и отправьте другу. После этого ждите поток.</p>
+        <textarea id="viewerAnswer" class="code" readonly spellcheck="false" rows="5" placeholder="Ответ появится здесь"></textarea>
+        <button id="btnCopyAnswer" class="btn" type="button" disabled>Скопировать ответ</button>
+      </li>
+
+      <li class="card">
+        <div class="step-head"><span class="num">3</span><h2>Смотрите</h2></div>
+        <div class="screen">
+          <video id="remoteVideo" autoplay playsinline></video>
+          <div id="screenPlaceholder" class="placeholder">Здесь появится экран друга</div>
+        </div>
+
+        <div class="quality" role="group" aria-label="Качество">
+          <span class="quality-label">Качество</span>
+          <div class="quality-btns" id="qualityBtns">
+            <button class="qbtn active" data-height="1440" type="button" disabled>2K</button>
+            <button class="qbtn" data-height="1080" type="button" disabled>1080p</button>
+            <button class="qbtn" data-height="720" type="button" disabled>720p</button>
+            <button class="qbtn" data-height="480" type="button" disabled>480p</button>
+            <button class="qbtn" data-height="360" type="button" disabled>360p</button>
+            <button class="qbtn" data-height="144" type="button" disabled>144p</button>
+          </div>
+          <p id="qualityNote" class="meta"></p>
+        </div>
+
+        <p id="viewerStats" class="meta"></p>
+      </li>
+    </ol>
+
+    <div class="statusbar">
+      <span id="viewerStatus" class="status" data-kind="idle">Ожидание</span>
+    </div>
+  </section>
+
+  <footer class="foot">
+    <p>Код должен начинаться с <code>v=0</code> и быть вставлен целиком. Коды большие — это нормально. В некоторых строгих сетях прямое соединение может не пройти.</p>
+  </footer>
+</main>
+<script src="app.js"></script>
+</body>
+</html>
