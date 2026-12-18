@@ -386,37 +386,79 @@ function setDiag(id, text) {
 }
 
 /* Берём микрофон с хорошими настройками. Если браузер не принял
-   какие-то параметры, пробуем упрощённый набор. При ошибке вернём null. */
+   какие-то параметры, пробуем упрощённый набор. При ошибке вернём null.
+
+   Важно: getUserMedia не отменяется. Если мы перестали ждать по
+   таймауту, а поток пришёл позже, его дорожки надо сразу остановить,
+   иначе микрофон останется включённым (индикатор в браузере горит,
+   батарея садится). Параллельные запросы тоже не запускаем: один
+   запрос — один ответ. */
+let micRequest = null;
+
+function stopStreamTracks(stream) {
+  if (!stream) return;
+  try {
+    stream.getTracks().forEach((t) => { try { t.stop(); } catch { /* уже */ } });
+  } catch { /* не поток */ }
+}
+
 async function getMicStream() {
   if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) return null;
-  const attempts = [
-    { audio: MIC_AUDIO, video: false },
-    { audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true }, video: false },
-    { audio: true, video: false },
-  ];
-  for (const constraints of attempts) {
-    try {
-      // На iOS запрос может висеть, если окно разрешения закрыли или
-      // система не ответила. Ограничиваем ожидание, чтобы кнопка не залипла.
-      const stream = await Promise.race([
-        navigator.mediaDevices.getUserMedia(constraints),
-        new Promise((_, rej) => setTimeout(() => rej(new Error('mic-timeout')), 20000)),
-      ]);
-      const track = stream.getAudioTracks()[0];
-      if (track) {
-        try { track.contentHint = 'speech'; } catch { /* необязательно */ }
-        return stream;
+  // Уже спрашиваем — возвращаем тот же промис, второй запрос не нужен.
+  if (micRequest) return micRequest;
+
+  const run = (async () => {
+    const attempts = [
+      { audio: MIC_AUDIO, video: false },
+      { audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true }, video: false },
+      { audio: true, video: false },
+    ];
+    for (const constraints of attempts) {
+      let timer = null;
+      let timedOut = false;
+      try {
+        // На iOS запрос может висеть, если окно разрешения закрыли или
+        // система не ответила. Ограничиваем ожидание, чтобы кнопка не залипла.
+        const pending = navigator.mediaDevices.getUserMedia(constraints);
+        const timeout = new Promise((_, rej) => {
+          timer = setTimeout(() => { timedOut = true; rej(new Error('mic-timeout')); }, 20000);
+        });
+        let stream;
+        try {
+          stream = await Promise.race([pending, timeout]);
+        } catch (raceErr) {
+          // Поток мог прийти уже после таймаута — гасим его, чтобы не
+          // оставить микрофон включённым.
+          if (timedOut) {
+            pending.then((late) => stopStreamTracks(late)).catch(() => {});
+          }
+          throw raceErr;
+        } finally {
+          if (timer) clearTimeout(timer);
+        }
+        const track = stream.getAudioTracks()[0];
+        if (track) {
+          try { track.contentHint = 'speech'; } catch { /* необязательно */ }
+          return stream;
+        }
+        stopStreamTracks(stream);
+      } catch (err) {
+        // Запрет доступа или отсутствие микрофона: заново не спрашиваем.
+        if (err && (err.name === 'NotAllowedError' || err.name === 'SecurityError' || err.name === 'NotFoundError')) {
+          return null;
+        }
+        // Таймаут или другая ошибка: пробуем следующий набор настроек.
       }
-      stream.getTracks().forEach((t) => { try { t.stop(); } catch { /* уже */ } });
-    } catch (err) {
-      // Запрет доступа или отсутствие микрофона: заново не спрашиваем.
-      if (err && (err.name === 'NotAllowedError' || err.name === 'SecurityError' || err.name === 'NotFoundError')) {
-        return null;
-      }
-      // Таймаут или другая ошибка: пробуем следующий набор настроек.
     }
+    return null;
+  })();
+
+  micRequest = run;
+  try {
+    return await run;
+  } finally {
+    if (micRequest === run) micRequest = null;
   }
-  return null;
 }
 
 /* Маленький индикатор уровня микрофона. По нему видно, слышит ли
@@ -606,29 +648,58 @@ async function probeIce() {
   }
 }
 
-/* SDP с кандидатами. Если браузер не положил их в localDescription,
-   дописываем собранные из событий в первую m-секцию: при BUNDLE все
-   адреса идут на одном транспорте. В конце списка ставим
-   a=end-of-candidates — так браузер понимает, что адресов больше не
-   будет, и не ждёт их (Safari и часть сборок Chromium это любят). */
+/* SDP с кандидатами. Берём и то, что браузер уже положил в
+   localDescription, и то, что пришло событиями icecandidate: раньше
+   при наличии хотя бы одного кандидата в SDP остальные терялись.
+   Дубли убираем по строке кандидата, в конец списка ставим
+   a=end-of-candidates. */
 function sdpWithCandidates(sdp, lines) {
-  if (!lines || lines.length === 0) return sdp;
-  if (/^a=candidate:/m.test(sdp)) return sdp;
+  const extra = (lines || []).filter((c) => typeof c === 'string' && c.trim());
   const arr = sdp.split('\n');
-  let insertAt = arr.length;
-  for (let i = 0; i < arr.length; i++) {
-    if (arr[i].startsWith('m=')) {
-      insertAt = arr.length;
-      for (let j = i + 1; j < arr.length; j++) {
-        if (arr[j].startsWith('m=')) { insertAt = j; break; }
+  // Что уже есть в SDP.
+  const seen = new Set();
+  for (const l of arr) {
+    if (l.startsWith('a=candidate:')) seen.add(l.slice(2).trim());
+  }
+  const toAdd = [];
+  for (const c of extra) {
+    const key = c.trim();
+    if (!seen.has(key)) { seen.add(key); toAdd.push('a=' + key); }
+  }
+  // Если в SDP кандидатов нет, а из событий пришли — вставляем их в
+  // первую m-секцию (при BUNDLE все адреса на одном транспорте).
+  const hasInSdp = /^a=candidate:/m.test(sdp);
+  let out = arr;
+  if (toAdd.length > 0) {
+    if (hasInSdp) {
+      // Дописываем после последнего кандидата в первой m-секции.
+      let lastCand = -1;
+      for (let i = 0; i < arr.length; i++) {
+        if (arr[i].startsWith('a=candidate:')) lastCand = i;
+        if (lastCand >= 0 && arr[i].startsWith('m=') && i > lastCand) break;
       }
-      break;
+      out = [...arr.slice(0, lastCand + 1), ...toAdd, ...arr.slice(lastCand + 1)];
+    } else {
+      let insertAt = arr.length;
+      for (let i = 0; i < arr.length; i++) {
+        if (arr[i].startsWith('m=')) {
+          insertAt = arr.length;
+          for (let j = i + 1; j < arr.length; j++) {
+            if (arr[j].startsWith('m=')) { insertAt = j; break; }
+          }
+          break;
+        }
+      }
+      out = [...arr.slice(0, insertAt), ...toAdd, ...arr.slice(insertAt)];
     }
   }
-  const added = lines.map((c) => 'a=' + c);
-  if (!/^a=end-of-candidates/m.test(sdp)) added.push('a=end-of-candidates');
-  arr.splice(insertAt, 0, ...added);
-  return arr.join('\n');
+  // end-of-candidates — один раз, после последнего кандидата.
+  if (!out.some((l) => l.startsWith('a=end-of-candidates'))) {
+    let last = -1;
+    for (let i = 0; i < out.length; i++) if (out[i].startsWith('a=candidate:')) last = i;
+    if (last >= 0) out = [...out.slice(0, last + 1), 'a=end-of-candidates', ...out.slice(last + 1)];
+  }
+  return out.join('\n');
 }
 
 async function copyText(text, button) {
@@ -809,6 +880,7 @@ const S = {
   qualityPending: null,
   connecting: false,
   connectTimer: null,
+  starting: false,
 };
 
 /* Следим за отдачей. Если пакеты теряются, снижаем качество на одну
@@ -994,36 +1066,56 @@ function wireSenderDc(dc) {
     // Зритель сам пришлёт выбранное качество сразу после открытия канала.
   };
   dc.onmessage = (ev) => {
-    let msg;
-    try { msg = JSON.parse(ev.data); } catch { return; }
-    if (msg && msg.type === 'quality' && typeof msg.height === 'number') {
-      applySenderQuality(msg.height);
+    const msg = parseControlMessage(ev.data);
+    if (!msg) return;
+    if (msg.type === 'quality' && typeof msg.height === 'number') {
+      // Принимаем только известные профили: неизвестное число не должно
+      // превращаться в 2K.
+      const q = QUALITIES.find((x) => x.height === msg.height);
+      if (q) applySenderQuality(q.height);
     }
   };
 }
 
+/* Разбор управляющего сообщения из DataChannel. Всё, что пришло не
+   по схеме, отбрасываем: размер, тип, лишние поля. */
+function parseControlMessage(data) {
+  if (typeof data !== 'string' || data.length > 4096) return null;
+  let msg;
+  try { msg = JSON.parse(data); } catch { return null; }
+  if (!msg || typeof msg !== 'object' || typeof msg.type !== 'string') return null;
+  if (msg.type === 'quality') {
+    if (typeof msg.height !== 'number' || !isFinite(msg.height)) return null;
+    return { type: 'quality', height: msg.height };
+  }
+  if (msg.type === 'quality-applied' || msg.type === 'quality-failed') {
+    return { type: msg.type, height: Number(msg.height) || 0, label: String(msg.label || '') };
+  }
+  if (msg.type === 'stream-ended') return { type: 'stream-ended' };
+  return null;
+}
+
 /* Safari (и часть сборок на старом Chromium) отвергает setParameters
    целиком, если в объекте есть хоть одно непонятное поле. Поэтому
-   применяем настройки по одной: сначала главное, потом остальное. */
+   применяем настройки по одной и запоминаем, что именно применилось:
+   частичный успех (битрейт принят, масштаб нет) — не полный профиль. */
 async function setSenderParams(sender, wanted) {
-  if (!sender || typeof sender.setParameters !== 'function') return false;
-  const steps = [
-    (p) => { p.encodings[0].maxBitrate = wanted.bitrate; },
-    (p) => { p.encodings[0].maxFramerate = wanted.fps; },
-    (p) => { p.encodings[0].scaleResolutionDownBy = wanted.scale; },
-    (p) => { p.degradationPreference = 'maintain-resolution'; },
-  ];
-  let applied = false;
-  for (const step of steps) {
+  const result = { bitrate: false, fps: false, scale: false, degradation: false };
+  if (!sender || typeof sender.setParameters !== 'function') return result;
+  const setOne = async (key, mutate) => {
     try {
       const params = sender.getParameters();
       if (!params.encodings || params.encodings.length === 0) params.encodings = [{}];
-      step(params);
+      mutate(params);
       await sender.setParameters(params);
-      applied = true;
-    } catch { /* это поле браузер не принимает — идём дальше */ }
-  }
-  return applied;
+      result[key] = true;
+    } catch { /* это поле браузер не принимает */ }
+  };
+  if (wanted.bitrate) await setOne('bitrate', (p) => { p.encodings[0].maxBitrate = wanted.bitrate; });
+  if (wanted.fps) await setOne('fps', (p) => { p.encodings[0].maxFramerate = wanted.fps; });
+  if (wanted.scale) await setOne('scale', (p) => { p.encodings[0].scaleResolutionDownBy = wanted.scale; });
+  if (wanted.degradation) await setOne('degradation', (p) => { p.degradationPreference = wanted.degradation; });
+  return result;
 }
 
 /* Начальные параметры кодирования видео: сразу задаём потолок скорости
@@ -1031,7 +1123,7 @@ async function setSenderParams(sender, wanted) {
 async function applyInitialVideoParams() {
   if (!S.videoSender) return;
   const q = QUALITIES[0];
-  await setSenderParams(S.videoSender, { bitrate: q.bitrate, fps: q.fps });
+  await setSenderParams(S.videoSender, { bitrate: q.bitrate, fps: q.fps, degradation: 'maintain-resolution' });
 }
 
 /* Меняем качество на отправителе: уменьшаем картинку и битрейт.
@@ -1072,8 +1164,13 @@ async function applySenderQualityNow(targetHeight) {
   };
 
   // Экран: при нехватке скорости лучше сбросить кадры, чем мыло в тексте.
-  const ok = await setSenderParams(S.videoSender, { bitrate: q.bitrate, fps: q.fps, scale });
-  if (ok) {
+  const r = await setSenderParams(S.videoSender, {
+    bitrate: q.bitrate, fps: q.fps, scale, degradation: 'maintain-resolution',
+  });
+  // Профиль применён, только если приняты и битрейт, и масштаб.
+  // Если масштаб не принят, но битрейт да — картинка останется крупной,
+  // и честнее ограничить сам захват.
+  if (r.bitrate && r.scale) {
     reportOk();
     return;
   }
@@ -1084,7 +1181,7 @@ async function applySenderQualityNow(targetHeight) {
     await S.track.applyConstraints({
       width: { max: Math.max(2, Math.round(S.baseWidth * ratio)) },
       height: { max: q.height },
-      frameRate: { ideal: 60 },
+      frameRate: { ideal: q.fps },
     });
     reportOk();
   } catch {
@@ -1100,8 +1197,25 @@ async function startBroadcast() {
     setStatus(statusEl, 'Этот браузер не умеет показывать экран. На телефоне показывать экран нельзя. На компьютере откройте сайт в Chrome, Edge, Firefox или Safari.', 'error');
     return;
   }
-
+  // Защита от двойного запуска: пока идёт захват, второй клик ничего не делает.
+  if (S.starting) return;
+  S.starting = true;
   btn.disabled = true;
+  try {
+    await startBroadcastNow(btn, statusEl);
+  } catch (err) {
+    // Любая неожиданная ошибка: гасим всё, что успели создать.
+    stopSenderSession(true);
+    setStatus(statusEl, 'Не удалось начать трансляцию: ' + (err && err.message ? err.message : String(err)), 'error');
+  } finally {
+    S.starting = false;
+    // Кнопка всегда возвращается в рабочее состояние: если трансляция
+    // идёт, она станет «Остановить», иначе — снова «Начать».
+    btn.disabled = false;
+  }
+}
+
+async function startBroadcastNow(btn, statusEl) {
   setStatus(statusEl, 'Запрашиваем доступ к экрану…', 'work');
 
   // Разные браузеры (Яндекс, Opera, старые Chromium) по-разному принимают
@@ -1140,7 +1254,6 @@ async function startBroadcast() {
     }
   }
   if (!stream) {
-    btn.disabled = false;
     const name = lastErr && lastErr.name ? lastErr.name : '';
     if (name === 'NotAllowedError' || name === 'AbortError') {
       setStatus(statusEl, 'Вы не выбрали экран. Нажмите «Начать трансляцию» и выберите экран снова.', 'idle');
@@ -1277,8 +1390,8 @@ async function startBroadcast() {
         ? 'Браузер собрал ' + probe.host + ' локальных адресов, но ни одного через STUN. Значит, режется только STUN: выключите VPN и прокси, отключите «Защиту» и блокировщики в браузере, затем начните трансляцию заново.'
         : 'Браузер не собрал ни одного ICE-кандидата за ' + ice.ms + ' мс, даже локального. WebRTC в браузере заблокирован: проверьте настройки прокси (в Chrome и Яндекс.Браузере — «WebRTC: не использовать UDP» / политика WebRTCIPHandling), расширения-блокировщики и «Защиту» в Яндекс.Браузере. Затем перезагрузите страницу.');
     } else if (ice.timedOut) {
-      setStatus(statusEl, 'Код готов, но сбор адресов занял больше 6 секунд. Часть сетей может не ответить.', 'work');
-      setDiag('senderDiag', 'STUN-серверы не ответили полностью за 6 секунд: ' + ice.ms + ' мс. Код всё равно рабочий, но если друг не подключается, проверьте VPN и блокировщик рекламы.');
+      setStatus(statusEl, 'Код готов, но сбор адресов занял больше 12 секунд. Часть сетей может не ответить.', 'work');
+      setDiag('senderDiag', 'STUN-серверы не ответили полностью за 12 секунд: ' + ice.ms + ' мс. Код всё равно рабочий, но если друг не подключается, проверьте VPN и блокировщик рекламы.');
     } else {
       setStatus(statusEl, 'Код готов. Отправьте его другу и вставьте его ответ ниже.', 'ok');
     }
@@ -1287,8 +1400,6 @@ async function startBroadcast() {
     stopSenderSession(true);
     setStatus(statusEl, 'Не удалось создать код: ' + (err && err.message ? err.message : String(err)), 'error');
   }
-
-  btn.disabled = false;
 }
 
 $('btnStart').addEventListener('click', () => {
@@ -1319,6 +1430,10 @@ $('btnConnect').addEventListener('click', async () => {
     await connectSenderAnswer(statusEl);
   } finally {
     S.connecting = false;
+    // Кнопка снова активна, если ответ ещё не принят: можно исправить
+    // код и попробовать снова, перезагружать страницу не нужно.
+    const accepted = S.pc && S.pc.signalingState !== 'have-local-offer';
+    $('btnConnect').disabled = !!accepted;
   }
 });
 
@@ -1355,6 +1470,8 @@ async function connectSenderAnswer(statusEl) {
     const info = explainSdpError(err);
     setStatus(statusEl, info.status, 'error');
     setDiag('senderDiag', info.diag);
+    // Ответ не принят — кнопка должна снова работать.
+    $('btnConnect').disabled = false;
   }
 }
 
@@ -1519,8 +1636,7 @@ function wireViewerDc(dc) {
     sendViewerQuality(V.selectedHeight);
   };
   dc.onmessage = (ev) => {
-    let msg;
-    try { msg = JSON.parse(ev.data); } catch { return; }
+    const msg = parseControlMessage(ev.data);
     if (!msg) return;
     if (msg.type === 'quality-applied') {
       V.selectedHeight = msg.height;
