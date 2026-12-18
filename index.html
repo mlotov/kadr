@@ -169,6 +169,31 @@
     </div>
   </section>
 
+  <section class="card net-card">
+    <details id="netDetails">
+      <summary class="net-summary">Сеть: TURN-сервер для строгих сетей</summary>
+      <p class="hint">По умолчанию сайт работает без сервера: только STUN и прямое соединение. Если сеть не пускает прямое соединение (мобильный оператор с CGNAT, корпоративный файрвол, блокировка UDP), укажите свой TURN-сервер. Данные хранятся только в этом браузере и в код не попадают.</p>
+      <label class="slider">
+        <span class="slider-head"><span>TURN URL (например, turn:ваш-сервер:3478 или turns:ваш-сервер:443)</span></span>
+        <input id="turnUrl" class="text-input" type="text" spellcheck="false" placeholder="turn:example.com:3478" aria-label="TURN URL">
+      </label>
+      <label class="slider">
+        <span class="slider-head"><span>Логин</span></span>
+        <input id="turnUser" class="text-input" type="text" spellcheck="false" placeholder="username" aria-label="TURN логин">
+      </label>
+      <label class="slider">
+        <span class="slider-head"><span>Пароль</span></span>
+        <input id="turnPass" class="text-input" type="password" spellcheck="false" placeholder="credential" aria-label="TURN пароль">
+      </label>
+      <div class="row">
+        <button id="btnTurnSave" class="btn" type="button">Сохранить TURN</button>
+        <button id="btnTurnClear" class="btn" type="button">Убрать TURN</button>
+        <label class="turn-force"><input id="turnForce" type="checkbox"> Только TURN (диагностика)</label>
+      </div>
+      <p id="turnNote" class="meta">TURN не задан. Работает прямое соединение.</p>
+    </details>
+  </section>
+
   <footer class="foot">
     <p>Видео и голос идут напрямую между браузерами, без сервера. Задержка обычно 0,1–0,5 секунды. Если картинка или звук отстают, выберите качество ниже. Код короткий, начинается с <code>SS6.</code> и должен быть вставлен целиком. Старые коды <code>SS1:</code>–<code>SS5:</code> и длинные с <code>v=0</code> тоже подходят. В некоторых строгих сетях прямое соединение может не пройти.</p>
     <p>Смотреть можно с компьютера и с телефона: Chrome, Edge, Firefox, Safari. Показывать экран можно только с компьютера. Если не слышно голоса, включите звук на устройстве и проверьте кнопку «Микрофон» и ползунок громкости.</p>

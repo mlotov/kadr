@@ -17,22 +17,67 @@ const QUALITIES = [
    браузерам найти друг друга. Видео идёт напрямую.
    Серверов несколько: если один недоступен (например, его блокирует
    провайдер или VPN), сработают остальные. */
-const RTC_CONFIG = {
-  iceServers: [
-    { urls: 'stun:stun.cloudflare.com:3478' },
-    { urls: 'stun:stun.l.google.com:19302' },
-    { urls: 'stun:stun1.l.google.com:19302' },
-    { urls: 'stun:stun2.l.google.com:19302' },
-    { urls: 'stun:global.stun.twilio.com:3478' },
-  ],
-  // Один транспорт на всё соединение: меньше служебных пакетов и портов.
-  bundlePolicy: 'max-bundle',
-  rtcpMuxPolicy: 'require',
-  // iceCandidatePoolSize не задаём: в старом Chromium (Яндекс.Браузер,
-  // старые Opera) пул кандидатов даёт iceGatheringState === 'complete'
-  // сразу, а адреса в SDP ещё не попали. Код уходит без кандидатов,
-  // и соединение висит вечно.
-};
+/* STUN-серверы по умолчанию. TURN сюда не входит: постоянные логины
+   и пароли в публичном репозитории держать нельзя. Если пользователь
+   хочет TURN (для строгих сетей, CGNAT, блокировки UDP), он вводит
+   свои данные в разделе «Сеть» — они хранятся только в его браузере
+   (localStorage) и в код не попадают. */
+const DEFAULT_STUN = [
+  { urls: 'stun:stun.cloudflare.com:3478' },
+  { urls: 'stun:stun.l.google.com:19302' },
+  { urls: 'stun:stun1.l.google.com:19302' },
+  { urls: 'stun:stun2.l.google.com:19302' },
+  { urls: 'stun:global.stun.twilio.com:3478' },
+];
+
+const TURN_KEY = 'ss-turn-config';
+
+/* Пользовательские TURN-серверы из localStorage. Формат: массив
+   { urls, username, credential }. Пустой массив — только STUN. */
+function loadTurnServers() {
+  try {
+    const raw = localStorage.getItem(TURN_KEY);
+    if (!raw) return [];
+    const arr = JSON.parse(raw);
+    if (!Array.isArray(arr)) return [];
+    return arr.filter((x) => x && typeof x.urls === 'string' && x.urls.trim())
+      .map((x) => ({
+        urls: x.urls.trim(),
+        ...(x.username ? { username: String(x.username) } : {}),
+        ...(x.credential ? { credential: String(x.credential) } : {}),
+      }));
+  } catch {
+    return [];
+  }
+}
+
+function saveTurnServers(list) {
+  try {
+    if (!list || list.length === 0) localStorage.removeItem(TURN_KEY);
+    else localStorage.setItem(TURN_KEY, JSON.stringify(list));
+  } catch { /* закрыто */ }
+}
+
+/* Итоговый RTC_CONFIG: STUN + пользовательские TURN. */
+function buildRtcConfig(forceTurn) {
+  const turn = loadTurnServers();
+  const iceServers = [...DEFAULT_STUN, ...turn];
+  const cfg = {
+    iceServers,
+    // Один транспорт на всё соединение: меньше служебных пакетов и портов.
+    bundlePolicy: 'max-bundle',
+    rtcpMuxPolicy: 'require',
+    // iceCandidatePoolSize не задаём: в старом Chromium (Яндекс.Браузер,
+    // старые Opera) пул кандидатов даёт iceGatheringState === 'complete'
+    // сразу, а адреса в SDP ещё не попали. Код уходит без кандидатов,
+    // и соединение висит вечно.
+  };
+  // Принудительно только TURN (для диагностики): убираем STUN.
+  if (forceTurn && turn.length > 0) cfg.iceServers = turn;
+  return cfg;
+}
+
+const RTC_CONFIG = buildRtcConfig(false);
 
 /* Настройки микрофона: эхоподавление, шумоподавление, усиление голоса,
    один канал 48 кГц — так голос чище. */
@@ -942,6 +987,7 @@ const S = {
   lastQualitySwitch: 0,
   manualQuality: false,
   reconnectTimer: null,
+  forceTurn: false,
 };
 
 /* Следим за отдачей и адаптируем качество.
@@ -1481,7 +1527,7 @@ async function startBroadcastNow(btn, statusEl) {
     (micTrack ? 'Микрофон включён.' : 'Микрофон недоступен: друг вас не услышит.') +
     (screenAudioTrack ? ' Звук экрана передаётся.' : ' Звук экрана не передаётся.');
 
-  const pc = new RTCPeerConnection(RTC_CONFIG);
+  const pc = new RTCPeerConnection(buildRtcConfig(S.forceTurn));
   S.pc = pc;
   // Слушаем кандидатов сразу: события могут пройти до waitForIce.
   const iceCollector = createIceCollector(pc);
@@ -1766,6 +1812,7 @@ const V = {
   busy: false,
   connectTimer: null,
   sessionId: 0,
+  forceTurn: false,
 };
 
 function setQualityButtonsEnabled(enabled) {
@@ -2010,7 +2057,7 @@ async function createViewerAnswerNow(statusEl, micPromise) {
   V.micStream = micTrack ? micStream : null;
   V.micTrack = micTrack;
 
-  const pc = new RTCPeerConnection(RTC_CONFIG);
+  const pc = new RTCPeerConnection(buildRtcConfig(V.forceTurn));
   V.pc = pc;
   // Слушаем кандидатов сразу: события могут пройти до waitForIce.
   const iceCollector = createIceCollector(pc);
@@ -2144,6 +2191,58 @@ $('btnViewerMic').addEventListener('click', () => {
 $('btnCopyAnswer').addEventListener('click', () => {
   copyText($('viewerAnswer').value, $('btnCopyAnswer'));
 });
+
+/* ------------------------ Настройка TURN ------------------------ */
+function renderTurnUi() {
+  const list = loadTurnServers();
+  const note = $('turnNote');
+  if (!note) return;
+  if (list.length === 0) {
+    note.textContent = 'TURN не задан. Работает прямое соединение.';
+    return;
+  }
+  const urls = list.map((x) => x.urls).join(', ');
+  note.textContent = 'TURN задан: ' + urls + '. Если прямое соединение не выйдет, пойдёт через него.';
+  const first = list[0];
+  if (first) {
+    $('turnUrl').value = first.urls;
+    $('turnUser').value = first.username || '';
+    $('turnPass').value = first.credential || '';
+  }
+}
+
+$('btnTurnSave').addEventListener('click', () => {
+  const urls = $('turnUrl').value.trim();
+  if (!urls) {
+    $('turnNote').textContent = 'Введите адрес TURN-сервера, например turn:example.com:3478.';
+    return;
+  }
+  // Один сервер: URL, логин, пароль. Можно указать несколько адресов
+  // через запятую — они пойдут как один сервер с несколькими urls.
+  const entry = { urls };
+  const u = $('turnUser').value.trim();
+  const p = $('turnPass').value;
+  if (u) entry.username = u;
+  if (p) entry.credential = p;
+  saveTurnServers([entry]);
+  renderTurnUi();
+  $('turnNote').textContent = 'TURN сохранён в этом браузере. Начните трансляцию заново, чтобы он применился.';
+});
+
+$('btnTurnClear').addEventListener('click', () => {
+  saveTurnServers([]);
+  $('turnUrl').value = '';
+  $('turnUser').value = '';
+  $('turnPass').value = '';
+  renderTurnUi();
+});
+
+$('turnForce').addEventListener('change', () => {
+  S.forceTurn = $('turnForce').checked;
+  V.forceTurn = $('turnForce').checked;
+});
+
+renderTurnUi();
 
 $('latencyBtns').addEventListener('click', (ev) => {
   const btn = ev.target.closest('.qbtn');
