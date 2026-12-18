@@ -2,7 +2,7 @@
 <html lang="ru" data-theme="dark">
 <head>
   <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <title>Экран другу — 2K 60 кадров/с</title>
   <script>
     try {
@@ -25,6 +25,8 @@
     <button id="btnTheme" class="theme-toggle" type="button" title="Переключить оформление">Тёмная тема</button>
   </header>
 
+  <p id="unsupported" class="banner" role="alert" hidden></p>
+
   <section class="hero">
     <p class="eyebrow">Прямая трансляция · без сервера</p>
     <h1>Покажите экран.<br><em>Скажите голосом.</em></h1>
@@ -42,6 +44,7 @@
       <li class="card">
         <div class="step-head"><span class="step-no">01</span><h2>Запустите трансляцию</h2></div>
         <p class="hint">Браузер спросит, какой экран показать, и попросит доступ к микрофону. В окне выбора отметьте «Поделиться системным звуком», если хотите передавать звук экрана.</p>
+        <p id="captureHint" class="hint mobile-note" hidden></p>
         <div class="row">
           <button id="btnStart" class="btn primary" type="button">Начать трансляцию</button>
           <button id="btnSenderMic" class="btn" type="button" hidden disabled>Микрофон: включён</button>
@@ -50,6 +53,10 @@
           <video id="senderPreview" muted autoplay playsinline></video>
         </div>
         <p id="captureInfo" class="meta" hidden></p>
+        <div id="senderMicMeter" class="mic-meter" hidden>
+          <span class="mic-meter-bar"><i id="senderMicLevel"></i></span>
+          <span id="senderMicNote" class="meta"></span>
+        </div>
 
         <div class="mixer single">
           <label class="slider">
@@ -134,6 +141,10 @@
           <button id="btnViewerMic" class="btn" type="button" hidden disabled>Микрофон: включён</button>
           <span id="viewerAudioNote" class="meta">Микрофон включится вместе с ответом. Вы сможете выключить его кнопкой.</span>
         </div>
+        <div id="viewerMicMeter" class="mic-meter" hidden>
+          <span class="mic-meter-bar"><i id="viewerMicLevel"></i></span>
+          <span id="viewerMicNote" class="meta"></span>
+        </div>
 
         <p id="viewerStats" class="meta"></p>
       </li>
@@ -146,6 +157,7 @@
 
   <footer class="foot">
     <p>Видео и голос идут напрямую между браузерами, без сервера. Задержка обычно 0,1–0,5 секунды. Если картинка или звук отстают, выберите качество ниже. Код должен начинаться с <code>v=0</code> и быть вставлен целиком. В некоторых строгих сетях прямое соединение может не пройти.</p>
+    <p>Смотреть можно с компьютера и с телефона: Chrome, Edge, Firefox, Safari. Показывать экран можно только с компьютера. Если не слышно голоса, включите звук на устройстве и проверьте кнопку «Микрофон» и ползунок громкости.</p>
   </footer>
 </main>
 <script src="app.js"></script>

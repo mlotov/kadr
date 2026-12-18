@@ -28,9 +28,8 @@ const MIC_AUDIO = {
   echoCancellation: true,
   noiseSuppression: true,
   autoGainControl: true,
-  channelCount: 1,
-  sampleRate: 48000,
-  latency: { ideal: 0.01 },
+  channelCount: { ideal: 1 },
+  sampleRate: { ideal: 48000 },
 };
 
 const AUDIO_MAX_BITRATE = 128_000;
@@ -38,6 +37,29 @@ const AUDIO_MAX_BITRATE = 128_000;
 const $ = (id) => document.getElementById(id);
 
 /* --------------------------- Тема --------------------------- */
+function showBanner(text) {
+  const el = $('unsupported');
+  el.textContent = text;
+  el.hidden = false;
+}
+
+/* Проверяем браузер и телефон сразу при открытии страницы. */
+(function checkBrowser() {
+  const md = navigator.mediaDevices;
+  if (!window.RTCPeerConnection) {
+    showBanner('Этот браузер не умеет прямое соединение. Откройте сайт в Chrome, Edge, Firefox или Safari.');
+    return;
+  }
+  if (window.isSecureContext === false || !md || !md.getUserMedia) {
+    showBanner('Страница открыта без защищённого соединения (https). Голос и видео доступны только по https.');
+  }
+  if (!md || !md.getDisplayMedia) {
+    const hint = $('captureHint');
+    hint.hidden = false;
+    hint.textContent = 'Показывать экран можно только с компьютера: Chrome, Edge, Firefox или Safari. С телефона или планшета можно смотреть чужую трансляцию — откройте вкладку «Я смотрю».';
+  }
+})();
+
 const THEME_KEY = 'ss-theme';
 const themeBtn = $('btnTheme');
 
@@ -76,38 +98,108 @@ function getAudioCtx() {
   return audioCtx;
 }
 
-/* Плеер с усилителем: громкость можно поднять до 300%. */
+/* Плеер звука. Играем через тег <audio>: так звук надёжно работает
+   во всех браузерах, включая Safari и телефоны. Если громкость поднята
+   выше 100%, дополнительно включаем усилитель на Web Audio. */
+const players = [];
+
 function createPlayer(getVolume) {
-  let src = null;
-  let gain = null;
-  return {
-    play(stream) {
-      const ctx = getAudioCtx();
-      if (!ctx) return;
-      try {
-        if (src) { try { src.disconnect(); } catch { /* уже отключён */ } }
-        if (gain) { try { gain.disconnect(); } catch { /* уже отключён */ } }
-        src = ctx.createMediaStreamSource(stream);
-        gain = ctx.createGain();
-        gain.gain.value = getVolume();
-        src.connect(gain);
-        gain.connect(ctx.destination);
-      } catch {
-        src = null;
-        gain = null;
+  const el = document.createElement('audio');
+  el.autoplay = true;
+  el.setAttribute('playsinline', '');
+  el.preload = 'auto';
+  el.style.display = 'none';
+  document.body.appendChild(el);
+
+  let stream = null;
+  let ctx = null;
+  let srcNode = null;
+  let gainNode = null;
+  let boosted = false;
+
+  const target = () => {
+    const v = Number(getVolume());
+    if (!isFinite(v)) return 1;
+    return Math.max(0, Math.min(3, v));
+  };
+
+  function stopBoost() {
+    if (srcNode) { try { srcNode.disconnect(); } catch { /* уже */ } srcNode = null; }
+    if (gainNode) { try { gainNode.disconnect(); } catch { /* уже */ } gainNode = null; }
+    boosted = false;
+    el.muted = false;
+  }
+
+  function apply() {
+    if (!stream) return;
+    const v = target();
+    if (v > 1.001) {
+      if (!boosted) {
+        const c = getAudioCtx();
+        if (c && typeof c.createMediaStreamSource === 'function') {
+          try {
+            const s = c.createMediaStreamSource(stream);
+            const g = c.createGain();
+            s.connect(g);
+            g.connect(c.destination);
+            srcNode = s;
+            gainNode = g;
+            ctx = c;
+            boosted = true;
+            el.muted = true;
+          } catch {
+            stopBoost();
+          }
+        }
       }
+      if (boosted && gainNode && ctx) {
+        try { gainNode.gain.setTargetAtTime(v, ctx.currentTime, 0.02); } catch { gainNode.gain.value = v; }
+        return;
+      }
+      el.volume = 1;
+      return;
+    }
+    if (boosted) stopBoost();
+    el.volume = Math.max(0, Math.min(1, v));
+  }
+
+  const player = {
+    play(newStream) {
+      stopBoost();
+      stream = newStream;
+      el.srcObject = newStream;
+      apply();
+      const p = el.play();
+      if (p && p.catch) p.catch(() => { /* ждём касания или клика */ });
     },
-    update() {
-      if (gain && audioCtx) {
-        try { gain.gain.setTargetAtTime(getVolume(), audioCtx.currentTime, 0.02); } catch { gain.gain.value = getVolume(); }
+    update() { apply(); },
+    unlock() {
+      if (!stream) return;
+      if (el.paused) {
+        const p = el.play();
+        if (p && p.catch) p.catch(() => {});
       }
+      if (ctx && ctx.state === 'suspended') ctx.resume().catch(() => {});
     },
     stop() {
-      if (src) { try { src.disconnect(); } catch { /* уже отключён */ } src = null; }
-      if (gain) { try { gain.disconnect(); } catch { /* уже отключён */ } gain = null; }
+      stopBoost();
+      stream = null;
+      el.srcObject = null;
+      try { el.pause(); } catch { /* уже */ }
     },
   };
+  players.push(player);
+  return player;
 }
+
+/* Телефон и Safari иногда не дают включить звук без касания.
+   Первое касание или нажатие клавиши показывает звук. */
+function unlockAudio() {
+  players.forEach((p) => p.unlock());
+  if (audioCtx && audioCtx.state === 'suspended') audioCtx.resume().catch(() => {});
+}
+document.addEventListener('pointerdown', unlockAudio, true);
+document.addEventListener('keydown', unlockAudio, true);
 
 /* Ползунок громкости. Запоминает значение в браузере. */
 function initVolumeSlider(inputId, outId, key, onChange) {
@@ -171,18 +263,92 @@ function setLowLatency(receiver, kind) {
    какие-то параметры, пробуем упрощённый набор. При ошибке вернём null. */
 async function getMicStream() {
   if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) return null;
-  try {
-    return await navigator.mediaDevices.getUserMedia({ audio: MIC_AUDIO, video: false });
-  } catch {
+  const attempts = [
+    { audio: MIC_AUDIO, video: false },
+    { audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true }, video: false },
+    { audio: true, video: false },
+  ];
+  for (const constraints of attempts) {
     try {
-      return await navigator.mediaDevices.getUserMedia({
-        audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
-        video: false,
-      });
-    } catch {
-      return null;
+      const stream = await navigator.mediaDevices.getUserMedia(constraints);
+      const track = stream.getAudioTracks()[0];
+      if (track) {
+        try { track.contentHint = 'speech'; } catch { /* необязательно */ }
+        return stream;
+      }
+      stream.getTracks().forEach((t) => { try { t.stop(); } catch { /* уже */ } });
+    } catch (err) {
+      // Запрет доступа или отсутствие микрофона: заново не спрашиваем.
+      if (err && (err.name === 'NotAllowedError' || err.name === 'SecurityError' || err.name === 'NotFoundError')) {
+        return null;
+      }
     }
   }
+  return null;
+}
+
+/* Маленький индикатор уровня микрофона. По нему видно, слышит ли
+   нас программа и не молчит ли микрофон. */
+function createMicMeter(stream, wrapEl, barEl, noteEl) {
+  const track = stream.getAudioTracks()[0] || null;
+  const label = (track && track.label) ? track.label : 'микрофон';
+  const idleText = 'Уровень микрофона: ' + label;
+  wrapEl.hidden = false;
+  noteEl.textContent = idleText;
+
+  let raf = 0;
+  let analyser = null;
+  let srcNode = null;
+  let lastLoud = performance.now();
+  let warned = false;
+
+  const ctx = getAudioCtx();
+  if (ctx && typeof ctx.createAnalyser === 'function') {
+    try {
+      srcNode = ctx.createMediaStreamSource(stream);
+      analyser = ctx.createAnalyser();
+      analyser.fftSize = 512;
+      srcNode.connect(analyser);
+    } catch {
+      analyser = null;
+    }
+  }
+
+  if (analyser && typeof analyser.getFloatTimeDomainData === 'function') {
+    const buf = new Float32Array(analyser.fftSize);
+    const tick = () => {
+      if (!analyser) return;
+      analyser.getFloatTimeDomainData(buf);
+      let sum = 0;
+      for (let i = 0; i < buf.length; i++) sum += buf[i] * buf[i];
+      const rms = Math.sqrt(sum / buf.length);
+      const pct = Math.min(100, Math.round(rms * 400));
+      barEl.style.width = pct + '%';
+      if (pct > 6) {
+        lastLoud = performance.now();
+        warned = false;
+        noteEl.textContent = idleText;
+      } else if (!warned && performance.now() - lastLoud > 6000) {
+        warned = true;
+        noteEl.textContent = 'Микрофон молчит. Проверьте, что он включён и не занят другой программой.';
+      }
+      raf = requestAnimationFrame(tick);
+    };
+    tick();
+  } else {
+    noteEl.textContent = idleText + '. Уровень в этом браузере не показывается.';
+  }
+
+  return {
+    stop() {
+      if (raf) cancelAnimationFrame(raf);
+      raf = 0;
+      analyser = null;
+      if (srcNode) { try { srcNode.disconnect(); } catch { /* уже */ } srcNode = null; }
+      barEl.style.width = '0%';
+      wrapEl.hidden = true;
+    },
+  };
 }
 
 /* Даём звуковой дорожке больше скорости: голос звучит чище. */
@@ -270,6 +436,7 @@ const S = {
   track: null,
   micStream: null,
   micTrack: null,
+  micMeter: null,
   videoSender: null,
   micTransceiver: null,
   screenAudioTransceiver: null,
@@ -298,6 +465,7 @@ function stopSenderSession(clearUi) {
   if (clearUi && S.micStream) {
     S.micStream.getTracks().forEach((t) => { try { t.stop(); } catch { /* уже остановлен */ } });
   }
+  if (S.micMeter) { S.micMeter.stop(); S.micMeter = null; }
   S.stream = null;
   S.track = null;
   S.micStream = null;
@@ -414,7 +582,7 @@ async function startBroadcast() {
   const statusEl = $('senderStatus');
 
   if (!navigator.mediaDevices || !navigator.mediaDevices.getDisplayMedia) {
-    setStatus(statusEl, 'Этот браузер не умеет захватывать экран. Откройте страницу в Chrome или Edge.', 'error');
+    setStatus(statusEl, 'Этот браузер не умеет показывать экран. На телефоне показывать экран нельзя. На компьютере откройте сайт в Chrome, Edge, Firefox или Safari.', 'error');
     return;
   }
 
@@ -429,11 +597,7 @@ async function startBroadcast() {
         height: { ideal: 1440 },
         frameRate: { ideal: 60, max: 60 },
       },
-      audio: {
-        echoCancellation: false,
-        noiseSuppression: false,
-        autoGainControl: false,
-      },
+      audio: true,
     });
   } catch (err) {
     btn.disabled = false;
@@ -480,6 +644,8 @@ async function startBroadcast() {
     micBtn.hidden = false;
     micBtn.disabled = false;
     micBtn.textContent = 'Микрофон: включён';
+    if (S.micMeter) S.micMeter.stop();
+    S.micMeter = createMicMeter(S.micStream, $('senderMicMeter'), $('senderMicLevel'), $('senderMicNote'));
   }
 
   $('captureInfo').textContent =
@@ -500,16 +666,25 @@ async function startBroadcast() {
   preferH264(pc);
 
   // Голос в обе стороны: сначала дорожка микрофона.
+  const canTransceive = typeof pc.addTransceiver === 'function';
   if (S.micTrack) {
-    S.micTransceiver = pc.addTransceiver(S.micTrack, { direction: 'sendrecv', streams: [S.micStream] });
-  } else {
+    if (canTransceive) {
+      S.micTransceiver = pc.addTransceiver(S.micTrack, { direction: 'sendrecv', streams: [S.micStream] });
+    } else {
+      try { pc.addTrack(S.micTrack, S.micStream); } catch { /* без голоса */ }
+    }
+  } else if (canTransceive) {
     try { S.micTransceiver = pc.addTransceiver('audio', { direction: 'recvonly' }); } catch { S.micTransceiver = null; }
   }
 
   // Вторая звуковая дорожка: звук экрана. Только в сторону друга.
   if (screenAudioTrack) {
-    S.screenAudioTransceiver = pc.addTransceiver(screenAudioTrack, { direction: 'sendonly', streams: [stream] });
-  } else {
+    if (canTransceive) {
+      S.screenAudioTransceiver = pc.addTransceiver(screenAudioTrack, { direction: 'sendonly', streams: [stream] });
+    } else {
+      try { pc.addTrack(screenAudioTrack, stream); } catch { /* без звука экрана */ }
+    }
+  } else if (canTransceive) {
     try { S.screenAudioTransceiver = pc.addTransceiver('audio', { direction: 'inactive' }); } catch { S.screenAudioTransceiver = null; }
   }
 
@@ -597,6 +772,7 @@ const V = {
   dc: null,
   micStream: null,
   micTrack: null,
+  micMeter: null,
   micTransceiver: null,
   selectedHeight: 1440,
   statsTimer: null,
@@ -646,6 +822,7 @@ function resetViewer() {
     V.micStream.getTracks().forEach((t) => { try { t.stop(); } catch { /* уже остановлен */ } });
     V.micStream = null;
   }
+  if (V.micMeter) { V.micMeter.stop(); V.micMeter = null; }
   V.micTrack = null;
   V.micTransceiver = null;
   const micBtn = $('btnViewerMic');
@@ -786,7 +963,9 @@ async function createViewerAnswer() {
         (t) => t.receiver && t.receiver.track && t.receiver.track.kind === 'audio'
       );
       const stream = new MediaStream([ev.track]);
-      if (audioTrs[0] === ev.transceiver) {
+      // Если браузер не сообщил дорожку, считаем её голосом.
+      const isVoice = ev.transceiver ? audioTrs[0] === ev.transceiver : true;
+      if (isVoice) {
         viewerVoicePlayer.play(stream);
       } else {
         viewerStreamPlayer.play(stream);
@@ -810,7 +989,7 @@ async function createViewerAnswer() {
       const audioTr = pc.getTransceivers().find(
         (t) => t.receiver && t.receiver.track && t.receiver.track.kind === 'audio'
       );
-      if (audioTr) {
+      if (audioTr && audioTr.sender) {
         try {
           await audioTr.sender.replaceTrack(micTrack);
           audioTr.direction = 'sendrecv';
@@ -835,6 +1014,7 @@ async function createViewerAnswer() {
       micBtn.disabled = false;
       micBtn.textContent = 'Микрофон: включён';
       $('viewerAudioNote').textContent = 'Ваш микрофон передаётся другу. Нажмите кнопку, чтобы выключить.';
+      V.micMeter = createMicMeter(V.micStream, $('viewerMicMeter'), $('viewerMicLevel'), $('viewerMicNote'));
     } else {
       $('viewerAudioNote').textContent = 'Микрофон недоступен: друг вас не услышит.';
     }
@@ -875,23 +1055,38 @@ const screenBox = $('screenBox');
 const btnFullscreen = $('btnFullscreen');
 
 function isFullscreen() {
-  return document.fullscreenElement === screenBox || document.webkitFullscreenElement === screenBox;
+  return document.fullscreenElement === screenBox ||
+    document.webkitFullscreenElement === screenBox ||
+    $('remoteVideo').webkitDisplayingFullscreen === true;
 }
 
 function enterFullscreen() {
+  const video = $('remoteVideo');
+  // На iPhone во весь экран умеет только само видео.
+  const videoFullscreen = () => {
+    try {
+      if (video && typeof video.webkitEnterFullscreen === 'function') video.webkitEnterFullscreen();
+    } catch { /* браузер не разрешил */ }
+  };
   try {
     if (screenBox.requestFullscreen) {
-      screenBox.requestFullscreen().catch(() => {});
+      screenBox.requestFullscreen().catch(videoFullscreen);
     } else if (screenBox.webkitRequestFullscreen) {
       screenBox.webkitRequestFullscreen();
+    } else {
+      videoFullscreen();
     }
-  } catch { /* браузер не разрешил */ }
+  } catch {
+    videoFullscreen();
+  }
 }
 
 function exitFullscreen() {
+  const video = $('remoteVideo');
   try {
     if (document.exitFullscreen) document.exitFullscreen().catch(() => {});
     else if (document.webkitExitFullscreen) document.webkitExitFullscreen();
+    else if (video && typeof video.webkitExitFullscreen === 'function') video.webkitExitFullscreen();
   } catch { /* уже вышли */ }
 }
 
@@ -903,6 +1098,8 @@ function onFullscreenChange() {
 
 document.addEventListener('fullscreenchange', onFullscreenChange);
 document.addEventListener('webkitfullscreenchange', onFullscreenChange);
+$('remoteVideo').addEventListener('webkitbeginfullscreen', onFullscreenChange);
+$('remoteVideo').addEventListener('webkitendfullscreen', onFullscreenChange);
 
 btnFullscreen.addEventListener('click', () => {
   if (isFullscreen()) exitFullscreen();

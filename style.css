@@ -622,12 +622,88 @@ input[type="range"]::-moz-range-thumb {
 
 [hidden] { display: none !important; }
 
+/* Предупреждение о браузере или адресе */
+.banner {
+  margin: 0 0 20px;
+  padding: 11px 14px;
+  border: 1px solid var(--err);
+  border-radius: 10px;
+  background: var(--panel-2);
+  color: var(--err);
+  font-size: 13.5px;
+  font-weight: 600;
+  line-height: 1.5;
+}
+
+/* Уровень микрофона */
+.mic-meter {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 10px;
+  margin-top: 10px;
+}
+
+.mic-meter .meta { margin: 0; }
+
+.mic-meter-bar {
+  flex: 0 0 110px;
+  height: 6px;
+  border-radius: 3px;
+  background: var(--line);
+  overflow: hidden;
+}
+
+.mic-meter-bar i {
+  display: block;
+  width: 0;
+  height: 100%;
+  border-radius: 3px;
+  background: var(--accent);
+  transition: width 0.08s linear;
+}
+
+.mobile-note { color: var(--accent); }
+
+/* Телефоны и планшеты */
 @media (max-width: 560px) {
-  .wrap { padding: 20px 14px 40px; }
-  .topbar { margin-bottom: 24px; }
-  .card { padding: 16px 14px 14px; }
-  .tabs { gap: 20px; }
-  .tab { flex: 1; }
-  .mixer { grid-template-columns: 1fr; }
+  .wrap {
+    padding: 18px max(14px, env(safe-area-inset-right)) calc(40px + env(safe-area-inset-bottom)) max(14px, env(safe-area-inset-left));
+  }
+
+  .topbar { margin-bottom: 22px; gap: 10px; }
+  .theme-toggle { min-height: 38px; padding: 8px 12px; }
+  .hero { margin-bottom: 22px; }
+  h1 { font-size: clamp(28px, 8vw, 38px); }
+  .lead { font-size: 14.5px; }
+
+  .tabs { gap: 0; }
+  .tab { flex: 1; padding: 12px 2px; text-align: center; }
+
+  .card { padding: 16px 14px 16px; }
+
+  /* Крупные кнопки и поля, чтобы удобно нажимать пальцем */
+  .btn { width: 100%; min-height: 44px; padding: 10px 16px; }
+  .qbtn { flex: 1 0 auto; min-width: 54px; padding: 10px 4px; }
+  .quality-btns { display: flex; width: 100%; }
+  .quality-label { flex-basis: 100%; }
+
+  .code { font-size: 16px; min-height: 120px; }
+
+  .screen { cursor: default; border-radius: 8px; }
+
+  .mixer { grid-template-columns: 1fr; gap: 14px; }
+  .mixer.single { grid-template-columns: 1fr; }
+
+  input[type="range"] { height: 34px; }
+  input[type="range"]::-webkit-slider-thumb { width: 22px; height: 22px; margin-top: -9px; }
+  input[type="range"]::-moz-range-thumb { width: 20px; height: 20px; }
+
+  .mic-meter-bar { flex-basis: 80px; }
   .pill { margin-left: 0; }
+  .foot { font-size: 12px; }
+}
+
+@media (hover: none) {
+  .screen { cursor: default; }
 }
