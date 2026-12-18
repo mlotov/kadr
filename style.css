@@ -665,6 +665,12 @@ input[type="range"]::-moz-range-thumb {
 
 .mobile-note { color: var(--accent); }
 
+.diag {
+  flex-basis: 100%;
+  margin: 0;
+  line-height: 1.5;
+}
+
 /* Телефоны и планшеты */
 @media (max-width: 560px) {
   .wrap {

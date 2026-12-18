@@ -14,11 +14,16 @@ const QUALITIES = [
 ];
 
 /* Публичные STUN-серверы. Своего сервера нет: они только помогают
-   браузерам найти друг друга. Видео идёт напрямую. */
+   браузерам найти друг друга. Видео идёт напрямую.
+   Серверов несколько: если один недоступен (например, его блокирует
+   провайдер или VPN), сработают остальные. */
 const RTC_CONFIG = {
   iceServers: [
+    { urls: 'stun:stun.cloudflare.com:3478' },
     { urls: 'stun:stun.l.google.com:19302' },
     { urls: 'stun:stun1.l.google.com:19302' },
+    { urls: 'stun:stun2.l.google.com:19302' },
+    { urls: 'stun:global.stun.twilio.com:3478' },
   ],
 };
 
@@ -251,12 +256,65 @@ function isSdp(text) {
   return text.startsWith('v=0');
 }
 
+/* Понятный текст для частых ошибок доступа к экрану и микрофону. */
+function explainCaptureError(err) {
+  const name = err && err.name ? err.name : '';
+  if (name === 'NotAllowedError' || name === 'AbortError') return 'Вы не выбрали экран или запретили доступ. Нажмите кнопку и попробуйте снова.';
+  if (name === 'NotFoundError') return 'Не найдено подходящее устройство для захвата.';
+  if (name === 'NotReadableError') return 'Устройство занято другой программой. Закройте её и попробуйте снова.';
+  if (name === 'OverconstrainedError') return 'Браузер не смог дать нужные параметры захвата.';
+  if (name === 'SecurityError') return 'Браузер запретил захват на этой странице.';
+  return 'Не удалось начать захват: ' + (err && err.message ? err.message : String(err));
+}
+
 /* Просим браузер не копить буфер. Для видео буфер нулевой.
    Для голоса оставляем маленький запас 20 мс, чтобы звук не трещал. */
 function setLowLatency(receiver, kind) {
   const delay = kind === 'audio' ? 0.02 : 0;
   try { receiver.playoutDelayHint = delay; } catch { /* не поддерживается */ }
   try { receiver.jitterBufferTarget = delay * 1000; } catch { /* не поддерживается */ }
+}
+
+/* Коротко пишем, как соединились браузеры. Это помогает понять,
+   почему связь не работает: например, если кругом только VPN или
+   блокировщик рекламы. */
+async function describeConnection(pc) {
+  try {
+    const stats = await pc.getStats();
+    const cands = new Map();
+    let pair = null;
+    stats.forEach((r) => {
+      if (r.type === 'local-candidate' || r.type === 'remote-candidate') cands.set(r.id, r);
+      if (r.type === 'candidate-pair' && r.state === 'succeeded') {
+        if (r.selected || r.nominated) pair = r;
+        else if (!pair) pair = r;
+      }
+    });
+    if (!pair) return '';
+    const lc = cands.get(pair.localCandidateId);
+    const rc = cands.get(pair.remoteCandidateId);
+    const types = {
+      host: 'прямая сеть',
+      srflx: 'через NAT',
+      prflx: 'прямая связь',
+      relay: 'через промежуточный сервер',
+    };
+    const parts = ['Связь: ' + (types[lc && lc.candidateType] || 'установлена')];
+    if (rc && rc.candidateType === 'relay') parts.push('через промежуточный сервер');
+    if (typeof pair.currentRoundTripTime === 'number') {
+      parts.push('отклик ' + Math.max(1, Math.round(pair.currentRoundTripTime * 1000)) + ' мс');
+    }
+    return parts.join(', ') + '.';
+  } catch {
+    return '';
+  }
+}
+
+function setDiag(id, text) {
+  const el = $(id);
+  if (!el) return;
+  el.textContent = text || '';
+  el.hidden = !text;
 }
 
 /* Берём микрофон с хорошими настройками. Если браузер не принял
@@ -364,7 +422,7 @@ async function tuneAudioSender(sender) {
 
 /* Ждём, пока браузер соберёт все сетевые адреса (кандидаты ICE).
    Тогда весь код помещается в одну строку для пересылки. */
-function waitForIce(pc, timeoutMs = 4000) {
+function waitForIce(pc, timeoutMs = 6000) {
   if (pc.iceGatheringState === 'complete') return Promise.resolve();
   return new Promise((resolve) => {
     let finished = false;
@@ -420,7 +478,10 @@ function preferH264(pc) {
     const h264 = all.filter((c) => c.mimeType.toLowerCase() === 'video/h264');
     if (h264.length === 0) return;
     const rtx = all.filter((c) => c.mimeType.toLowerCase() === 'video/rtx');
-    transceiver.setCodecPreferences([...h264, ...rtx]);
+    // Остальные кодеки оставляем в конце: если собеседник не умеет H.264,
+    // браузеры всё равно договорятся.
+    const rest = all.filter((c) => !h264.includes(c) && !rtx.includes(c));
+    transceiver.setCodecPreferences([...h264, ...rtx, ...rest]);
   } catch {
     /* Если браузер не принял настройку, останется обычный выбор кодека */
   }
@@ -476,6 +537,7 @@ function stopSenderSession(clearUi) {
 
   if (clearUi) {
     senderPlayer.stop();
+    setDiag('senderDiag', '');
     $('senderOffer').value = '';
     $('senderAnswer').value = '';
     $('btnCopyOffer').disabled = true;
@@ -505,12 +567,14 @@ function onSenderState(state) {
     setStatus(el, 'Друг подключён. Трансляция идёт.', 'ok');
     $('senderQuality').hidden = false;
     $('senderQuality').textContent = 'Качество: ' + S.qualityLabel;
+    if (S.pc) describeConnection(S.pc).then((t) => { if (S.pc) setDiag('senderDiag', t); });
   } else if (state === 'connecting') {
     setStatus(el, 'Подключаемся к другу…', 'work');
   } else if (state === 'disconnected') {
     setStatus(el, 'Связь пропала. Ждём восстановления…', 'work');
   } else if (state === 'failed') {
     setStatus(el, 'Соединение не установилось. Проверьте коды и попробуйте снова.', 'error');
+    setDiag('senderDiag', 'Часто мешают VPN, блокировщик рекламы или «Защита» в браузере. Выключите их и начните заново.');
   } else if (state === 'closed') {
     setStatus(el, 'Трансляция остановлена.', 'idle');
   }
@@ -589,27 +653,54 @@ async function startBroadcast() {
   btn.disabled = true;
   setStatus(statusEl, 'Запрашиваем доступ к экрану…', 'work');
 
-  let stream;
-  try {
-    stream = await navigator.mediaDevices.getDisplayMedia({
+  // Разные браузеры (Яндекс, Opera, старые Chromium) по-разному принимают
+  // настройки захвата. Пробуем от лучших к простым.
+  const captureAttempts = [
+    {
       video: {
         width: { ideal: 2560 },
         height: { ideal: 1440 },
         frameRate: { ideal: 60, max: 60 },
       },
       audio: true,
-    });
-  } catch (err) {
+    },
+    {
+      video: {
+        width: { ideal: 2560 },
+        height: { ideal: 1440 },
+        frameRate: { ideal: 60 },
+      },
+      audio: false,
+    },
+    { video: true, audio: false },
+  ];
+  let stream = null;
+  let lastErr = null;
+  for (const constraints of captureAttempts) {
+    try {
+      stream = await navigator.mediaDevices.getDisplayMedia(constraints);
+      break;
+    } catch (err) {
+      lastErr = err;
+      const name = err && err.name ? err.name : '';
+      // Пользователь сам отменил выбор — дальше не пробуем.
+      if (name === 'NotAllowedError' || name === 'AbortError' || name === 'SecurityError') break;
+      // Остальные ошибки (TypeError, NotSupportedError, OverconstrainedError) — пробуем проще.
+    }
+  }
+  if (!stream) {
     btn.disabled = false;
-    if (err && (err.name === 'NotAllowedError' || err.name === 'AbortError')) {
-      setStatus(statusEl, 'Вы не выбрали экран. Нажмите кнопку и выберите экран снова.', 'idle');
+    const name = lastErr && lastErr.name ? lastErr.name : '';
+    if (name === 'NotAllowedError' || name === 'AbortError') {
+      setStatus(statusEl, 'Вы не выбрали экран. Нажмите «Начать трансляцию» и выберите экран снова.', 'idle');
     } else {
-      setStatus(statusEl, 'Не удалось начать захват: ' + (err && err.message ? err.message : String(err)), 'error');
+      setStatus(statusEl, explainCaptureError(lastErr), 'error');
     }
     return;
   }
 
   stopSenderSession(false);
+  setDiag('senderDiag', '');
 
   S.stream = stream;
   S.qualityLabel = '2K';
@@ -807,6 +898,7 @@ function resetViewer() {
   stopViewerStats();
   viewerVoicePlayer.stop();
   viewerStreamPlayer.stop();
+  setDiag('viewerDiag', '');
   if (V.dc) {
     try { V.dc.close(); } catch { /* уже закрыт */ }
     V.dc = null;
@@ -910,6 +1002,7 @@ function onViewerState(state) {
     setStatus(el, 'Подключено. Смотрите трансляцию.', 'ok');
     setQualityButtonsEnabled(true);
     startViewerStats();
+    if (V.pc) describeConnection(V.pc).then((t) => { if (V.pc) setDiag('viewerDiag', t); });
   } else if (state === 'connecting') {
     setStatus(el, 'Подключаемся к другу…', 'work');
   } else if (state === 'disconnected') {
@@ -917,6 +1010,7 @@ function onViewerState(state) {
     setQualityButtonsEnabled(false);
   } else if (state === 'failed') {
     setStatus(el, 'Соединение не установилось. Попробуйте создать ответ заново.', 'error');
+    setDiag('viewerDiag', 'Часто мешают VPN, блокировщик рекламы или «Защита» в браузере. Выключите их и нажмите «Создать ответ» снова.');
     setQualityButtonsEnabled(false);
     stopViewerStats();
   } else if (state === 'closed') {

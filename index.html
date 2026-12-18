@@ -13,6 +13,7 @@
       document.documentElement.dataset.theme = t;
     } catch (e) {}
   </script>
+  <link rel="icon" href="data:,">
   <link rel="stylesheet" href="style.css">
 </head>
 <body>
@@ -84,6 +85,7 @@
     <div class="statusbar">
       <span id="senderStatus" class="status" data-kind="idle">Ожидание</span>
       <span id="senderQuality" class="pill" hidden>Качество: 2K</span>
+      <p id="senderDiag" class="meta diag" hidden></p>
     </div>
   </section>
 
@@ -152,6 +154,7 @@
 
     <div class="statusbar">
       <span id="viewerStatus" class="status" data-kind="idle">Ожидание</span>
+      <p id="viewerDiag" class="meta diag" hidden></p>
     </div>
   </section>
 
