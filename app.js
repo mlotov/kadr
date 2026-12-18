@@ -55,6 +55,12 @@ function isSdp(text) {
   return text.startsWith('v=0');
 }
 
+/* Просим браузер не копить буфер: так задержка видео и звука меньше. */
+function setLowLatency(receiver) {
+  try { receiver.playoutDelayHint = 0; } catch { /* не поддерживается */ }
+  try { receiver.jitterBufferTarget = 0; } catch { /* не поддерживается */ }
+}
+
 /* Ждём, пока браузер соберёт все сетевые адреса (кандидаты ICE).
    Тогда весь код помещается в одну строку для пересылки. */
 function waitForIce(pc, timeoutMs = 4000) {
@@ -127,6 +133,7 @@ const S = {
   dc: null,
   stream: null,
   track: null,
+  micTrack: null,
   videoSender: null,
   baseWidth: 2560,
   baseHeight: 1440,
@@ -152,6 +159,7 @@ function stopSenderSession(clearUi) {
   }
   S.stream = null;
   S.track = null;
+  S.micTrack = null;
   S.videoSender = null;
 
   if (clearUi) {
@@ -163,6 +171,13 @@ function stopSenderSession(clearUi) {
     $('senderPreviewWrap').hidden = true;
     $('captureInfo').hidden = true;
     $('senderQuality').hidden = true;
+    const micBtn = $('btnSenderMic');
+    micBtn.hidden = true;
+    micBtn.disabled = true;
+    micBtn.textContent = 'Микрофон: включён';
+    const audio = $('remoteAudio');
+    audio.pause();
+    audio.srcObject = null;
     const btn = $('btnStart');
     btn.textContent = 'Начать трансляцию';
     btn.disabled = false;
@@ -230,6 +245,7 @@ async function applySenderQuality(targetHeight) {
     if (!params.encodings || params.encodings.length === 0) params.encodings = [{}];
     params.encodings[0].scaleResolutionDownBy = scale;
     params.encodings[0].maxBitrate = q.bitrate;
+    params.encodings[0].maxFramerate = 60;
     params.degradationPreference = 'maintain-framerate';
     await S.videoSender.setParameters(params);
     reportOk();
@@ -287,9 +303,24 @@ async function startBroadcast() {
 
   S.stream = stream;
   S.qualityLabel = '2K';
+
+  // Микрофон нужен, чтобы говорить с другом. Если доступа нет,
+  // трансляция экрана всё равно продолжится без голоса.
+  let micStream = null;
+  let micTrack = null;
+  try {
+    micStream = await navigator.mediaDevices.getUserMedia({
+      audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
+      video: false,
+    });
+    micTrack = micStream.getAudioTracks()[0] || null;
+  } catch {
+    micTrack = null;
+  }
+
   const track = stream.getVideoTracks()[0];
   S.track = track;
-  track.contentHint = 'detail';
+  track.contentHint = 'motion';
   track.addEventListener('ended', onShareEnded);
 
   const settings = track.getSettings ? track.getSettings() : {};
@@ -302,10 +333,20 @@ async function startBroadcast() {
   $('senderPreview').srcObject = stream;
   $('senderPreviewWrap').hidden = false;
   $('captureInfo').hidden = false;
+  if (micTrack) {
+    S.micTrack = micTrack;
+    stream.addTrack(micTrack);
+    const micBtn = $('btnSenderMic');
+    micBtn.hidden = false;
+    micBtn.disabled = false;
+    micBtn.textContent = 'Микрофон: включён';
+  }
+
   $('captureInfo').textContent =
     'Захват: ' + (w && h ? w + '×' + h : 'экран') +
     (fps ? ', ' + fps + ' кадров/с' : '') +
-    '. Если монитор меньше 2560×1440 или его частота ниже 60 Гц, поток будет меньше.';
+    '. Если монитор меньше 2560×1440 или его частота ниже 60 Гц, поток будет меньше. ' +
+    (micTrack ? 'Микрофон включён.' : 'Микрофон недоступен: друг вас не услышит.');
 
   const pc = new RTCPeerConnection(RTC_CONFIG);
   S.pc = pc;
@@ -316,6 +357,22 @@ async function startBroadcast() {
 
   S.videoSender = pc.addTrack(track, stream);
   preferH264(pc);
+
+  // Голос в обе стороны: свой микрофон отправляем, микрофон друга принимаем.
+  if (S.micTrack) {
+    pc.addTrack(S.micTrack, stream);
+  } else {
+    try { pc.addTransceiver('audio', { direction: 'recvonly' }); } catch { /* без звука */ }
+  }
+
+  pc.ontrack = (ev) => {
+    setLowLatency(ev.receiver);
+    if (ev.track.kind === 'audio') {
+      const audio = $('remoteAudio');
+      audio.srcObject = ev.streams && ev.streams[0] ? ev.streams[0] : new MediaStream([ev.track]);
+      audio.play().catch(() => {});
+    }
+  };
 
   pc.onconnectionstatechange = () => onSenderState(pc.connectionState);
 
@@ -345,6 +402,12 @@ $('btnStart').addEventListener('click', () => {
     return;
   }
   startBroadcast();
+});
+
+$('btnSenderMic').addEventListener('click', () => {
+  if (!S.micTrack) return;
+  S.micTrack.enabled = !S.micTrack.enabled;
+  $('btnSenderMic').textContent = S.micTrack.enabled ? 'Микрофон: включён' : 'Микрофон: выключен';
 });
 
 $('btnCopyOffer').addEventListener('click', () => {
@@ -383,6 +446,8 @@ $('btnConnect').addEventListener('click', async () => {
 const V = {
   pc: null,
   dc: null,
+  micStream: null,
+  micTrack: null,
   selectedHeight: 1440,
   statsTimer: null,
   lastBytes: 0,
@@ -425,6 +490,17 @@ function resetViewer() {
     try { V.pc.close(); } catch { /* уже закрыт */ }
     V.pc = null;
   }
+  if (V.micStream) {
+    V.micStream.getTracks().forEach((t) => { try { t.stop(); } catch { /* уже остановлен */ } });
+    V.micStream = null;
+  }
+  V.micTrack = null;
+  const micBtn = $('btnViewerMic');
+  micBtn.hidden = true;
+  micBtn.disabled = true;
+  micBtn.textContent = 'Микрофон: включён';
+  $('viewerAudioNote').textContent = 'Микрофон включится вместе с ответом. Вы сможете выключить его кнопкой.';
+
   $('remoteVideo').srcObject = null;
   $('screenPlaceholder').hidden = false;
   $('viewerStats').textContent = '';
@@ -531,14 +607,30 @@ async function createViewerAnswer() {
   $('btnCopyAnswer').disabled = true;
   setStatus(statusEl, 'Готовим ответ…', 'work');
 
+  // Микрофон зрителя: без него друг вас не услышит.
+  let micStream = null;
+  let micTrack = null;
+  try {
+    micStream = await navigator.mediaDevices.getUserMedia({
+      audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
+      video: false,
+    });
+    micTrack = micStream.getAudioTracks()[0] || null;
+  } catch {
+    micTrack = null;
+  }
+  V.micStream = micStream;
+  V.micTrack = micTrack;
+
   const pc = new RTCPeerConnection(RTC_CONFIG);
   V.pc = pc;
 
   pc.ontrack = (ev) => {
+    setLowLatency(ev.receiver);
     const video = $('remoteVideo');
-    const stream = ev.streams && ev.streams[0] ? ev.streams[0] : new MediaStream([ev.track]);
-    video.srcObject = stream;
-    $('screenPlaceholder').hidden = true;
+    if (!video.srcObject) video.srcObject = new MediaStream();
+    video.srcObject.addTrack(ev.track);
+    if (ev.track.kind === 'video') $('screenPlaceholder').hidden = true;
     video.play().catch(() => {});
   };
 
@@ -551,6 +643,22 @@ async function createViewerAnswer() {
 
   try {
     await pc.setRemoteDescription({ type: 'offer', sdp });
+
+    // Вставляем свой микрофон в звуковую дорожку из кода-приглашения.
+    if (micTrack) {
+      const audioTr = pc.getTransceivers().find(
+        (t) => t.receiver && t.receiver.track && t.receiver.track.kind === 'audio'
+      );
+      if (audioTr) {
+        try {
+          await audioTr.sender.replaceTrack(micTrack);
+          audioTr.direction = 'sendrecv';
+        } catch {
+          /* останемся без своего голоса */
+        }
+      }
+    }
+
     const answer = await pc.createAnswer();
     await pc.setLocalDescription(answer);
     setStatus(statusEl, 'Готовим ответ…', 'work');
@@ -558,6 +666,15 @@ async function createViewerAnswer() {
 
     $('viewerAnswer').value = pc.localDescription.sdp;
     $('btnCopyAnswer').disabled = false;
+    if (micTrack) {
+      const micBtn = $('btnViewerMic');
+      micBtn.hidden = false;
+      micBtn.disabled = false;
+      micBtn.textContent = 'Микрофон: включён';
+      $('viewerAudioNote').textContent = 'Ваш микрофон передаётся другу. Нажмите кнопку, чтобы выключить.';
+    } else {
+      $('viewerAudioNote').textContent = 'Микрофон недоступен: друг вас не услышит.';
+    }
     setStatus(statusEl, 'Ответ готов. Отправьте его другу и ждите поток.', 'ok');
   } catch (err) {
     resetViewer();
@@ -568,6 +685,12 @@ async function createViewerAnswer() {
 }
 
 $('btnAnswer').addEventListener('click', createViewerAnswer);
+
+$('btnViewerMic').addEventListener('click', () => {
+  if (!V.micTrack) return;
+  V.micTrack.enabled = !V.micTrack.enabled;
+  $('btnViewerMic').textContent = V.micTrack.enabled ? 'Микрофон: включён' : 'Микрофон: выключен';
+});
 
 $('btnCopyAnswer').addEventListener('click', () => {
   copyText($('viewerAnswer').value, $('btnCopyAnswer'));

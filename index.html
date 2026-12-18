@@ -11,7 +11,7 @@
   <header class="hero">
     <span class="badge">WebRTC · без сервера</span>
     <h1>Трансляция экрана <span class="accent">2K · 60 кадров/с</span></h1>
-    <p class="lead">Вы показываете свой экран. Друг смотрит его в браузере и выбирает качество. Коды передаются вручную, например через мессенджер.</p>
+    <p class="lead">Вы показываете свой экран и говорите голосом. Друг смотрит в браузере, выбирает качество и отвечает голосом. Коды передаются вручную, например через мессенджер.</p>
   </header>
 
   <nav class="tabs" role="tablist" aria-label="Роль">
@@ -24,8 +24,11 @@
     <ol class="steps">
       <li class="card">
         <div class="step-head"><span class="num">1</span><h2>Запустите трансляцию</h2></div>
-        <p class="hint">Браузер спросит, какой экран показать. Выберите экран или окно и разрешите захват. Звук не передаётся.</p>
-        <button id="btnStart" class="btn primary" type="button">Начать трансляцию</button>
+        <p class="hint">Браузер спросит, какой экран показать, и попросит доступ к микрофону. Выберите экран или окно и разрешите захват. Микрофон нужен, чтобы говорить с другом.</p>
+        <div class="row">
+          <button id="btnStart" class="btn primary" type="button">Начать трансляцию</button>
+          <button id="btnSenderMic" class="btn" type="button" hidden disabled>Микрофон: включён</button>
+        </div>
         <div id="senderPreviewWrap" class="preview-wrap" hidden>
           <video id="senderPreview" muted autoplay playsinline></video>
         </div>
@@ -47,6 +50,8 @@
       </li>
     </ol>
 
+    <audio id="remoteAudio" autoplay hidden></audio>
+
     <div class="statusbar">
       <span id="senderStatus" class="status" data-kind="idle">Ожидание</span>
       <span id="senderQuality" class="pill" hidden>Качество: 2K</span>
@@ -58,7 +63,7 @@
     <ol class="steps">
       <li class="card">
         <div class="step-head"><span class="num">1</span><h2>Вставьте код-приглашение</h2></div>
-        <p class="hint">Вставьте код, который прислал друг, и нажмите «Создать ответ».</p>
+        <p class="hint">Вставьте код, который прислал друг, и нажмите «Создать ответ». Браузер попросит доступ к микрофону — разрешите, чтобы говорить с другом.</p>
         <textarea id="viewerOffer" class="code" spellcheck="false" rows="5" placeholder="Вставьте сюда код-приглашение (начинается с v=0)"></textarea>
         <button id="btnAnswer" class="btn primary" type="button">Создать ответ</button>
       </li>
@@ -90,6 +95,11 @@
           <p id="qualityNote" class="meta"></p>
         </div>
 
+        <div class="row mic-row">
+          <button id="btnViewerMic" class="btn" type="button" hidden disabled>Микрофон: включён</button>
+          <span id="viewerAudioNote" class="meta">Микрофон включится вместе с ответом. Вы сможете выключить его кнопкой.</span>
+        </div>
+
         <p id="viewerStats" class="meta"></p>
       </li>
     </ol>
@@ -100,7 +110,7 @@
   </section>
 
   <footer class="foot">
-    <p>Код должен начинаться с <code>v=0</code> и быть вставлен целиком. Коды большие — это нормально. В некоторых строгих сетях прямое соединение может не пройти.</p>
+    <p>Видео и голос идут напрямую между браузерами, без сервера. Задержка обычно 0,1–0,5 секунды. Если картинка или звук отстают, выберите качество ниже. Код должен начинаться с <code>v=0</code> и быть вставлен целиком. В некоторых строгих сетях прямое соединение может не пройти.</p>
   </footer>
 </main>
 <script src="app.js"></script>

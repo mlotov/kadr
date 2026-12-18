@@ -204,6 +204,22 @@ h2 {
   outline-offset: 2px;
 }
 
+/* Rows of controls */
+.row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+}
+
+.mic-row {
+  margin-top: 12px;
+}
+
+.mic-row .meta {
+  margin: 0;
+}
+
 /* Textareas */
 .code {
   display: block;
