@@ -1,0 +1,284 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <title>Screen Share — демонстрация экрана</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%236c8cff'/%3E%3Crect x='12' y='16' width='40' height='26' rx='4' fill='none' stroke='%23fff' stroke-width='4'/%3E%3Cpath d='M24 50h16M32 42v8' stroke='%23fff' stroke-width='4' stroke-linecap='round'/%3E%3C/svg%3E">
+  <link rel="stylesheet" href="./styles/desktop.css">
+</head>
+<body>
+<div id="app" class="app">
+  <header class="topbar">
+    <div class="brand">
+      <span class="brand-mark" aria-hidden="true"></span>
+      <span class="brand-name">Screen Share</span>
+      <span class="ver" id="appVersion" hidden></span>
+    </div>
+    <div class="top-actions">
+      <span id="updateStatus" class="hint" hidden></span>
+      <button id="btnCheckUpdate" class="btn ghost small" type="button">Проверить обновления</button>
+      <button id="btnOpenSettings" class="btn ghost small" type="button">⚙ Настройки</button>
+    </div>
+  </header>
+
+  <main class="layout">
+    <!-- Левая колонка: запуск трансляции и параметры -->
+    <section class="col">
+      <div class="card">
+        <div class="card-head">
+          <h2>Трансляция экрана</h2>
+          <div id="hostStatus" class="status" data-kind="idle">
+            <span class="status-dot" aria-hidden="true"></span>
+            <span id="hostStatusText">Готово к запуску</span>
+          </div>
+        </div>
+
+        <div class="start-row">
+          <button id="btnStart" class="btn primary big" type="button">
+            <span aria-hidden="true">▶</span> Начать трансляцию
+          </button>
+          <button id="btnStop" class="btn danger big" type="button" hidden>
+            <span aria-hidden="true">■</span> Остановить
+          </button>
+        </div>
+        <p class="hint">
+          При запуске откроется системное окно выбора источника WebView2: выберите
+          <b>весь экран</b>, <b>монитор</b> или <b>отдельное окно</b>. Показ идёт напрямую
+          зрителям по WebRTC P2P — видео и звук не проходят через сервер.
+        </p>
+        <div id="captureWarn" class="notice warn" hidden></div>
+
+        <details class="sources" id="sourcesBox">
+          <summary>Мониторы и окна для подсказки <span id="sourcesCount" class="chip"></span></summary>
+          <p class="hint">
+            Список помогает выбрать нужный источник в системном окне. Отмеченный
+            пункт передаётся как подсказка типа источника (экран или окно).
+          </p>
+          <div id="sourceList" class="source-list" role="list"></div>
+          <button id="btnRefreshSources" class="btn ghost small" type="button">↻ Обновить список</button>
+        </details>
+      </div>
+
+      <div class="card">
+        <h2>Параметры показа</h2>
+        <div class="form-grid">
+          <label class="field">
+            <span>Название трансляции</span>
+            <input id="roomName" type="text" maxlength="48" placeholder="Трансляция экрана" autocomplete="off">
+          </label>
+          <label class="field">
+            <span>Качество по умолчанию</span>
+            <select id="quality"></select>
+          </label>
+          <label class="field">
+            <span>Частота кадров (до)</span>
+            <select id="fpsCap"></select>
+          </label>
+          <label class="field">
+            <span>Зрителей одновременно</span>
+            <select id="maxViewers"></select>
+          </label>
+        </div>
+        <p class="hint">
+          Каждый зритель получает отдельное P2P-соединение. Зритель может запросить
+          качество ниже — отправитель подстроит битрейт и разрешение для него.
+        </p>
+
+        <h3>Звук</h3>
+        <label class="check">
+          <input id="micEnabled" type="checkbox">
+          <span>Передавать микрофон</span>
+        </label>
+        <div class="inline-row">
+          <label class="field grow">
+            <span>Устройство микрофона</span>
+            <select id="micDevice"></select>
+          </label>
+          <button id="btnRefreshDevices" class="btn ghost small" type="button" title="Обновить список устройств">↻</button>
+        </div>
+        <label class="check">
+          <input id="systemAudio" type="checkbox">
+          <span>Передавать звук системы (если доступен при захвате)</span>
+        </label>
+        <p class="hint">
+          WebView2 передаёт звук системы только вместе с вкладкой или экраном, если
+          источник его отдаёт. Микрофон необязателен: без него показ экрана продолжится.
+        </p>
+      </div>
+
+      <div class="card">
+        <h2>Смотреть трансляцию</h2>
+        <p class="hint">
+          Режим приёма для Windows: вставьте ссылку-приглашение (или строку <code>КОД#секрет</code>)
+          и нажмите «Смотреть». На телефоне проще открыть эту же ссылку в браузере.
+        </p>
+        <div class="inline-row">
+          <input id="watchLinkInput" class="grow" type="text" placeholder="https://…/j/7K4P9M#…" autocomplete="off" spellcheck="false">
+          <button id="btnWatchJoin" class="btn primary" type="button">Смотреть</button>
+        </div>
+        <p id="watchJoinError" class="hint error" hidden></p>
+      </div>
+    </section>
+
+    <!-- Правая колонка: приглашение, зрители, диагностика -->
+    <section class="col">
+      <div class="card">
+        <div class="card-head">
+          <h2>Приглашение</h2>
+        </div>
+        <div id="roomEmpty" class="empty">
+          <div class="empty-icon" aria-hidden="true">▣</div>
+          <p><b>Трансляция ещё не запущена.</b></p>
+          <p class="hint">После нажатия «Начать трансляцию» здесь появится короткая ссылка и QR-код.
+            Достаточно открыть ссылку в браузере телефона — устанавливать приложение не нужно.</p>
+        </div>
+
+        <div id="roomActive" hidden>
+          <div class="room-title-row">
+            <div>
+              <div id="roomNameLabel" class="room-name">Трансляция экрана</div>
+              <div id="roomMeta" class="hint"></div>
+            </div>
+            <span id="roomCode" class="chip big-chip"></span>
+          </div>
+
+          <div class="invite-grid">
+            <div id="qrBox" class="qr-box" aria-live="polite"></div>
+            <div class="invite-side">
+              <label class="field">
+                <span>Ссылка-приглашение</span>
+                <input id="inviteLink" type="text" readonly spellcheck="false">
+              </label>
+              <div class="btn-row">
+                <button id="btnCopyInvite" class="btn primary" type="button">Скопировать ссылку</button>
+                <button id="btnOpenInvite" class="btn ghost" type="button">Открыть в браузере</button>
+              </div>
+              <div class="btn-row">
+                <button id="btnRotateInvite" class="btn ghost" type="button">↻ Обновить приглашение</button>
+              </div>
+              <p class="hint">
+                Секрет приглашения — после <code>#</code>. Он не уходит на сервер в открытом виде.
+                Обновление приглашения делает старые ссылки и QR-коды недействительными.
+              </p>
+            </div>
+          </div>
+
+          <h3>Зрители <span id="viewerCount" class="chip"></span></h3>
+          <div id="viewerList" class="viewer-list"></div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-head">
+          <h2>Диагностика</h2>
+          <span id="diagQuality" class="chip"></span>
+        </div>
+        <dl class="diag-grid">
+          <dt>Состояние комнаты</dt><dd id="diagRoomState">—</dd>
+          <dt>Состояние WebRTC</dt><dd id="diagWebrtc">—</dd>
+          <dt>Разрешение</dt><dd id="diagResolution">—</dd>
+          <dt>FPS</dt><dd id="diagFps">—</dd>
+          <dt>Битрейт</dt><dd id="diagBitrate">—</dd>
+          <dt>RTT</dt><dd id="diagRtt">—</dd>
+          <dt>Джиттер</dt><dd id="diagJitter">—</dd>
+          <dt>Потери</dt><dd id="diagLoss">—</dd>
+          <dt>Тип соединения</dt><dd id="diagPath">—</dd>
+          <dt>Кодек</dt><dd id="diagCodec">—</dd>
+          <dt>Последняя ошибка</dt><dd id="diagError" class="diag-error">—</dd>
+        </dl>
+        <p class="hint">
+          STUN помогает установить прямое соединение. Если сеть блокирует WebRTC
+          (строгий файрвол, CGNAT, запрет UDP), P2P не поднимется — приложение
+          сообщит об этом, платный TURN-ретранслятор не используется.
+        </p>
+      </div>
+    </section>
+  </main>
+</div>
+
+<!-- Настройки -->
+<dialog id="settingsDialog" class="dialog">
+  <form method="dialog" class="dialog-body" id="settingsForm">
+    <h2>Настройки подключения</h2>
+    <p class="hint">
+      Адреса можно прописать заранее при сборке (<code>SS_SIGNALING_URL</code>, <code>SS_VIEWER_URL</code>),
+      а можно указать здесь — значения хранятся локально на этом компьютере.
+    </p>
+    <label class="field">
+      <span>Сервер сигнализации</span>
+      <input id="setSignaling" type="url" placeholder="https://screen-share-signaling.ваш-поддомен.workers.dev" autocomplete="off" spellcheck="false">
+    </label>
+    <label class="field">
+      <span>Сайт просмотра (для ссылки-приглашения)</span>
+      <input id="setViewer" type="url" placeholder="https://screen-share.pages.dev" autocomplete="off" spellcheck="false">
+    </label>
+    <p id="settingsError" class="hint error" hidden></p>
+    <div class="btn-row end">
+      <button id="btnSettingsCancel" class="btn ghost" type="button">Отмена</button>
+      <button id="btnSettingsSave" class="btn primary" type="submit">Сохранить</button>
+    </div>
+  </form>
+</dialog>
+
+<!-- Экран просмотра (режим «Смотреть») -->
+<section id="watchScreen" class="watch" hidden>
+  <div class="watch-stage">
+    <video id="watchVideo" class="watch-video" playsinline autoplay></video>
+    <div id="watchPlaceholder" class="watch-placeholder">
+      <div class="spinner" aria-hidden="true"></div>
+      <span id="watchPlaceholderText">Подключаемся…</span>
+    </div>
+    <button id="watchUnmute" class="watch-unmute" type="button" hidden>🔊 Включить звук</button>
+    <div id="watchResult" class="watch-result" hidden>
+      <h2 id="watchResultTitle"></h2>
+      <p id="watchResultText"></p>
+      <div class="btn-row center">
+        <button id="watchRetry" class="btn primary" type="button">Попробовать снова</button>
+        <button id="watchResultClose" class="btn" type="button">Закрыть</button>
+      </div>
+    </div>
+    <header class="watch-top">
+      <span id="watchTitle" class="watch-title">Просмотр трансляции</span>
+      <span id="watchState" class="chip" data-kind="work">Подключение…</span>
+    </header>
+    <div class="watch-controls">
+      <button id="watchMute" class="ctl" type="button" data-muted="0" title="Выключить звук" aria-label="Выключить звук">🔊</button>
+      <label class="vol" title="Громкость">
+        <span class="sr-only">Громкость</span>
+        <input id="watchVolume" type="range" min="0" max="1" step="0.05" value="1" aria-label="Громкость">
+      </label>
+      <button id="watchFullscreen" class="ctl" type="button" title="Во весь экран" aria-label="Во весь экран">⛶</button>
+      <button id="watchReconnect" class="ctl" type="button" title="Переподключиться" aria-label="Переподключиться">↻</button>
+      <button id="watchLeave" class="ctl danger" type="button" title="Закрыть просмотр" aria-label="Закрыть просмотр">✕</button>
+    </div>
+  </div>
+  <aside class="watch-side">
+    <h2>О соединении</h2>
+    <dl class="diag-grid">
+      <dt>Качество</dt><dd id="watchQuality">—</dd>
+      <dt>Состояние WebRTC</dt><dd id="watchPeerState">—</dd>
+      <dt>Разрешение</dt><dd id="watchResolution">—</dd>
+      <dt>FPS</dt><dd id="watchFps">—</dd>
+      <dt>Битрейт</dt><dd id="watchBitrate">—</dd>
+      <dt>RTT</dt><dd id="watchRtt">—</dd>
+      <dt>Джиттер</dt><dd id="watchJitter">—</dd>
+      <dt>Потери</dt><dd id="watchLoss">—</dd>
+      <dt>Кодек</dt><dd id="watchCodec">—</dd>
+      <dt>Тип соединения</dt><dd id="watchPath">—</dd>
+    </dl>
+    <p id="watchError" class="notice warn" hidden></p>
+    <p class="hint">
+      Видео и звук идут напрямую от отправителя по WebRTC P2P. Сервер передаёт только
+      служебные сообщения и не хранит поток.
+    </p>
+  </aside>
+</section>
+
+<div id="toastWrap" class="toast-wrap" aria-live="polite"></div>
+
+<script src="./vendor/qrcode-generator.js"></script>
+<script type="module" src="./src/main.js"></script>
+</body>
+</html>

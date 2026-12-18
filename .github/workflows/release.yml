@@ -1,0 +1,86 @@
+name: Release Desktop (Windows NSIS)
+
+# Сборка установщика Screen Share Desktop и публикация в GitHub Releases.
+# Запуск: push тега vX.Y.Z (совпадает с версией в desktop/package.json)
+# или ручной запуск с указанием тега.
+# Нужны переменные репозитория SS_SIGNALING_URL и SS_VIEWER_URL — они
+# зашиваются в установщик как адреса по умолчанию (их можно изменить
+# в настройках приложения).
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Тег релиза (например v3.0.0); должен совпадать с версией в desktop/package.json'
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    name: Сборка установщика и GitHub Release
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: desktop/src-tauri -> target
+      - name: Проверка тега и версии
+        id: version
+        shell: bash
+        run: |
+          TAG="${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}"
+          PKG_VERSION="$(node -p "require('./desktop/package.json').version")"
+          if [ "$TAG" != "v$PKG_VERSION" ]; then
+            echo "::error::Тег $TAG не совпадает с версией desktop/package.json (v$PKG_VERSION). Обновите версию сразу в package.json, desktop/package.json, desktop/src-tauri/tauri.conf.json и desktop/src-tauri/Cargo.toml."
+            exit 1
+          fi
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "version=$PKG_VERSION" >> "$GITHUB_OUTPUT"
+      - name: Проверка переменных репозитория
+        shell: bash
+        env:
+          SS_SIGNALING_URL: ${{ vars.SS_SIGNALING_URL }}
+          SS_VIEWER_URL: ${{ vars.SS_VIEWER_URL }}
+        run: |
+          if [ -z "$SS_SIGNALING_URL" ] || [ -z "$SS_VIEWER_URL" ]; then
+            echo "::error::Задайте переменные репозитория SS_SIGNALING_URL и SS_VIEWER_URL (Settings → Secrets and variables → Actions → Variables)."
+            exit 1
+          fi
+      - name: Установка Tauri CLI
+        run: npm install -g @tauri-apps/cli@^2
+      - name: Сборка NSIS-установщика и публикация релиза
+        uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          SS_SIGNALING_URL: ${{ vars.SS_SIGNALING_URL }}
+          SS_VIEWER_URL: ${{ vars.SS_VIEWER_URL }}
+          SS_APP_VERSION: ${{ steps.version.outputs.version }}
+          SS_REPO: ${{ github.repository }}
+        with:
+          tagName: ${{ steps.version.outputs.tag }}
+          releaseName: Screen Share ${{ steps.version.outputs.version }}
+          releaseBody: |
+            **Screen Share Desktop ${{ steps.version.outputs.version }}** для Windows 10/11 (x64).
+
+            Установщик: `Screen Share_${{ steps.version.outputs.version }}_x64-setup.exe` (NSIS, установка для текущего пользователя).
+            Нужен установленный WebView2 Runtime (в Windows 11 он уже есть; в Windows 10 установщик может скачать его автоматически).
+
+            Что нового — см. список изменений ниже.
+          releaseDraft: false
+          prerelease: false
+          includeUpdaterJson: false
+          projectPath: desktop
+          tauriScript: tauri

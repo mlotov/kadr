@@ -1,0 +1,13 @@
+{
+  "name": "screen-share-desktop",
+  "version": "3.0.0",
+  "private": true,
+  "description": "Screen Share Desktop — Tauri 2 + Rust + WebView2: демонстрация экрана по WebRTC P2P",
+  "scripts": {
+    "build": "node ../scripts/build-desktop.mjs",
+    "icons": "node scripts/make-icons.mjs",
+    "tauri": "tauri",
+    "dev": "tauri dev",
+    "release": "tauri build"
+  }
+}

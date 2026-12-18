@@ -1,0 +1,39 @@
+name: Deploy Signaling Server (Cloudflare Workers)
+
+# Публикация Worker сигнализации при обновлении основной ветки.
+# Нужны секреты репозитория CLOUDFLARE_API_TOKEN и CLOUDFLARE_ACCOUNT_ID.
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deploy-signaling
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    name: Проверка и публикация Worker
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+      - name: Установка зависимостей
+        working-directory: signaling-server
+        run: npm install --no-audit --no-fund
+      - name: Проверка сборки бандла
+        working-directory: signaling-server
+        run: npx wrangler deploy --dry-run --outdir dist
+      - name: Публикация в Cloudflare Workers
+        uses: cloudflare/wrangler-action@v3
+        with:
+          apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          workingDirectory: signaling-server
+          command: deploy

@@ -1,0 +1,17 @@
+# Зависимости и сборочные артефакты
+node_modules/
+desktop/dist/
+web-viewer/dist/
+signaling-server/dist/
+desktop/src-tauri/target/
+desktop/src-tauri/gen/schemas/
+
+# Wrangler / Cloudflare
+.wrangler/
+signaling-server/.wrangler/
+.dev.vars
+
+# Логи и служебные файлы
+*.log
+.DS_Store
+Thumbs.db

@@ -1,0 +1,51 @@
+name: Deploy Web Viewer (Cloudflare Pages)
+
+# Публикация мобильного сайта при каждом обновлении основной ветки.
+# Нужны секреты репозитория CLOUDFLARE_API_TOKEN и CLOUDFLARE_ACCOUNT_ID
+# и переменная репозитория SS_SIGNALING_URL (адрес Worker сигнализации).
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deploy-web
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    name: Сборка и публикация на Cloudflare Pages
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+      - name: Проверка переменных репозитория
+        env:
+          SS_SIGNALING_URL: ${{ vars.SS_SIGNALING_URL }}
+        run: |
+          if [ -z "$SS_SIGNALING_URL" ]; then
+            echo "::error::Задайте переменную репозитория SS_SIGNALING_URL (Settings → Secrets and variables → Actions → Variables), например https://screen-share-signaling.<ваш-субдомен>.workers.dev"
+            exit 1
+          fi
+          case "$SS_SIGNALING_URL" in
+            https://*) ;;
+            *) echo "::error::SS_SIGNALING_URL должен начинаться с https://"; exit 1 ;;
+          esac
+      - name: Сборка web-viewer/dist
+        env:
+          SS_SIGNALING_URL: ${{ vars.SS_SIGNALING_URL }}
+          SS_APP_VERSION: 3.0.0
+          SS_REPO: ${{ github.repository }}
+        run: node scripts/build-web.mjs
+      - name: Публикация в Cloudflare Pages
+        uses: cloudflare/wrangler-action@v3
+        with:
+          apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          command: pages deploy web-viewer/dist --project-name=screen-share --branch=main --commit-dirty=true

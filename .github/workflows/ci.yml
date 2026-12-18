@@ -2,19 +2,68 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, 'feat/**']
   pull_request:
-    branches: [main]
+
+permissions:
+  contents: read
 
 jobs:
-  test:
+  node-tests:
+    name: Тесты и сборка фронтендов
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
           node-version: '20'
-      - name: Синтаксис
-        run: node --check app.js && node --check codec.js
-      - name: Тесты кодека
+      - name: Тесты кодека, протокола и комнат
         run: node --test tests/
+      - name: Проверочная сборка Web Viewer
+        run: node scripts/build-web.mjs
+        env:
+          SS_SIGNALING_URL: https://signaling.example.workers.dev
+          SS_REPO: ${{ github.repository }}
+      - name: Проверочная сборка фронтенда Desktop
+        run: node scripts/build-desktop.mjs
+        env:
+          SS_SIGNALING_URL: https://signaling.example.workers.dev
+          SS_VIEWER_URL: https://screen-share.pages.dev
+          SS_REPO: ${{ github.repository }}
+
+  signaling-dry-run:
+    name: Проверка Worker сигнализации
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+      - name: Установка wrangler
+        working-directory: signaling-server
+        run: npm install --no-audit --no-fund
+      - name: Сборка бандла без публикации (wrangler deploy --dry-run)
+        working-directory: signaling-server
+        run: npx wrangler deploy --dry-run --outdir dist
+
+  desktop-check:
+    name: cargo check (Windows)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: desktop/src-tauri -> target
+      - name: Сборка фронтенда Desktop (нужен для frontendDist)
+        run: node scripts/build-desktop.mjs
+        env:
+          SS_SIGNALING_URL: https://signaling.example.workers.dev
+          SS_VIEWER_URL: https://screen-share.pages.dev
+          SS_REPO: ${{ github.repository }}
+      - name: cargo check
+        working-directory: desktop/src-tauri
+        run: cargo check --locked

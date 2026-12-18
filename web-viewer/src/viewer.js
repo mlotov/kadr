@@ -1,0 +1,570 @@
+/* Точка входа Web Viewer: разбор ссылки-приглашения, подключение к
+   сигнализации, приём потока WebRTC, адаптация качества, мобильный UI. */
+
+import { CONFIG } from './config.js';
+import { ViewerUI } from './mobile-ui.js';
+import { ViewerPlayer } from './player.js';
+import { ViewerPeer, computeDeviceMaxHeight, qualityLevelFromStats } from './webrtc.js';
+import { ViewerSignaling, buildAnswer, buildIce } from './signaling.js';
+import { AdaptiveQualityController } from '../shared/protocol/adaptive.js';
+import { parseInviteLocation, isValidRoomId, isValidToken } from '../shared/protocol/invite.js';
+import { DEFAULT_STUN, ERROR_MESSAGES } from '../shared/constants/index.js';
+
+const ui = new ViewerUI();
+const isMobile = /Android|iPhone|iPad|iPod|Mobile/i.test(navigator.userAgent) ||
+  (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+
+let invite = null;
+let serverBase = '';
+let signaling = null;
+let peer = null;
+let player = null;
+let quality = null;
+let iceServers = [...DEFAULT_STUN];
+let room = null;
+let sessionActive = false;
+let started = false;
+let authCount = 0;
+let statsTimer = 0;
+let statsBusy = false;
+let freshTimer = 0;
+let freshAttempts = 0;
+let wakeLock = null;
+let hiddenAt = 0;
+
+const store = {
+  key(name) { return `${name}:${invite ? invite.roomId : ''}`; },
+  get(name) { try { return sessionStorage.getItem(this.key(name)) || ''; } catch { return ''; } },
+  set(name, value) { try { sessionStorage.setItem(this.key(name), value); } catch { /* приватный режим */ } },
+  remove(name) { try { sessionStorage.removeItem(this.key(name)); } catch { /* закрыто */ } },
+};
+
+function randomId(prefix) {
+  try {
+    const b = new Uint8Array(12);
+    crypto.getRandomValues(b);
+    return prefix + btoa(String.fromCharCode(...b)).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+  } catch {
+    return prefix + Math.random().toString(36).slice(2) + Date.now().toString(36);
+  }
+}
+
+function getClientId() {
+  let id = store.get('clientId');
+  if (!/^c_[A-Za-z0-9_-]{16,40}$/.test(id)) {
+    id = randomId('c_');
+    store.set('clientId', id);
+  }
+  return id;
+}
+
+/* ------------------------- Инициализация ------------------------- */
+
+function fatal(title, text, { retry = false, kind = 'error' } = {}) {
+  endSessionCleanup();
+  ui.showMessage({ kind, title, text, retry, home: false });
+}
+
+function resolveServerBase() {
+  const params = new URLSearchParams(location.search);
+  const fromQuery = params.get('server');
+  if (fromQuery) {
+    try { sessionStorage.setItem('ss-server', fromQuery); } catch { /* закрыто */ }
+    return fromQuery;
+  }
+  let saved = '';
+  try { saved = sessionStorage.getItem('ss-server') || ''; } catch { /* закрыто */ }
+  return saved || CONFIG.signalingBaseUrl || '';
+}
+
+function init() {
+  if (!window.RTCPeerConnection || !window.MediaStream) {
+    fatal('Браузер не поддерживается', 'Нужен современный браузер с WebRTC: Chrome, Яндекс Браузер, Safari или Firefox.', { kind: 'error' });
+    return;
+  }
+  if (window.isSecureContext === false) {
+    fatal('Нужен защищённый адрес', 'Откройте ссылку по HTTPS (или localhost при отладке) — иначе браузер не даст воспроизводить видео.', { kind: 'error' });
+    return;
+  }
+
+  const parsed = parseInviteLocation(location);
+  if (!parsed || !isValidRoomId(parsed.roomId)) {
+    fatal('Ссылка не подходит', 'Проверьте, что ссылка-приглашение скопирована целиком: в ней должен быть короткий код комнаты после /j/.', { kind: 'error' });
+    return;
+  }
+  invite = { roomId: parsed.roomId, inviteToken: parsed.inviteToken };
+
+  // Секрет приглашения не оставляем в адресной строке (и в истории).
+  if (location.hash) {
+    try { history.replaceState(null, '', location.pathname + location.search); } catch { /* необязательно */ }
+  }
+  // После обновления страницы секрет берём из памяти вкладки.
+  if (!isValidToken(invite.inviteToken)) {
+    const saved = store.get('invite');
+    if (isValidToken(saved)) invite.inviteToken = saved;
+  }
+  if (!isValidToken(invite.inviteToken)) {
+    fatal('Приглашение неполное', 'В ссылке нет секрета приглашения. Попросите отправителя скопировать ссылку целиком (она заканчивается на #…).', { kind: 'error' });
+    return;
+  }
+  store.set('invite', invite.inviteToken);
+
+  serverBase = resolveServerBase();
+  if (!serverBase || serverBase.includes('__')) {
+    fatal('Сервер не настроен', 'В сборке не указан адрес сервера сигнализации. Укажите его в переменной SS_SIGNALING_URL при сборке.', { kind: 'error' });
+    return;
+  }
+
+  player = new ViewerPlayer({
+    video: ui.el.video,
+    stage: ui.el.stage,
+    onPlaybackChange: handlePlaybackChange,
+    onFullscreenChange: (on) => { ui.setFullscreen(on); updateRotateHint(); },
+    onUnmuteRequired: (visible) => ui.setUnmuteVisible(visible && document.getElementById('screen-room').hidden === false),
+    onToast: (text) => ui.toast(text),
+  });
+
+  const conn = navigator.connection || {};
+  const maxHeight = computeDeviceMaxHeight({
+    saveData: !!conn.saveData,
+    effectiveType: conn.effectiveType || '',
+    cores: navigator.hardwareConcurrency || 8,
+    mobile: isMobile,
+    longSideCss: Math.max(screen.width, screen.height),
+    dpr: window.devicePixelRatio || 1,
+  });
+  quality = new AdaptiveQualityController({
+    maxHeight,
+    onRequest: (q) => {
+      if (!peer || !peer.sendQuality(q.height)) return;
+    },
+  });
+
+  ui.setRotateAvailable(player.canLockOrientation());
+  bindUi();
+  startSession();
+}
+
+function startSession() {
+  sessionActive = true;
+  started = false;
+  authCount = 0;
+  freshAttempts = 0;
+  ui.showScreen('loading');
+  ui.setStatus('Подключение…', 'work');
+
+  let accessToken = store.get('access');
+  let accessExp = Number(store.get('accessExp') || 0);
+  if (!accessToken || Date.now() > accessExp - 5000) accessToken = '';
+
+  signaling = new ViewerSignaling({
+    baseUrl: serverBase,
+    roomId: invite.roomId,
+    inviteToken: invite.inviteToken,
+    accessToken,
+    clientId: getClientId(),
+    onMessage: handleSignalMessage,
+    onState: handleSignalState,
+    onFatal: (code, message) => handleFatal(code, message),
+    onReauth: handleReauth,
+  });
+  signaling.connect();
+}
+
+function handleReauth(msg) {
+  iceServers = Array.isArray(msg.iceServers) && msg.iceServers.length ? msg.iceServers : [...DEFAULT_STUN];
+  store.set('access', msg.accessToken);
+  store.set('accessExp', String(msg.accessTokenExpiresAt || 0));
+  // Переподключение после обрыва: старый PeerConnection больше не нужен,
+  // отправитель пришлёт новый offer.
+  if (authCount > 0) resetPeer();
+  authCount++;
+}
+
+function handleSignalState(state) {
+  if (!sessionActive) return;
+  if (state === 'reconnecting') {
+    ui.setStatus('Переподключение…', 'work');
+    if (started) ui.setPlaceholder('Восстанавливаем соединение…', true);
+  } else if (state === 'rate-limited') {
+    ui.setStatus('Слишком много попыток. Ждём…', 'error');
+  }
+}
+
+function handleFatal(code, message) {
+  if (!sessionActive) return;
+  clearStoredSession();
+  const titles = {
+    'invalid-invite': 'Приглашение недействительно',
+    'invite-revoked': 'Приглашение отозвано',
+    'room-not-found': 'Комната не найдена',
+    'room-closed': 'Трансляция завершена',
+    'room-expired': 'Срок приглашения истёк',
+    'room-full': 'Комната заполнена',
+    'unauthorized': 'Нет доступа',
+    'capacity': 'Сервер перегружен',
+  };
+  fatal(titles[code] || 'Не удалось подключиться', message || ERROR_MESSAGES[code] || 'Попробуйте ещё раз.', {
+    kind: 'error',
+    retry: code === 'network' || code === 'capacity' || code === 'rate-limited',
+  });
+}
+
+function handleSignalMessage(msg) {
+  if (!sessionActive) return;
+  switch (msg.type) {
+    case 'auth-ok': {
+      room = msg.room;
+      started ? ui.showScreen('room') : ui.showStart(room.name, room.id,
+        isMobile ? 'Звук включится после нажатия кнопки — так требуют Safari и Chrome на телефоне.' : '');
+      ui.setRoom(room.name, room.id);
+      ui.setStatus('Ожидаем отправителя…', 'work');
+      if (started) ui.setPlaceholder('Ожидаем видео от отправителя…', true);
+      break;
+    }
+    case 'offer': {
+      handleOffer(msg.sdp).catch(() => {
+        ui.setStatus('Ошибка соединения. Пробуем снова…', 'error');
+        scheduleFreshConnection(1500);
+      });
+      break;
+    }
+    case 'ice': {
+      if (peer) peer.handleIce(msg.candidate).catch(() => {});
+      break;
+    }
+    case 'error': {
+      if (msg.code === 'viewer-offline' || msg.code === 'host-offline') break;
+      ui.toast(msg.message || ERROR_MESSAGES[msg.code] || 'Ошибка сигнализации');
+      break;
+    }
+    case 'kicked': {
+      if (msg.reason === 'replaced') { resetPeer(); break; }
+      clearStoredSession();
+      fatal('Доступ закрыт', 'Отправитель отключил вас от просмотра этой трансляции.', { kind: 'ended' });
+      break;
+    }
+    case 'room-closed': {
+      clearStoredSession();
+      const texts = {
+        ended: ['Трансляция завершена', 'Отправитель остановил показ экрана.'],
+        'host-left': ['Трансляция завершена', 'Отправитель закрыл комнату или потерял связь.'],
+        expired: ['Время вышло', 'Срок действия комнаты истёк.'],
+      };
+      const [title, text] = texts[msg.reason] || texts.ended;
+      fatal(title, text, { kind: 'ended' });
+      break;
+    }
+    default:
+      break;
+  }
+}
+
+/* ------------------------- WebRTC ------------------------- */
+
+function ensurePeer() {
+  if (peer && !peer.closed) return peer;
+  peer = new ViewerPeer({
+    iceServers,
+    onTrack: (track) => {
+      if (!started) ui.setPlaceholder('Видео получено. Нажмите «Начать просмотр».', true);
+      else if (track.kind === 'video') ui.setPlaceholder('', false);
+      player.addTrack(track);
+      if (started) { ui.setPlaceholder('', false); startStats(); }
+    },
+    onState: handlePeerState,
+    sendAnswer: (sdp) => signaling.send(buildAnswer(sdp)),
+    sendIce: (candidate) => signaling.send(buildIce(candidate)),
+    onControl: handleControl,
+  });
+  return peer;
+}
+
+async function handleOffer(sdp) {
+  const p = ensurePeer();
+  ui.setPlaceholder('Подключаемся к отправителю…', true);
+  await p.handleOffer(sdp);
+}
+
+function handlePeerState(state) {
+  if (!sessionActive) return;
+  if (state === 'connected') {
+    freshAttempts = 0;
+    clearFreshTimer();
+    ui.setStatus('Подключено', 'ok');
+    if (!started) ui.setPlaceholder('Видео готово. Нажмите «Начать просмотр».', true);
+    else ui.setPlaceholder('', false);
+    startStats();
+    acquireWakeLock();
+  } else if (state === 'connecting' || state === 'new') {
+    ui.setStatus('Подключение…', 'work');
+  } else if (state === 'disconnected') {
+    ui.setStatus('Связь пропала. Восстанавливаем…', 'work');
+    scheduleFreshConnection(8000);
+  } else if (state === 'failed') {
+    ui.setStatus('Соединение не установилось', 'error');
+    scheduleFreshConnection(1500);
+  }
+}
+
+function handleControl(msg) {
+  if (!sessionActive) return;
+  switch (msg.type) {
+    case 'dc-open': {
+      // Сообщаем отправителю стартовый профиль под это устройство.
+      peer && peer.sendQuality(quality.current.height);
+      break;
+    }
+    case 'quality-applied': {
+      quality.confirmApplied(msg.height);
+      break;
+    }
+    case 'quality-failed': {
+      quality.requestFailed();
+      break;
+    }
+    case 'stream-ended': {
+      clearStoredSession();
+      fatal('Трансляция остановлена', 'Отправитель прекратил показ экрана.', { kind: 'ended' });
+      break;
+    }
+    default:
+      break;
+  }
+}
+
+function resetPeer() {
+  clearFreshTimer();
+  if (peer) { peer.close(); peer = null; }
+  stopStats();
+}
+
+/* Полное переподключение: заново поднимаем соединение через
+   сигнализацию, отправитель пришлёт новый offer. */
+function scheduleFreshConnection(delayMs) {
+  if (freshTimer || !sessionActive) return;
+  freshTimer = setTimeout(() => {
+    freshTimer = 0;
+    if (!sessionActive) return;
+    const st = peer ? peer.state() : 'closed';
+    if (st === 'connected') return;
+    freshAttempts++;
+    if (freshAttempts > 6) {
+      fatal('Соединение потеряно', 'Не удалось восстановить связь с отправителем. Проверьте интернет и попробуйте снова.', { kind: 'error', retry: true });
+      return;
+    }
+    resetPeer();
+    ui.setStatus('Переподключение…', 'work');
+    // Временный токен мог истечь — signalling сам решит, что отправить.
+    if (signaling) signaling.reconnectNow();
+  }, delayMs);
+}
+
+function clearFreshTimer() {
+  if (freshTimer) { clearTimeout(freshTimer); freshTimer = 0; }
+}
+
+/* ------------------------- Статистика и качество ------------------------- */
+
+function startStats() {
+  stopStats();
+  if (document.hidden || !peer) return;
+  statsTimer = setInterval(pollStats, 1000);
+  pollStats();
+}
+
+function stopStats() {
+  if (statsTimer) { clearInterval(statsTimer); statsTimer = 0; }
+  statsBusy = false;
+}
+
+async function pollStats() {
+  if (statsBusy || document.hidden || !sessionActive) return;
+  const p = peer;
+  if (!p || p.closed) return;
+  statsBusy = true;
+  try {
+    const s = await p.collectStats();
+    if (!s || p !== peer) return;
+    const lvl = qualityLevelFromStats(s);
+    const roomLine = room ? `открыта до ${new Date(room.expiresAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}` : '—';
+    ui.setStats(s, lvl, roomLine);
+    if (started && quality && s.width > 0) {
+      quality.noteSample({
+        lossPct: s.lossPct,
+        rttMs: s.rttMs == null ? 0 : s.rttMs,
+        jitterMs: s.jitterMs == null ? 0 : s.jitterMs,
+        fps: s.fps,
+      });
+    }
+  } catch {
+    /* статистика необязательна */
+  } finally {
+    statsBusy = false;
+  }
+}
+
+/* ------------------------- Плеер и интерфейс ------------------------- */
+
+function handlePlaybackChange(st) {
+  ui.setMuted(st.muted);
+  ui.setVolume(st.volume);
+  if (started && st.started && st.hasVideo && st.paused && peer && peer.state() === 'connected') {
+    ui.setPauseOverlay(true);
+  } else {
+    ui.setPauseOverlay(false);
+  }
+  updateRotateHint();
+}
+
+function updateRotateHint() {
+  const v = ui.el.video;
+  const landscapeVideo = v.videoWidth > v.videoHeight && v.videoWidth > 0;
+  const portrait = window.innerHeight > window.innerWidth;
+  ui.setPortraitHint(!!(mobilePortrait() && landscapeVideo && started && portrait && !player.isFullscreen()));
+}
+
+function mobilePortrait() {
+  return isMobile;
+}
+
+async function startWatch() {
+  if (!player) return;
+  started = true;
+  ui.showScreen('room');
+  ui.setStarted(true);
+  ui.setRoom(room ? room.name : '', invite.roomId);
+  ui.setPlaceholder(peer && peer.state() === 'connected' ? '' : 'Ожидаем видео от отправителя…', !(peer && peer.state() === 'connected'));
+  ui.setStatus(peer && peer.state() === 'connected' ? 'Подключено' : 'Ожидаем отправителя…', peer && peer.state() === 'connected' ? 'ok' : 'work');
+  await player.start();
+  // Показываем плеер и запускаем статистику/адаптацию.
+  startStats();
+  acquireWakeLock();
+  if (peer && peer.dc && peer.dc.readyState === 'open') peer.sendQuality(quality.current.height);
+}
+
+function fullReconnect() {
+  if (!sessionActive) return;
+  freshAttempts = 0;
+  resetPeer();
+  ui.setPlaceholder('Переподключаемся…', true);
+  ui.setStatus('Переподключение…', 'work');
+  if (signaling) signaling.reconnectNow();
+}
+
+function leaveRoom() {
+  if (signaling) signaling.leave();
+  clearStoredSession();
+  endSessionCleanup();
+  ui.showMessage({
+    kind: 'info',
+    title: 'Вы вышли из комнаты',
+    text: 'Чтобы вернуться, откройте ссылку-приглашение снова или попросите новую.',
+    home: false,
+  });
+}
+
+function clearStoredSession() {
+  store.remove('access');
+  store.remove('accessExp');
+  store.remove('invite');
+}
+
+function endSessionCleanup() {
+  sessionActive = false;
+  clearFreshTimer();
+  stopStats();
+  releaseWakeLock();
+  if (peer) { peer.close(); peer = null; }
+  if (player) { player.pause(); player.reset(); }
+  if (signaling) { signaling.closedByUser = true; signaling.disconnect(); }
+}
+
+function bindUi() {
+  ui.el.btnStartWatch.addEventListener('click', () => { startWatch(); });
+  ui.el.btnMsgRetry.addEventListener('click', () => { location.reload(); });
+  ui.el.btnMsgHome.addEventListener('click', () => { location.reload(); });
+  ui.el.btnUnmute.addEventListener('click', (ev) => { ev.stopPropagation(); player.unmute(); });
+  ui.el.btnMute.addEventListener('click', () => {
+    const v = ui.el.video;
+    player.setMuted(!v.muted);
+  });
+  ui.el.volume.addEventListener('input', () => {
+    player.setVolume(Number(ui.el.volume.value));
+  });
+  ui.el.btnFullscreen.addEventListener('click', () => { player.toggleFullscreen(); });
+  ui.el.btnRotate.addEventListener('click', async () => {
+    const locked = await player.toggleLandscape();
+    ui.el.btnRotate.classList.toggle('active', locked);
+  });
+  ui.el.btnReconnect.addEventListener('click', () => { fullReconnect(); });
+  ui.el.btnLeave.addEventListener('click', () => { leaveRoom(); });
+  ui.el.btnResume.addEventListener('click', () => { player.resumeIfNeeded(); });
+
+  // Тап по видео в полноэкранном режиме показывает/прячет панели.
+  let lastTap = 0;
+  ui.el.stage.addEventListener('click', (ev) => {
+    if (ev.target.closest('button, input, label')) return;
+    const now = Date.now();
+    if (now - lastTap < 350) { player.toggleFullscreen(); lastTap = 0; return; }
+    lastTap = now;
+    setTimeout(() => { if (lastTap === now) ui.el.stage.classList.toggle('controls-hidden'); }, 380);
+  });
+  ui.el.video.addEventListener('loadedmetadata', updateRotateHint);
+  window.addEventListener('resize', updateRotateHint);
+  window.addEventListener('orientationchange', () => setTimeout(updateRotateHint, 250));
+
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden) {
+      hiddenAt = Date.now();
+      stopStats();
+      return;
+    }
+    handleVisibleReturn();
+  });
+  window.addEventListener('pageshow', (ev) => { if (ev.persisted) handleVisibleReturn(); });
+  window.addEventListener('online', () => {
+    if (sessionActive && signaling && !signaling.authed) signaling.reconnectNow();
+  });
+  window.addEventListener('offline', () => {
+    if (sessionActive) ui.setStatus('Нет сети. Ждём подключения…', 'work');
+  });
+}
+
+async function handleVisibleReturn() {
+  if (!sessionActive) return;
+  // После сворачивания браузер мог приостановить видео и/или соединение.
+  if (started) await player.resumeIfNeeded();
+  const st = peer ? peer.state() : 'new';
+  if (st === 'connected') {
+    ui.setStatus('Подключено', 'ok');
+    startStats();
+  } else if (st === 'failed' || st === 'disconnected' || st === 'closed') {
+    if (signaling && signaling.state === 'open') scheduleFreshConnection(800);
+    else if (signaling) signaling.reconnectNow();
+  } else if (signaling && signaling.state !== 'open' && signaling.state !== 'reconnecting' && signaling.state !== 'fatal') {
+    signaling.reconnectNow();
+  } else {
+    startStats();
+  }
+  if (!wakeLock) acquireWakeLock();
+  void hiddenAt;
+}
+
+/* ------------------------- Wakelock ------------------------- */
+
+async function acquireWakeLock() {
+  try {
+    if (!('wakeLock' in navigator) || wakeLock) return;
+    if (!started || document.visibilityState !== 'visible') return;
+    wakeLock = await navigator.wakeLock.request('screen');
+    wakeLock.addEventListener('release', () => { wakeLock = null; });
+  } catch { wakeLock = null; }
+}
+
+function releaseWakeLock() {
+  try { if (wakeLock) wakeLock.release(); } catch { /* уже */ }
+  wakeLock = null;
+}
+
+init();

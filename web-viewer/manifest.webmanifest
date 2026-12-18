@@ -1,0 +1,11 @@
+{
+  "name": "Screen Share — просмотр трансляции",
+  "short_name": "Screen Share",
+  "description": "Просмотр трансляции экрана с компьютера без установки приложения.",
+  "start_url": "./",
+  "display": "standalone",
+  "orientation": "any",
+  "background_color": "#0b1020",
+  "theme_color": "#0b1020",
+  "icons": []
+}

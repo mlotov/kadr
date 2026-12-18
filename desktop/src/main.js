@@ -1,0 +1,906 @@
+/* Интерфейс Screen Share Desktop: связывает форму, HostSession (отправитель),
+   WatchSession (режим «Смотреть»), настройки и команды Rust. */
+
+import { BUILD_CONFIG } from './config.js';
+import { QUALITIES } from '../shared/constants/index.js';
+import { normalizeSignalingBase } from '../shared/protocol/signaling.js';
+import { normalizeBaseUrl } from '../shared/protocol/invite.js';
+import { loadSettings, saveSettings } from './settings.js';
+import { HostSession } from './sender.js';
+import { WatchSession } from './watch.js';
+import { appVersion, openUrl } from './tauri.js';
+import { renderQr } from './qr.js';
+import { isCaptureSupported, getSources, listAudioDevices } from './capture.js';
+
+const $ = (id) => document.getElementById(id);
+
+const el = {
+  appVersion: $('appVersion'),
+  updateStatus: $('updateStatus'),
+  btnCheckUpdate: $('btnCheckUpdate'),
+  btnOpenSettings: $('btnOpenSettings'),
+
+  hostStatus: $('hostStatus'),
+  hostStatusText: $('hostStatusText'),
+  btnStart: $('btnStart'),
+  btnStop: $('btnStop'),
+  captureWarn: $('captureWarn'),
+
+  sourcesBox: $('sourcesBox'),
+  sourcesCount: $('sourcesCount'),
+  sourceList: $('sourceList'),
+  btnRefreshSources: $('btnRefreshSources'),
+
+  roomName: $('roomName'),
+  quality: $('quality'),
+  fpsCap: $('fpsCap'),
+  maxViewers: $('maxViewers'),
+  micEnabled: $('micEnabled'),
+  micDevice: $('micDevice'),
+  btnRefreshDevices: $('btnRefreshDevices'),
+  systemAudio: $('systemAudio'),
+
+  watchLinkInput: $('watchLinkInput'),
+  btnWatchJoin: $('btnWatchJoin'),
+  watchJoinError: $('watchJoinError'),
+
+  roomEmpty: $('roomEmpty'),
+  roomActive: $('roomActive'),
+  roomNameLabel: $('roomNameLabel'),
+  roomMeta: $('roomMeta'),
+  roomCode: $('roomCode'),
+  qrBox: $('qrBox'),
+  inviteLink: $('inviteLink'),
+  btnCopyInvite: $('btnCopyInvite'),
+  btnOpenInvite: $('btnOpenInvite'),
+  btnRotateInvite: $('btnRotateInvite'),
+  viewerCount: $('viewerCount'),
+  viewerList: $('viewerList'),
+
+  diagQuality: $('diagQuality'),
+  diagRoomState: $('diagRoomState'),
+  diagWebrtc: $('diagWebrtc'),
+  diagResolution: $('diagResolution'),
+  diagFps: $('diagFps'),
+  diagBitrate: $('diagBitrate'),
+  diagRtt: $('diagRtt'),
+  diagJitter: $('diagJitter'),
+  diagLoss: $('diagLoss'),
+  diagPath: $('diagPath'),
+  diagCodec: $('diagCodec'),
+  diagError: $('diagError'),
+
+  settingsDialog: $('settingsDialog'),
+  settingsForm: $('settingsForm'),
+  setSignaling: $('setSignaling'),
+  setViewer: $('setViewer'),
+  settingsError: $('settingsError'),
+  btnSettingsCancel: $('btnSettingsCancel'),
+
+  watchScreen: $('watchScreen'),
+  watchVideo: $('watchVideo'),
+  watchPlaceholder: $('watchPlaceholder'),
+  watchPlaceholderText: $('watchPlaceholderText'),
+  watchUnmute: $('watchUnmute'),
+  watchResult: $('watchResult'),
+  watchResultTitle: $('watchResultTitle'),
+  watchResultText: $('watchResultText'),
+  watchRetry: $('watchRetry'),
+  watchResultClose: $('watchResultClose'),
+  watchTitle: $('watchTitle'),
+  watchState: $('watchState'),
+  watchMute: $('watchMute'),
+  watchVolume: $('watchVolume'),
+  watchFullscreen: $('watchFullscreen'),
+  watchReconnect: $('watchReconnect'),
+  watchLeave: $('watchLeave'),
+  watchQuality: $('watchQuality'),
+  watchPeerState: $('watchPeerState'),
+  watchResolution: $('watchResolution'),
+  watchFps: $('watchFps'),
+  watchBitrate: $('watchBitrate'),
+  watchRtt: $('watchRtt'),
+  watchJitter: $('watchJitter'),
+  watchLoss: $('watchLoss'),
+  watchCodec: $('watchCodec'),
+  watchPath: $('watchPath'),
+  watchError: $('watchError'),
+
+  toastWrap: $('toastWrap'),
+};
+
+const DIAG_IDS = [
+  'diagRoomState', 'diagWebrtc', 'diagResolution', 'diagFps', 'diagBitrate',
+  'diagRtt', 'diagJitter', 'diagLoss', 'diagPath', 'diagCodec', 'diagError',
+];
+
+let settings = loadSettings(BUILD_CONFIG);
+let sources = [];
+let audioDevices = { inputs: [], outputs: [], canSelectOutput: false };
+let captureSupported = true;
+let renderedInviteKey = '';
+let lastWatchLink = '';
+let currentVersion = cleanBuildValue(BUILD_CONFIG.appVersion) || '';
+let pendingUpdateUrl = '';
+let updateBusy = false;
+
+function cleanBuildValue(v) {
+  return typeof v === 'string' && v && !v.includes('__') ? v : '';
+}
+
+/* ------------------------- Уведомления ------------------------- */
+
+function showToast(text, kind = 'info', ttl = 4500) {
+  if (!text) return;
+  while (el.toastWrap.children.length >= 4) el.toastWrap.firstElementChild.remove();
+  const node = document.createElement('div');
+  node.className = 'toast';
+  node.dataset.kind = kind;
+  node.textContent = text;
+  el.toastWrap.appendChild(node);
+  setTimeout(() => { try { node.remove(); } catch { /* уже */ } }, ttl);
+}
+
+/* ------------------------- Заполнение формы ------------------------- */
+
+function fillSelect(select, options) {
+  select.textContent = '';
+  for (const [value, label] of options) {
+    const opt = document.createElement('option');
+    opt.value = String(value);
+    opt.textContent = label;
+    select.appendChild(opt);
+  }
+}
+
+function initSelects() {
+  fillSelect(el.quality, QUALITIES.map((q) => [
+    q.height,
+    `${q.label} — ${q.height}p, до ${(q.bitrate / 1e6).toLocaleString('ru-RU')} Мбит/с`,
+  ]));
+  fillSelect(el.fpsCap, [
+    [60, '60 к/с'],
+    [30, '30 к/с'],
+    [24, '24 к/с'],
+    [15, '15 к/с'],
+  ]);
+  const maxViewersOptions = [];
+  for (let i = 1; i <= 4; i++) {
+    const word = i === 1 ? 'зритель' : (i < 5 ? 'зрителя' : 'зрителей');
+    maxViewersOptions.push([i, `${i} ${word}`]);
+  }
+  fillSelect(el.maxViewers, maxViewersOptions);
+}
+
+function applySettingsToControls() {
+  el.roomName.value = settings.roomName || '';
+  el.quality.value = String(settings.qualityHeight);
+  el.fpsCap.value = String(settings.fpsCap);
+  el.maxViewers.value = String(Math.max(1, Math.min(4, settings.maxViewers || 2)));
+  el.micEnabled.checked = !!settings.micEnabled;
+  el.systemAudio.checked = !!settings.systemAudio;
+  syncMicControls();
+}
+
+function syncMicControls() {
+  el.micDevice.disabled = !settings.micEnabled || audioDevices.inputs.length === 0;
+}
+
+function persist() {
+  saveSettings(settings);
+}
+
+/* ------------------------- Источники захвата ------------------------- */
+
+async function refreshSources() {
+  if (!el.sourceList) return;
+  el.sourceList.textContent = '';
+  const loading = document.createElement('div');
+  loading.className = 'source-empty';
+  loading.textContent = 'Загружаем список мониторов и окон…';
+  el.sourceList.appendChild(loading);
+  sources = await getSources();
+  // Сохранённый источник мог исчезнуть (окно закрыли) — сбрасываем выбор.
+  if (settings.sourceId && !sources.some((s) => s.id === settings.sourceId)) {
+    settings.sourceId = '';
+    persist();
+  }
+  renderSources();
+}
+
+function renderSources() {
+  el.sourceList.textContent = '';
+  const monitors = sources.filter((s) => s.kind === 'monitor');
+  const windows = sources.filter((s) => s.kind === 'window');
+  el.sourcesCount.textContent = sources.length
+    ? `${monitors.length} экр. · ${windows.length} окн.`
+    : '';
+
+  if (sources.length === 0) {
+    const empty = document.createElement('div');
+    empty.className = 'source-empty';
+    empty.textContent = 'Список недоступен (системный выбор всё равно откроется при запуске).';
+    el.sourceList.appendChild(empty);
+    return;
+  }
+
+  const addItem = (src) => {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'source-item';
+    btn.setAttribute('role', 'listitem');
+    btn.setAttribute('aria-pressed', settings.sourceId === src.id ? 'true' : 'false');
+
+    const kind = document.createElement('span');
+    kind.className = 'source-kind';
+    kind.dataset.kind = src.kind;
+    kind.textContent = src.kind === 'monitor' ? 'ЭКРАН' : 'ОКНО';
+    btn.appendChild(kind);
+
+    const title = document.createElement('span');
+    title.className = 'source-title';
+    title.textContent = src.title || (src.kind === 'monitor' ? 'Монитор' : 'Окно');
+    btn.appendChild(title);
+
+    const meta = document.createElement('span');
+    meta.className = 'source-meta';
+    const parts = [];
+    if (src.kind === 'window' && src.app) parts.push(src.app);
+    if (src.width && src.height) parts.push(`${src.width}×${src.height}`);
+    if (src.kind === 'monitor' && src.primary) parts.push('основной');
+    meta.textContent = parts.join(' · ');
+    btn.appendChild(meta);
+
+    btn.addEventListener('click', () => {
+      settings.sourceId = settings.sourceId === src.id ? '' : src.id;
+      persist();
+      renderSources();
+    });
+    el.sourceList.appendChild(btn);
+  };
+  for (const s of sources) addItem(s);
+}
+
+/* ------------------------- Устройства звука ------------------------- */
+
+async function refreshDevices() {
+  audioDevices = await listAudioDevices();
+  const select = el.micDevice;
+  select.textContent = '';
+  const def = document.createElement('option');
+  def.value = '';
+  def.textContent = 'Микрофон по умолчанию';
+  select.appendChild(def);
+  for (const d of audioDevices.inputs) {
+    const opt = document.createElement('option');
+    opt.value = d.deviceId;
+    opt.textContent = d.label;
+    select.appendChild(opt);
+  }
+  if (settings.micDeviceId && !audioDevices.inputs.some((d) => d.deviceId === settings.micDeviceId)) {
+    // Устройство отключили — возвращаемся к микрофону по умолчанию.
+    settings.micDeviceId = '';
+    persist();
+  }
+  select.value = settings.micDeviceId || '';
+  syncMicControls();
+}
+
+/* ------------------------- Отправитель (HostSession) ------------------------- */
+
+function setHostStatus(text, kind = 'idle') {
+  el.hostStatus.dataset.kind = kind;
+  el.hostStatusText.textContent = text;
+}
+
+function resetDiagnostics() {
+  for (const id of DIAG_IDS) el[id].textContent = '—';
+  el.diagQuality.textContent = '';
+}
+
+function formatDiag(d) {
+  const s = d || {};
+  return {
+    diagRoomState: s.roomState || '—',
+    diagWebrtc: s.webrtcState || '—',
+    diagResolution: s.resolution || '—',
+    diagFps: s.fps != null ? `${Math.round(s.fps)} к/с` : '—',
+    diagBitrate: s.bitrateMbps != null ? `${Number(s.bitrateMbps).toFixed(1)} Мбит/с` : '—',
+    diagRtt: s.rttMs != null ? `${s.rttMs} мс` : '—',
+    diagJitter: s.jitterMs != null ? `${s.jitterMs} мс` : '—',
+    diagLoss: s.lossPct != null ? `${Number(s.lossPct).toFixed(1)} %` : '—',
+    diagPath: s.path
+      ? (s.path === 'TURN' ? 'TURN (ретранслятор)' : `P2P (${s.localType || '?'} → ${s.remoteType || '?'})`)
+      : '—',
+    diagCodec: s.codec || '—',
+    diagError: s.lastError || '—',
+  };
+}
+
+function renderDiagnostics(d) {
+  const values = formatDiag(d);
+  for (const id of DIAG_IDS) el[id].textContent = values[id];
+  el.diagQuality.textContent = d && d.qualityLabel ? `Качество: ${d.qualityLabel}` : '';
+}
+
+function stateLabel(state) {
+  switch (state) {
+    case 'connected': return 'подключён';
+    case 'connecting': return 'соединяется…';
+    case 'new': return 'ждёт ответа…';
+    case 'disconnected': return 'связь прервалась, восстанавливаем…';
+    case 'failed': return 'ошибка соединения, перезапуск…';
+    case 'closed': return 'закрыт';
+    default: return 'ожидает';
+  }
+}
+
+function renderViewers(list, maxViewers) {
+  el.viewerList.textContent = '';
+  if (!list || list.length === 0) {
+    const empty = document.createElement('div');
+    empty.className = 'viewer-empty';
+    empty.textContent = 'Пока никто не подключился. Отправьте зрителю ссылку или QR-код.';
+    el.viewerList.appendChild(empty);
+    return;
+  }
+  for (const v of list) {
+    const item = document.createElement('div');
+    item.className = 'viewer-item';
+
+    const dot = document.createElement('span');
+    dot.className = 'viewer-dot';
+    dot.dataset.state = v.state || 'new';
+    item.appendChild(dot);
+
+    const info = document.createElement('div');
+    info.className = 'viewer-info';
+    const name = document.createElement('div');
+    name.className = 'viewer-name';
+    name.textContent = v.name || 'Зритель';
+    info.appendChild(name);
+    const sub = document.createElement('div');
+    sub.className = 'viewer-sub';
+    const parts = [v.stateLabel || stateLabel(v.state)];
+    if (v.qualityLabel) parts.push(`качество ${v.qualityLabel}`);
+    if (v.stats && v.stats.width) {
+      parts.push(v.stats.resolution);
+      parts.push(`${Math.round(v.stats.fps)} к/с`);
+      parts.push(`${Number(v.stats.bitrateMbps).toFixed(1)} Мбит/с`);
+      if (v.stats.path) parts.push(v.stats.path);
+    }
+    if (v.iceRestarts > 0) parts.push(`ICE-рестартов: ${v.iceRestarts}`);
+    sub.textContent = parts.join(' · ');
+    info.appendChild(sub);
+    item.appendChild(info);
+
+    const kick = document.createElement('button');
+    kick.type = 'button';
+    kick.className = 'btn ghost small viewer-kick';
+    kick.dataset.kick = v.id;
+    kick.textContent = 'Отключить';
+    kick.title = 'Отключить зрителя (его приглашение продолжит работать для других)';
+    item.appendChild(kick);
+
+    el.viewerList.appendChild(item);
+  }
+}
+
+function renderHost() {
+  const running = host.running;
+  const active = host.active;
+
+  el.btnStart.hidden = running;
+  el.btnStop.hidden = !running;
+  el.btnStart.disabled = host.starting || !captureSupported;
+  el.btnStop.disabled = !!(host.closing && !running);
+
+  // Параметры, которые нельзя менять на ходу.
+  el.roomName.disabled = running;
+  el.fpsCap.disabled = running;
+  el.maxViewers.disabled = running;
+  el.micEnabled.disabled = running;
+  el.systemAudio.disabled = running;
+  el.btnRefreshDevices.disabled = running;
+  el.btnRefreshSources.disabled = running;
+  el.quality.disabled = !active && host.starting;
+  syncMicControls();
+
+  el.roomEmpty.hidden = active;
+  el.roomActive.hidden = !active;
+
+  if (active && host.room) {
+    const room = host.room;
+    el.roomNameLabel.textContent = room.name || 'Трансляция экрана';
+    el.roomCode.textContent = room.roomId;
+
+    const meta = [];
+    if (room.expiresAt) {
+      const until = new Date(room.expiresAt);
+      const time = until.toLocaleTimeString('ru-RU', { hour: '2-digit', minute: '2-digit' });
+      const sameDay = until.toDateString() === new Date().toDateString();
+      meta.push(sameDay ? `до ${time}` : `до ${until.toLocaleDateString('ru-RU')} ${time}`);
+    }
+    meta.push(`зрителей до ${room.maxViewers}`);
+    el.roomMeta.textContent = meta.join(' · ');
+
+    el.inviteLink.value = host.inviteUrl || '';
+    el.btnRotateInvite.disabled = !host.inviteUrl;
+    el.btnOpenInvite.disabled = !host.inviteUrl;
+
+    const key = `${room.roomId}|${room.inviteToken}|${host.inviteUrl}`;
+    if (key !== renderedInviteKey) {
+      renderedInviteKey = key;
+      if (host.inviteUrl) renderQr(el.qrBox, host.inviteUrl, { size: 184, quiet: 3 });
+      else el.qrBox.textContent = '';
+    }
+
+    const viewers = host.getViewers();
+    const connected = viewers.filter((v) => v.state === 'connected').length;
+    el.viewerCount.textContent = `${connected} в эфире · ${viewers.length} из ${room.maxViewers}`;
+    renderViewers(viewers, room.maxViewers);
+    renderDiagnostics(host.getDiagnostics());
+  } else {
+    renderedInviteKey = '';
+    el.viewerCount.textContent = '';
+    resetDiagnostics();
+  }
+}
+
+function onHostEvent(type, payload) {
+  switch (type) {
+    case 'state':
+      renderHost();
+      break;
+    case 'status':
+      if (payload) setHostStatus(payload.text || '', payload.kind || 'work');
+      break;
+    case 'toast':
+      if (payload) showToast(payload.text, payload.kind || 'info');
+      break;
+    case 'diag':
+      if (host.active && payload) renderDiagnostics(payload);
+      break;
+    case 'stopped':
+      onHostStopped(payload || {});
+      break;
+    case 'need-settings':
+      openSettings();
+      break;
+    default:
+      break;
+  }
+}
+
+function onHostStopped(payload) {
+  const reason = payload.reason || 'user';
+  if (reason === 'user') {
+    setHostStatus('Трансляция остановлена', 'idle');
+    showToast('Трансляция остановлена, комната закрыта.', 'info');
+  } else if (reason === 'capture-ended') {
+    setHostStatus('Захват экрана прекращён', 'idle');
+    showToast('Демонстрация остановлена: источник захвата закрыт или остановлен из системы.', 'info', 6000);
+  } else if (reason === 'room-closed') {
+    const title = payload.title || 'Комната закрыта';
+    const text = payload.text || 'Сервер закрыл комнату. Начните трансляцию заново.';
+    setHostStatus(title, 'error');
+    showToast(`${title}. ${text}`, 'error', 9000);
+  }
+}
+
+const host = new HostSession({
+  emit: onHostEvent,
+  getSettings: () => settings,
+  getSources: () => sources,
+});
+
+/* ------------------------- Приглашение ------------------------- */
+
+async function copyText(text, input) {
+  if (!text) return false;
+  try {
+    if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+      await navigator.clipboard.writeText(text);
+      return true;
+    }
+  } catch { /* ниже — запасной способ */ }
+  try {
+    input.focus();
+    input.select();
+    return document.execCommand('copy');
+  } catch {
+    return false;
+  }
+}
+
+/* ------------------------- Настройки ------------------------- */
+
+function openSettings() {
+  el.setSignaling.value = settings.signalingBaseUrl || '';
+  el.setViewer.value = settings.viewerBaseUrl || '';
+  el.settingsError.hidden = true;
+  el.settingsError.textContent = '';
+  if (typeof el.settingsDialog.showModal === 'function') {
+    if (!el.settingsDialog.open) el.settingsDialog.showModal();
+  } else {
+    el.settingsDialog.setAttribute('open', '');
+  }
+}
+
+function closeSettings() {
+  if (typeof el.settingsDialog.close === 'function') el.settingsDialog.close();
+  else el.settingsDialog.removeAttribute('open');
+}
+
+function isLocalHttp(url) {
+  return /^http:\/\/(localhost|127\.0\.0\.1)(:|\/|$)/i.test(url);
+}
+
+function saveSettingsFromDialog() {
+  const rawSig = el.setSignaling.value.trim();
+  const rawViewer = el.setViewer.value.trim();
+  const sig = rawSig ? normalizeSignalingBase(rawSig) : '';
+  const viewer = rawViewer ? normalizeBaseUrl(rawViewer) : '';
+  let error = '';
+  if (rawSig && !sig) error = 'Адрес сервера сигнализации указан неверно. Пример: https://screen-share-signaling.имя.workers.dev';
+  else if (rawSig && sig.startsWith('http://') && !isLocalHttp(sig)) error = 'Для сервера сигнализации нужен https:// (http:// допустим только для localhost при отладке).';
+  else if (rawViewer && !viewer) error = 'Адрес сайта просмотра указан неверно. Пример: https://screen-share.pages.dev';
+  else if (rawViewer && viewer.startsWith('http://') && !isLocalHttp(viewer)) error = 'Для сайта просмотра нужен https:// (http:// допустим только для localhost при отладке).';
+  if (error) {
+    el.settingsError.textContent = error;
+    el.settingsError.hidden = false;
+    return;
+  }
+  const sigChanged = sig !== settings.signalingBaseUrl;
+  settings.signalingBaseUrl = sig;
+  settings.viewerBaseUrl = viewer;
+  persist();
+  closeSettings();
+  showToast('Настройки сохранены.', 'ok', 3000);
+  // Адрес сигнализации изменён на ходу — пересоздаём приглашение при активной трансляции.
+  if (sigChanged && host.active) {
+    showToast('Новый адрес сервера сигнализации начнёт действовать со следующей трансляции.', 'info', 5000);
+    host.rebuildInvite && host.rebuildInvite();
+  }
+}
+
+/* ------------------------- Проверка обновлений ------------------------- */
+
+function compareVersions(a, b) {
+  const pa = String(a || '').replace(/^v/i, '').split(/[.+-]/).map((x) => parseInt(x, 10));
+  const pb = String(b || '').replace(/^v/i, '').split(/[.+-]/).map((x) => parseInt(x, 10));
+  for (let i = 0; i < Math.max(pa.length, pb.length); i++) {
+    const x = Number.isFinite(pa[i]) ? pa[i] : 0;
+    const y = Number.isFinite(pb[i]) ? pb[i] : 0;
+    if (x !== y) return x > y ? 1 : -1;
+  }
+  return 0;
+}
+
+async function checkForUpdates() {
+  if (updateBusy) return;
+  if (pendingUpdateUrl) {
+    const url = pendingUpdateUrl;
+    const ok = await openUrl(url);
+    if (!ok) showToast('Не удалось открыть браузер. Страница релиза: ' + url, 'error', 8000);
+    return;
+  }
+  const repo = cleanBuildValue(BUILD_CONFIG.repo) || 'mlotov/screen_share';
+  if (!/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(repo)) return;
+  updateBusy = true;
+  el.btnCheckUpdate.disabled = true;
+  el.updateStatus.hidden = false;
+  el.updateStatus.textContent = 'Проверяем обновления…';
+  try {
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 10000);
+    let res;
+    try {
+      res = await fetch(`https://api.github.com/repos/${repo}/releases/latest`, {
+        headers: { accept: 'application/vnd.github+json' },
+        signal: ctrl.signal,
+        cache: 'no-store',
+      });
+    } finally {
+      clearTimeout(timer);
+    }
+    if (res.status === 404) {
+      el.updateStatus.textContent = 'Опубликованных релизов пока нет.';
+      return;
+    }
+    if (!res.ok) throw new Error('HTTP ' + res.status);
+    const data = await res.json();
+    const latest = String(data && data.tag_name ? data.tag_name : '').replace(/^v/i, '');
+    const url = data && typeof data.html_url === 'string' && /^https:\/\/github\.com\//.test(data.html_url) ? data.html_url : '';
+    if (!latest) {
+      el.updateStatus.textContent = 'Не удалось определить версию релиза.';
+      return;
+    }
+    if (!currentVersion) {
+      el.updateStatus.textContent = `Последний релиз: ${latest}.`;
+      return;
+    }
+    if (compareVersions(latest, currentVersion) > 0) {
+      el.updateStatus.textContent = `Доступна версия ${latest}.`;
+      el.btnCheckUpdate.textContent = `Скачать ${latest}`;
+      if (url) pendingUpdateUrl = url;
+    } else {
+      el.updateStatus.textContent = `Установлена последняя версия (${currentVersion}).`;
+    }
+  } catch (err) {
+    const aborted = err && err.name === 'AbortError';
+    el.updateStatus.textContent = aborted ? 'Сервер обновлений не ответил.' : 'Не удалось проверить обновления.';
+  } finally {
+    updateBusy = false;
+    el.btnCheckUpdate.disabled = false;
+  }
+}
+
+/* ------------------------- Режим «Смотреть» (WatchSession) ------------------------- */
+
+const watch = new WatchSession({
+  emit: (type) => { if (type === 'watch') renderWatch(); },
+});
+
+function peerStateLabel(st) {
+  switch (st) {
+    case 'new': return 'новое';
+    case 'connecting': return 'соединяется…';
+    case 'connected': return 'подключено';
+    case 'disconnected': return 'связь прервалась';
+    case 'failed': return 'ошибка';
+    case 'closed': return 'закрыто';
+    default: return st || '—';
+  }
+}
+
+function renderWatch() {
+  const v = watch.getView();
+  const show = v.active || v.state === 'ended';
+  if (!show) {
+    if (!el.watchScreen.hidden) el.watchScreen.hidden = true;
+    return;
+  }
+  el.watchScreen.hidden = false;
+
+  el.watchTitle.textContent = v.room && v.room.name
+    ? `${v.room.name} · ${v.room.id}`
+    : 'Просмотр трансляции';
+
+  const stateTexts = {
+    connecting: 'Подключение…',
+    waiting: 'Ожидаем видео…',
+    connected: 'В эфире',
+    reconnecting: 'Переподключение…',
+    ended: 'Завершено',
+    idle: '',
+  };
+  const stateKinds = {
+    connecting: 'work', waiting: 'work', connected: 'ok', reconnecting: 'work', ended: 'idle', idle: 'idle',
+  };
+  el.watchState.textContent = stateTexts[v.state] || v.state;
+  el.watchState.dataset.kind = stateKinds[v.state] || 'idle';
+
+  const waiting = v.state === 'connecting' || v.state === 'waiting' || v.state === 'reconnecting';
+  el.watchPlaceholder.hidden = !waiting;
+  if (waiting) {
+    el.watchPlaceholderText.textContent = v.state === 'waiting'
+      ? 'Ожидаем, пока отправитель начнёт передачу…'
+      : v.state === 'reconnecting'
+        ? 'Восстанавливаем соединение…'
+        : 'Подключаемся к отправителю…';
+  }
+
+  el.watchUnmute.hidden = !(v.state === 'connected' && v.needUnmute && v.muted);
+
+  const hasResult = !!v.result;
+  el.watchResult.hidden = !hasResult;
+  if (hasResult) {
+    el.watchResultTitle.textContent = v.result.title || 'Просмотр завершён';
+    el.watchResultText.textContent = v.result.text || '';
+    el.watchRetry.hidden = !lastWatchLink;
+  }
+
+  if (v.lastError && !hasResult) {
+    el.watchError.textContent = v.lastError;
+    el.watchError.hidden = false;
+  } else {
+    el.watchError.hidden = true;
+  }
+
+  el.watchMute.dataset.muted = v.muted ? '1' : '0';
+  el.watchMute.textContent = v.muted ? '🔇' : '🔊';
+  el.watchMute.title = v.muted ? 'Включить звук' : 'Выключить звук';
+  el.watchMute.setAttribute('aria-label', el.watchMute.title);
+  if (document.activeElement !== el.watchVolume) el.watchVolume.value = String(v.volume);
+
+  el.watchQuality.textContent = v.quality
+    ? `${v.quality.label} (${v.quality.manual ? 'вручную' : 'авто'})`
+    : '—';
+  el.watchPeerState.textContent = peerStateLabel(v.peerState);
+  const s = v.statsLine;
+  el.watchResolution.textContent = s ? s.resolution : '—';
+  el.watchFps.textContent = s ? s.fps + ' к/с' : '—';
+  el.watchBitrate.textContent = s ? s.bitrate : '—';
+  el.watchRtt.textContent = s ? s.rtt : '—';
+  el.watchJitter.textContent = s ? s.jitter : '—';
+  el.watchLoss.textContent = s ? s.loss : '—';
+  el.watchCodec.textContent = s ? s.codec : '—';
+  el.watchPath.textContent = s ? s.path : '—';
+}
+
+async function joinWatch(linkText) {
+  const text = String(linkText || '').trim();
+  el.watchJoinError.hidden = true;
+  el.watchJoinError.textContent = '';
+  if (!text) {
+    el.watchJoinError.textContent = 'Вставьте ссылку-приглашение.';
+    el.watchJoinError.hidden = false;
+    return;
+  }
+  lastWatchLink = text;
+  watch.attachVideo(el.watchVideo);
+  const res = await watch.join(text, settings);
+  if (!res || !res.ok) {
+    const message = (res && res.error) || 'Не удалось начать просмотр.';
+    el.watchJoinError.textContent = message;
+    el.watchJoinError.hidden = false;
+  }
+}
+
+function leaveWatch() {
+  watch.leave(true);
+  el.watchScreen.hidden = true;
+  if (document.fullscreenElement) {
+    try { document.exitFullscreen().catch(() => {}); } catch { /* уже */ }
+  }
+}
+
+async function toggleWatchFullscreen() {
+  try {
+    if (document.fullscreenElement) await document.exitFullscreen();
+    else await el.watchScreen.requestFullscreen();
+  } catch { /* полноэкранный режим недоступен */ }
+}
+
+/* ------------------------- Привязка событий ------------------------- */
+
+function bind() {
+  // Запуск и остановка трансляции.
+  el.btnStart.addEventListener('click', () => { host.start(); });
+  el.btnStop.addEventListener('click', () => { host.stop('user'); });
+
+  el.btnRefreshSources.addEventListener('click', () => { refreshSources(); });
+  el.btnRefreshDevices.addEventListener('click', async () => { await refreshDevices(); showToast('Список устройств обновлён.', 'info', 2500); });
+
+  el.btnOpenSettings.addEventListener('click', openSettings);
+  el.btnSettingsCancel.addEventListener('click', closeSettings);
+  el.settingsForm.addEventListener('submit', (e) => { e.preventDefault(); saveSettingsFromDialog(); });
+  el.settingsDialog.addEventListener('click', (e) => { if (e.target === el.settingsDialog) closeSettings(); });
+
+  el.btnCheckUpdate.addEventListener('click', () => { checkForUpdates(); });
+
+  // Параметры.
+  el.roomName.addEventListener('input', () => {
+    settings.roomName = el.roomName.value.replace(/[\u0000-\u001f\u007f]/g, ' ').slice(0, 48);
+    persist();
+  });
+  el.quality.addEventListener('change', () => {
+    const h = Number(el.quality.value);
+    if (!QUALITIES.some((q) => q.height === h)) return;
+    settings.qualityHeight = h;
+    persist();
+    if (host.active) host.setQuality(h);
+  });
+  el.fpsCap.addEventListener('change', () => {
+    const f = Number(el.fpsCap.value);
+    if (![15, 24, 30, 60].includes(f)) return;
+    settings.fpsCap = f;
+    persist();
+  });
+  el.maxViewers.addEventListener('change', () => {
+    const m = Math.max(1, Math.min(4, Number(el.maxViewers.value) || 2));
+    settings.maxViewers = m;
+    persist();
+  });
+  el.micEnabled.addEventListener('change', () => {
+    settings.micEnabled = el.micEnabled.checked;
+    persist();
+    syncMicControls();
+  });
+  el.micDevice.addEventListener('change', () => {
+    settings.micDeviceId = el.micDevice.value || '';
+    persist();
+  });
+  el.systemAudio.addEventListener('change', () => {
+    settings.systemAudio = el.systemAudio.checked;
+    persist();
+  });
+
+  // Приглашение.
+  el.btnCopyInvite.addEventListener('click', async () => {
+    const ok = await copyText(el.inviteLink.value, el.inviteLink);
+    if (ok) showToast('Ссылка скопирована. Отправьте её зрителю.', 'ok', 3000);
+    else showToast('Не удалось скопировать автоматически — выделите ссылку в поле и нажмите Ctrl+C.', 'error', 6000);
+  });
+  el.inviteLink.addEventListener('focus', () => { try { el.inviteLink.select(); } catch { /* нет */ } });
+  el.btnOpenInvite.addEventListener('click', async () => {
+    if (!host.inviteUrl) return;
+    const ok = await openUrl(host.inviteUrl);
+    if (!ok) showToast('Не удалось открыть браузер. Скопируйте ссылку и откройте её вручную.', 'error', 5000);
+  });
+  el.btnRotateInvite.addEventListener('click', () => { host.rotateInvite(); });
+
+  // Список зрителей: делегирование для кнопок «Отключить».
+  el.viewerList.addEventListener('click', (e) => {
+    const target = e.target && e.target.closest ? e.target.closest('button[data-kick]') : null;
+    if (!target) return;
+    const id = target.dataset.kick;
+    if (id) host.kickViewer(id);
+  });
+
+  // Режим «Смотреть».
+  el.btnWatchJoin.addEventListener('click', () => { joinWatch(el.watchLinkInput.value); });
+  el.watchLinkInput.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') { e.preventDefault(); joinWatch(el.watchLinkInput.value); }
+  });
+  el.btnWatchJoin.disabled = false;
+
+  el.watchMute.addEventListener('click', () => { watch.toggleMute(); });
+  el.watchVolume.addEventListener('input', () => { watch.setVolume(Number(el.watchVolume.value)); });
+  el.watchFullscreen.addEventListener('click', () => { toggleWatchFullscreen(); });
+  el.watchReconnect.addEventListener('click', () => {
+    if (watch.active) watch.reconnectNow();
+    else if (lastWatchLink) joinWatch(lastWatchLink);
+  });
+  el.watchUnmute.addEventListener('click', () => { watch.enableSound(); });
+  el.watchLeave.addEventListener('click', leaveWatch);
+  el.watchResultClose.addEventListener('click', leaveWatch);
+  el.watchRetry.addEventListener('click', () => { if (lastWatchLink) joinWatch(lastWatchLink); });
+  el.watchVideo.addEventListener('click', () => {
+    if (watch.needUnmute && watch.muted) watch.enableSound();
+  });
+
+  document.addEventListener('visibilitychange', () => {
+    if (!document.hidden) watch.onVisibilityReturn();
+  });
+
+  window.addEventListener('beforeunload', () => {
+    try { watch.leave(true); } catch { /* уже */ }
+    try { host.destroy(); } catch { /* уже */ }
+  });
+}
+
+/* ------------------------- Старт приложения ------------------------- */
+
+async function init() {
+  initSelects();
+  applySettingsToControls();
+  bind();
+
+  captureSupported = isCaptureSupported();
+  if (!captureSupported) {
+    el.captureWarn.textContent = 'WebView2 в этой системе не поддерживает захват экрана (getDisplayMedia). Обновите Microsoft Edge WebView2 Runtime или Windows 10/11 и перезапустите приложение.';
+    el.captureWarn.hidden = false;
+  }
+
+  renderHost();
+  resetDiagnostics();
+  setHostStatus('Готово к запуску', 'idle');
+
+  // Версия приложения (из Rust) и заголовок окна.
+  try {
+    const v = await appVersion(cleanBuildValue(BUILD_CONFIG.appVersion));
+    if (v) {
+      currentVersion = String(v);
+      el.appVersion.textContent = 'v' + currentVersion;
+      el.appVersion.hidden = false;
+    }
+  } catch { /* необязательно */ }
+
+  // Список источников и устройств подгружаем параллельно.
+  refreshSources();
+  refreshDevices();
+}
+
+init();

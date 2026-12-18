@@ -1,10 +1,16 @@
 {
   "name": "screen-share",
-  "version": "2.0.0",
+  "version": "3.0.0",
   "private": true,
-  "description": "Трансляция экрана и голосовой чат через браузер, без сервера",
+  "type": "module",
+  "description": "Screen Share: Desktop (Tauri 2 + WebView2) и Mobile Web Viewer с WebRTC P2P и сервером сигнализации на Cloudflare Workers",
   "scripts": {
     "test": "node --test tests/",
-    "check": "node --check app.js && node --check codec.js"
+    "build:web": "node scripts/build-web.mjs",
+    "build:desktop": "node scripts/build-desktop.mjs",
+    "icons": "node desktop/scripts/make-icons.mjs",
+    "signaling:dev": "npm --prefix signaling-server run dev",
+    "signaling:test": "node signaling-server/test-e2e.mjs",
+    "signaling:dry-run": "npm --prefix signaling-server run dry-run"
   }
 }

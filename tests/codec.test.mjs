@@ -1,4 +1,4 @@
-/* Тесты кодека: SS6 encode/decode, старые форматы, повреждённые коды.
+﻿/* Тесты кодека: SS6 encode/decode, старые форматы, повреждённые коды.
    Запуск: node --test tests/  (или npm test) */
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -9,7 +9,7 @@ import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
 
 const here = dirname(fileURLToPath(import.meta.url));
-const codecSrc = readFileSync(join(here, '..', 'codec.js'), 'utf8');
+const codecSrc = readFileSync(join(here, '..', 'shared', 'codec', 'codec.js'), 'utf8');
 
 function loadCodec(src) {
   const sb = {

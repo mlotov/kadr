@@ -1,0 +1,124 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#0b1020">
+  <meta name="description" content="Screen Share — просмотр трансляции экрана с компьютера прямо в браузере телефона. Без установки приложений.">
+  <meta name="format-detection" content="telephone=no">
+  <title>Screen Share — просмотр трансляции</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%236c8cff'/%3E%3Crect x='12' y='16' width='40' height='26' rx='4' fill='none' stroke='%23fff' stroke-width='4'/%3E%3Cpath d='M24 50h16M32 42v8' stroke='%23fff' stroke-width='4' stroke-linecap='round'/%3E%3C/svg%3E">
+  <link rel="manifest" href="/manifest.webmanifest">
+  <link rel="stylesheet" href="/styles/viewer.css">
+</head>
+<body>
+<div id="app" class="app" data-screen="loading" data-state="idle">
+
+  <!-- Загрузка / проверка приглашения -->
+  <section id="screen-loading" class="screen screen-center">
+    <div class="brand"><span class="brand-mark" aria-hidden="true"></span><span>Screen Share</span></div>
+    <div class="spinner" aria-hidden="true"></div>
+    <h1 class="title">Проверяем приглашение…</h1>
+    <p class="muted">Соединяемся с сервером сигнализации</p>
+  </section>
+
+  <!-- Ошибка / завершение -->
+  <section id="screen-message" class="screen screen-center" hidden>
+    <div class="brand"><span class="brand-mark" aria-hidden="true"></span><span>Screen Share</span></div>
+    <div id="msgIcon" class="msg-icon" data-kind="info" aria-hidden="true">i</div>
+    <h1 id="msgTitle" class="title">…</h1>
+    <p id="msgText" class="muted msg-text"></p>
+    <div class="msg-actions">
+      <button id="btnMsgRetry" class="btn primary" type="button" hidden>Попробовать снова</button>
+      <button id="btnMsgHome" class="btn" type="button" hidden>Открыть заново</button>
+    </div>
+  </section>
+
+  <!-- Старт: пользовательское действие для звука (iOS Safari, Chrome) -->
+  <section id="screen-start" class="screen screen-center" hidden>
+    <div class="brand"><span class="brand-mark" aria-hidden="true"></span><span>Screen Share</span></div>
+    <p class="eyebrow">Вам показывают экран</p>
+    <h1 id="startRoomName" class="title">Трансляция экрана</h1>
+    <p class="muted msg-text">Нажмите кнопку, чтобы начать просмотр. Звук включится по нажатию — так требуют Safari и Chrome на телефоне.</p>
+    <button id="btnStartWatch" class="btn primary big" type="button">
+      <span class="play-icon" aria-hidden="true">▶</span> Начать просмотр
+    </button>
+    <p id="startHint" class="hint" hidden></p>
+    <p class="hint">Приложение устанавливать не нужно. Видео идёт напрямую с компьютера отправителя.</p>
+  </section>
+
+  <!-- Просмотр -->
+  <section id="screen-room" class="room" hidden>
+    <div class="stage" id="stage">
+      <video id="remoteVideo" class="video" playsinline webkit-playsinline autoplay muted preload="auto"></video>
+
+      <div id="videoPlaceholder" class="placeholder">
+        <div class="spinner" aria-hidden="true"></div>
+        <span id="placeholderText">Ожидаем видео…</span>
+      </div>
+
+      <button id="btnUnmute" class="unmute-overlay" type="button" hidden>🔊 Включить звук</button>
+
+      <header class="topbar">
+        <div class="brand small"><span class="brand-mark" aria-hidden="true"></span><span class="brand-name">Screen Share</span></div>
+        <div class="room-title">
+          <span id="roomName">Трансляция экрана</span>
+          <span id="roomCode" class="chip"></span>
+        </div>
+        <div id="connPill" class="status" data-kind="work">
+          <span class="status-dot" aria-hidden="true"></span>
+          <span id="connText">Подключение…</span>
+        </div>
+      </header>
+
+      <div class="stats-bar" id="statsBar" aria-label="Параметры трансляции">
+        <div class="stat"><span class="stat-label">Качество</span><span class="stat-value" id="statQuality" data-level="unknown">—</span></div>
+        <div class="stat"><span class="stat-label">Разрешение</span><span class="stat-value" id="statResolution">—</span></div>
+        <div class="stat"><span class="stat-label">FPS</span><span class="stat-value" id="statFps">—</span></div>
+        <div class="stat"><span class="stat-label">Битрейт</span><span class="stat-value" id="statBitrate">—</span></div>
+        <div class="stat"><span class="stat-label">Отклик</span><span class="stat-value" id="statRtt">—</span></div>
+        <div class="stat"><span class="stat-label">Потери</span><span class="stat-value" id="statLoss">—</span></div>
+      </div>
+
+      <div class="controls" id="controls">
+        <button id="btnMute" class="ctl" type="button" data-muted="0" aria-label="Выключить звук" title="Выключить звук">🔊</button>
+        <label class="vol" title="Громкость">
+          <span class="sr-only">Громкость</span>
+          <input id="volume" type="range" min="0" max="1" step="0.05" value="1" aria-label="Громкость">
+        </label>
+        <button id="btnFullscreen" class="ctl" type="button" aria-label="Во весь экран" title="Во весь экран">⛶</button>
+        <button id="btnRotate" class="ctl" type="button" aria-label="Повернуть экран" title="Повернуть экран" hidden>⟳</button>
+        <button id="btnReconnect" class="ctl" type="button" aria-label="Переподключиться" title="Переподключиться">↻</button>
+        <button id="btnLeave" class="ctl danger" type="button" aria-label="Выйти из комнаты" title="Выйти из комнаты">✕</button>
+      </div>
+
+      <div id="pauseOverlay" class="pause-overlay" hidden>
+        <span>Воспроизведение приостановлено</span>
+        <button id="btnResume" class="btn primary" type="button">Продолжить</button>
+      </div>
+    </div>
+
+    <details class="more" id="morePanel">
+      <summary>Подробнее о соединении</summary>
+      <div class="more-grid">
+        <span>Кодек</span><b id="statCodec">—</b>
+        <span>Путь</span><b id="statPath">—</b>
+        <span>Джиттер</span><b id="statJitter">—</b>
+        <span>Пропущено кадров</span><b id="statDropped">—</b>
+        <span>Комната</span><b id="statRoomState">—</b>
+      </div>
+      <p class="hint">Видео и звук идут напрямую с компьютера отправителя по WebRTC P2P и не записываются на сервере. Если прямое соединение невозможно (строгий файрвол, CGNAT, блокировка UDP), сайт сообщит об этом. Когда телефон блокируется или браузер выгружает вкладку, мобильная система может приостановить воспроизведение — после возврата оно восстанавливается автоматически, когда это позволяет браузер.</p>
+    </details>
+
+    <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
+    <div id="rotateHint" class="rotate-hint" hidden>Поверните телефон горизонтально — картинка станет крупнее</div>
+  </section>
+</div>
+
+<noscript>
+  <div class="noscript">Для просмотра трансляции нужен JavaScript. Включите его в настройках браузера и обновите страницу.</div>
+</noscript>
+
+<script type="module" src="/src/viewer.js"></script>
+</body>
+</html>

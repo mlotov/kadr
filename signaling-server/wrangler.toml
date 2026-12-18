@@ -1,0 +1,35 @@
+# Cloudflare Worker: сервер сигнализации Screen Share.
+# Бесплатный тариф: Workers Free + Durable Objects на SQLite-хранилище.
+# Видео и звук через Worker не проходят (WebRTC P2P).
+
+name = "screen-share-signaling"
+main = "src/index.js"
+compatibility_date = "2026-12-01"
+workers_dev = true
+
+[durable_objects]
+bindings = [
+  { name = "ROOMS", class_name = "RoomDurableObject" },
+  { name = "CONTROL", class_name = "ControlDurableObject" }
+]
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["RoomDurableObject", "ControlDurableObject"]
+
+[vars]
+# Разрешённые Origin для CORS: "*" или список через запятую
+# (например, "https://screen-share.pages.dev,http://tauri.localhost").
+ALLOWED_ORIGINS = "*"
+
+# Лимиты бесплатного тарифа и защиты от злоупотреблений.
+MAX_ROOMS_PER_DAY = "300"
+MAX_CONCURRENT_ROOMS = "50"
+ROOM_TTL_SECONDS = "14400"
+ROOM_IDLE_SECONDS = "900"
+HOST_GRACE_SECONDS = "90"
+DEFAULT_MAX_VIEWERS = "2"
+HARD_MAX_VIEWERS = "8"
+ACCESS_TOKEN_TTL_SECONDS = "600"
+MAX_FAILED_JOINS_PER_MINUTE = "12"
+MAX_SIGNALING_MESSAGES_PER_MINUTE = "300"
