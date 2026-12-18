@@ -1,18 +1,35 @@
 <!doctype html>
-<html lang="ru">
+<html lang="ru" data-theme="dark">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Экран 2K 60 — трансляция экрана другу</title>
+  <title>Экран другу — 2K 60 кадров/с</title>
+  <script>
+    try {
+      var t = localStorage.getItem('ss-theme');
+      if (t !== 'light' && t !== 'dark') {
+        t = window.matchMedia && window.matchMedia('(prefers-color-scheme: light)').matches ? 'light' : 'dark';
+      }
+      document.documentElement.dataset.theme = t;
+    } catch (e) {}
+  </script>
   <link rel="stylesheet" href="style.css">
 </head>
 <body>
 <main class="wrap">
-  <header class="hero">
-    <span class="badge">WebRTC · без сервера</span>
-    <h1>Трансляция экрана <span class="accent">2K · 60 кадров/с</span></h1>
-    <p class="lead">Вы показываете свой экран и говорите голосом. Друг смотрит в браузере, выбирает качество и отвечает голосом. Коды передаются вручную, например через мессенджер.</p>
+  <header class="topbar">
+    <div class="brand">
+      <span class="brand-mark">2K·60</span>
+      <span class="brand-name">экран другу</span>
+    </div>
+    <button id="btnTheme" class="theme-toggle" type="button" title="Переключить оформление">Тёмная тема</button>
   </header>
+
+  <section class="hero">
+    <p class="eyebrow">Прямая трансляция · без сервера</p>
+    <h1>Покажите экран.<br><em>Скажите голосом.</em></h1>
+    <p class="lead">Вы показываете экран и говорите в микрофон. Друг смотрит в браузере, выбирает качество, разворачивает картинку на весь экран и отвечает голосом. Коды передаются вручную, например через мессенджер.</p>
+  </section>
 
   <nav class="tabs" role="tablist" aria-label="Роль">
     <button class="tab active" data-role="sender" type="button">Я транслирую</button>
@@ -23,8 +40,8 @@
   <section id="panel-sender" class="panel active">
     <ol class="steps">
       <li class="card">
-        <div class="step-head"><span class="num">1</span><h2>Запустите трансляцию</h2></div>
-        <p class="hint">Браузер спросит, какой экран показать, и попросит доступ к микрофону. Выберите экран или окно и разрешите захват. Микрофон нужен, чтобы говорить с другом.</p>
+        <div class="step-head"><span class="step-no">01</span><h2>Запустите трансляцию</h2></div>
+        <p class="hint">Браузер спросит, какой экран показать, и попросит доступ к микрофону. В окне выбора отметьте «Поделиться системным звуком», если хотите передавать звук экрана.</p>
         <div class="row">
           <button id="btnStart" class="btn primary" type="button">Начать трансляцию</button>
           <button id="btnSenderMic" class="btn" type="button" hidden disabled>Микрофон: включён</button>
@@ -33,24 +50,29 @@
           <video id="senderPreview" muted autoplay playsinline></video>
         </div>
         <p id="captureInfo" class="meta" hidden></p>
+
+        <div class="mixer single">
+          <label class="slider">
+            <span class="slider-head"><span>Громкость голоса друга</span><output id="senderVolOut">100%</output></span>
+            <input id="senderVol" type="range" min="0" max="3" step="0.05" value="1" aria-label="Громкость голоса друга">
+          </label>
+        </div>
       </li>
 
       <li class="card">
-        <div class="step-head"><span class="num">2</span><h2>Отправьте код-приглашение</h2></div>
+        <div class="step-head"><span class="step-no">02</span><h2>Отправьте код-приглашение</h2></div>
         <p class="hint">Скопируйте код и отправьте другу. Друг вставит его на вкладке «Я смотрю».</p>
         <textarea id="senderOffer" class="code" readonly spellcheck="false" rows="5" placeholder="Код появится здесь после начала трансляции"></textarea>
         <button id="btnCopyOffer" class="btn" type="button" disabled>Скопировать код</button>
       </li>
 
       <li class="card">
-        <div class="step-head"><span class="num">3</span><h2>Вставьте ответ друга</h2></div>
+        <div class="step-head"><span class="step-no">03</span><h2>Вставьте ответ друга</h2></div>
         <p class="hint">Друг пришлёт ответный код. Вставьте его сюда и нажмите «Подключить».</p>
         <textarea id="senderAnswer" class="code" spellcheck="false" rows="5" placeholder="Вставьте сюда ответный код друга (начинается с v=0)"></textarea>
         <button id="btnConnect" class="btn primary" type="button" disabled>Подключить</button>
       </li>
     </ol>
-
-    <audio id="remoteAudio" autoplay hidden></audio>
 
     <div class="statusbar">
       <span id="senderStatus" class="status" data-kind="idle">Ожидание</span>
@@ -62,29 +84,29 @@
   <section id="panel-viewer" class="panel">
     <ol class="steps">
       <li class="card">
-        <div class="step-head"><span class="num">1</span><h2>Вставьте код-приглашение</h2></div>
+        <div class="step-head"><span class="step-no">01</span><h2>Вставьте код-приглашение</h2></div>
         <p class="hint">Вставьте код, который прислал друг, и нажмите «Создать ответ». Браузер попросит доступ к микрофону — разрешите, чтобы говорить с другом.</p>
         <textarea id="viewerOffer" class="code" spellcheck="false" rows="5" placeholder="Вставьте сюда код-приглашение (начинается с v=0)"></textarea>
         <button id="btnAnswer" class="btn primary" type="button">Создать ответ</button>
       </li>
 
       <li class="card">
-        <div class="step-head"><span class="num">2</span><h2>Отправьте ответ другу</h2></div>
+        <div class="step-head"><span class="step-no">02</span><h2>Отправьте ответ другу</h2></div>
         <p class="hint">Скопируйте ответный код и отправьте другу. После этого ждите поток.</p>
         <textarea id="viewerAnswer" class="code" readonly spellcheck="false" rows="5" placeholder="Ответ появится здесь"></textarea>
         <button id="btnCopyAnswer" class="btn" type="button" disabled>Скопировать ответ</button>
       </li>
 
       <li class="card">
-        <div class="step-head"><span class="num">3</span><h2>Смотрите</h2></div>
-        <div class="screen">
-          <video id="remoteVideo" autoplay playsinline></video>
+        <div class="step-head"><span class="step-no">03</span><h2>Смотрите</h2></div>
+        <div class="screen" id="screenBox">
+          <video id="remoteVideo" autoplay playsinline muted></video>
           <div id="screenPlaceholder" class="placeholder">Здесь появится экран друга</div>
         </div>
 
-        <div class="quality" role="group" aria-label="Качество">
+        <div class="quality">
           <span class="quality-label">Качество</span>
-          <div class="quality-btns" id="qualityBtns">
+          <div class="quality-btns" id="qualityBtns" role="group" aria-label="Качество">
             <button class="qbtn active" data-height="1440" type="button" disabled>2K</button>
             <button class="qbtn" data-height="1080" type="button" disabled>1080p</button>
             <button class="qbtn" data-height="720" type="button" disabled>720p</button>
@@ -95,7 +117,20 @@
           <p id="qualityNote" class="meta"></p>
         </div>
 
+        <div class="mixer">
+          <label class="slider">
+            <span class="slider-head"><span>Звук трансляции</span><output id="streamVolOut">100%</output></span>
+            <input id="streamVol" type="range" min="0" max="3" step="0.05" value="1" aria-label="Громкость звука трансляции">
+          </label>
+          <label class="slider">
+            <span class="slider-head"><span>Голос друга</span><output id="voiceVolOut">100%</output></span>
+            <input id="voiceVol" type="range" min="0" max="3" step="0.05" value="1" aria-label="Громкость голоса друга">
+          </label>
+        </div>
+        <p id="streamNote" class="meta">Звук экрана и голос регулируются отдельно. Звук экрана идёт, только если друг разрешил его при захвате.</p>
+
         <div class="row mic-row">
+          <button id="btnFullscreen" class="btn" type="button">Во весь экран</button>
           <button id="btnViewerMic" class="btn" type="button" hidden disabled>Микрофон: включён</button>
           <span id="viewerAudioNote" class="meta">Микрофон включится вместе с ответом. Вы сможете выключить его кнопкой.</span>
         </div>
