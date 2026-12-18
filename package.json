@@ -1,0 +1,10 @@
+{
+  "name": "screen-share",
+  "version": "2.0.0",
+  "private": true,
+  "description": "Трансляция экрана и голосовой чат через браузер, без сервера",
+  "scripts": {
+    "test": "node --test tests/",
+    "check": "node --check app.js && node --check codec.js"
+  }
+}

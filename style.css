@@ -623,6 +623,24 @@ input[type="range"]::-moz-range-thumb {
 }
 
 /* Подвал */
+/* Диагностика */
+.diag-card { margin-top: 18px; }
+.diag-out {
+  margin: 12px 0 0;
+  padding: 12px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--code-bg);
+  color: var(--code-ink);
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  line-height: 1.5;
+  white-space: pre-wrap;
+  word-break: break-word;
+  max-height: 320px;
+  overflow: auto;
+}
+
 /* Сеть и TURN */
 .net-card { margin-top: 18px; }
 .net-summary { cursor: pointer; font-weight: 600; color: var(--ink-soft); }

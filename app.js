@@ -2192,6 +2192,74 @@ $('btnCopyAnswer').addEventListener('click', () => {
   copyText($('viewerAnswer').value, $('btnCopyAnswer'));
 });
 
+/* ------------------------ Диагностика ------------------------
+   Короткий отчёт: версия, браузер, состояние WebRTC, параметры
+   потока. Без паролей, полных SDP и кодов. */
+async function buildDiagReport() {
+  const lines = [];
+  lines.push('screen_share ' + (window.APP_VERSION || '2.0'));
+  lines.push('Формат кода: ' + CODE_PREFIX);
+  lines.push('Браузер: ' + navigator.userAgent);
+  lines.push('Экран: ' + screen.width + '×' + screen.height);
+  lines.push('Онлайн: ' + navigator.onLine);
+  lines.push('CompressionStream: ' + (typeof CompressionStream === 'function'));
+  lines.push('DecompressionStream: ' + (typeof DecompressionStream === 'function'));
+  lines.push('TURN задан: ' + (loadTurnServers().length > 0));
+  lines.push('Буфер: ' + latencyMode);
+  lines.push('Тема: ' + document.documentElement.dataset.theme);
+
+  const pc = S.pc || V.pc;
+  if (pc) {
+    lines.push('--- WebRTC ---');
+    lines.push('Состояние: ' + pcState(pc) + ', ICE ' + pc.iceConnectionState + ', сигнализация ' + pc.signalingState);
+    try {
+      const stats = await pc.getStats();
+      let pair = null; let cands = new Map(); let inb = null; let out = null;
+      stats.forEach((r) => {
+        if (r.type === 'local-candidate' || r.type === 'remote-candidate') cands.set(r.id, r);
+        if (r.type === 'candidate-pair' && r.state === 'succeeded' && (r.selected || r.nominated)) pair = r;
+        if (r.type === 'inbound-rtp' && (r.kind === 'video' || r.mediaType === 'video')) inb = r;
+        if (r.type === 'outbound-rtp' && (r.kind === 'video' || r.mediaType === 'video')) out = r;
+      });
+      if (pair) {
+        const lc = cands.get(pair.localCandidateId);
+        const rc = cands.get(pair.remoteCandidateId);
+        lines.push('Путь: ' + (lc ? lc.candidateType : '?') + ' → ' + (rc ? rc.candidateType : '?') +
+          (lc && lc.candidateType === 'relay' || rc && rc.candidateType === 'relay' ? ' (TURN)' : ' (P2P)'));
+        if (typeof pair.currentRoundTripTime === 'number') {
+          lines.push('Отклик: ' + Math.round(pair.currentRoundTripTime * 1000) + ' мс');
+        }
+      }
+      if (inb) {
+        lines.push('Входящий: ' + (inb.frameWidth || '?') + '×' + (inb.frameHeight || '?') +
+          ', ' + Math.round(inb.framesPerSecond || 0) + ' кадров/с' +
+          ', потери ' + (inb.packetsLost || 0) + ', джиттер ' + Math.round((inb.jitter || 0) * 1000) + ' мс');
+      }
+      if (out) {
+        lines.push('Исходящий: ' + (out.frameWidth || '?') + '×' + (out.frameHeight || '?') +
+          ', ' + Math.round(out.framesPerSecond || 0) + ' кадров/с');
+      }
+    } catch { lines.push('Статистика недоступна'); }
+  } else {
+    lines.push('--- WebRTC: соединение не создано ---');
+  }
+  lines.push('Последняя ошибка: ' + ($('senderDiag').textContent || $('viewerDiag').textContent || 'нет'));
+  return lines.join('\n');
+}
+
+$('btnDiag').addEventListener('click', async () => {
+  const out = $('diagOut');
+  out.hidden = false;
+  out.textContent = 'Собираем…';
+  try {
+    const text = await buildDiagReport();
+    out.textContent = text;
+    $('diagNote').textContent = 'Отчёт готов. Скопируйте его и пришлите, если что-то не работает.';
+  } catch (err) {
+    out.textContent = 'Не удалось собрать отчёт: ' + (err && err.message ? err.message : String(err));
+  }
+});
+
 /* ------------------------ Настройка TURN ------------------------ */
 function renderTurnUi() {
   const list = loadTurnServers();
