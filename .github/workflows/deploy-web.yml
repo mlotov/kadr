@@ -24,7 +24,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
-          node-version: '20'
+          node-version: '24'
       - name: Проверка переменных репозитория
         env:
           SS_SIGNALING_URL: ${{ vars.SS_SIGNALING_URL }}
@@ -40,7 +40,6 @@ jobs:
       - name: Сборка web-viewer/dist
         env:
           SS_SIGNALING_URL: ${{ vars.SS_SIGNALING_URL }}
-          SS_APP_VERSION: 3.0.0
           SS_REPO: ${{ github.repository }}
         run: node scripts/build-web.mjs
       - name: Публикация в Cloudflare Pages

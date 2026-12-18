@@ -136,7 +136,7 @@ HTTP API:
 
 ## Локальная разработка
 
-Нужны: Node.js 20+, Rust (stable), Tauri CLI 2 (`npm install -g @tauri-apps/cli@^2` или `cargo install tauri-cli`), на Windows — Visual Studio Build Tools (MSVC) и WebView2 Runtime. Для сервера — `wrangler` (ставится из `signaling-server/package.json`).
+Нужны: Node.js 22.14+ (рекомендуется 24; для декодирования старых SS5-кодов с brotli нужен встроенный brotli в `DecompressionStream`), Rust (stable), Tauri CLI 2 (`npm install -g @tauri-apps/cli@^2` или `cargo install tauri-cli`), на Windows — Visual Studio Build Tools (MSVC) и WebView2 Runtime. Для сервера — `wrangler` (ставится из `signaling-server/package.json`).
 
 ```bash
 # 1. Тесты общего кода (кодек, протокол, комнаты)
