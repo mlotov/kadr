@@ -1,0 +1,449 @@
+/* ------------------------------------------------------------------
+   Кодирование кода соединения (SDP) в короткую строку.
+
+   Формат SS2: словарь частых строк SDP + deflate-raw + base64url.
+   Формат SS1 (старый) и обычный SDP (v=0) тоже читаются.
+------------------------------------------------------------------- */
+(function (global) {
+  'use strict';
+
+  /* Частые строки SDP. Порядок и состав менять нельзя без смены
+     версии формата: обе стороны должны иметь одинаковый словарь. */
+  const DICT = [
+    'v=0',
+    's=-',
+    't=0 0',
+    'a=extmap-allow-mixed',
+    'a=msid-semantic: WMS stream',
+    'c=IN IP4 0.0.0.0',
+    'a=rtcp:9 IN IP4 0.0.0.0',
+    'a=ice-options:trickle',
+    'a=setup:actpass',
+    'a=setup:active',
+    'a=setup:passive',
+    'a=rtcp-mux',
+    'a=rtcp-rsize',
+    'a=sendrecv',
+    'a=sendonly',
+    'a=recvonly',
+    'a=inactive',
+    'a=extmap:1 urn:ietf:params:rtp-hdrext:toffset',
+    'a=extmap:2 http://www.webrtc.org/experiments/rtp-hdrext/abs-send-time',
+    'a=extmap:3 urn:3gpp:video-orientation',
+    'a=extmap:4 http://www.ietf.org/id/draft-holmer-rmcat-transport-wide-cc-extensions-01',
+    'a=extmap:5 http://www.webrtc.org/experiments/rtp-hdrext/playout-delay',
+    'a=extmap:6 http://www.webrtc.org/experiments/rtp-hdrext/video-content-type',
+    'a=extmap:7 http://www.webrtc.org/experiments/rtp-hdrext/video-timing',
+    'a=extmap:8 http://www.webrtc.org/experiments/rtp-hdrext/color-space',
+    'a=extmap:9 urn:ietf:params:rtp-hdrext:sdes:mid',
+    'a=extmap:10 urn:ietf:params:rtp-hdrext:sdes:rtp-stream-id',
+    'a=extmap:11 urn:ietf:params:rtp-hdrext:sdes:repaired-rtp-stream-id',
+    'a=extmap:14 urn:ietf:params:rtp-hdrext:ssrc-audio-level',
+    'a=extmap:1 urn:ietf:params:rtp-hdrext:ssrc-audio-level',
+    'a=extmap:2 urn:ietf:params:rtp-hdrext:csrc-audio-level',
+    'a=extmap:3 urn:ietf:params:rtp-hdrext:sdes:mid',
+    'a=extmap:4 urn:ietf:params:rtp-hdrext:sdes:rtp-stream-id',
+    'a=extmap:5 urn:ietf:params:rtp-hdrext:sdes:repaired-rtp-stream-id',
+    'a=rtpmap:111 opus/48000/2',
+    'a=rtpmap:63 red/48000/2',
+    'a=fmtp:63 111/111',
+    'a=rtpmap:13 CN/8000',
+    'a=rtpmap:110 telephone-event/8000',
+    'a=rtpmap:110 telephone-event/48000',
+    'a=rtpmap:126 telephone-event/8000',
+    'a=fmtp:110 0-15',
+    'a=rtcp-fb:111 transport-cc',
+    'a=fmtp:111 minptime=10;useinbandfec=1',
+    'a=fmtp:102 level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42001f',
+    'a=fmtp:104 level-asymmetry-allowed=1;packetization-mode=0;profile-level-id=42001f',
+    'a=fmtp:108 level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f',
+    'a=fmtp:114 level-asymmetry-allowed=1;packetization-mode=0;profile-level-id=42e01f',
+    'a=fmtp:116 level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=4d001f',
+    'a=fmtp:39 level-asymmetry-allowed=1;packetization-mode=0;profile-level-id=4d001f',
+    'a=fmtp:118 level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=64001f',
+    'a=rtcp-fb:114 goog-remb',
+    'a=rtcp-fb:114 transport-cc',
+    'a=rtcp-fb:114 ccm fir',
+    'a=rtcp-fb:114 nack',
+    'a=rtcp-fb:114 nack pli',
+    'a=rtcp-fb:116 goog-remb',
+    'a=rtcp-fb:116 transport-cc',
+    'a=rtcp-fb:116 ccm fir',
+    'a=rtcp-fb:116 nack',
+    'a=rtcp-fb:116 nack pli',
+    'a=rtcp-fb:39 goog-remb',
+    'a=rtcp-fb:39 transport-cc',
+    'a=rtcp-fb:39 ccm fir',
+    'a=rtcp-fb:39 nack',
+    'a=rtcp-fb:39 nack pli',
+    'a=rtcp-fb:118 goog-remb',
+    'a=rtcp-fb:118 transport-cc',
+    'a=rtcp-fb:118 ccm fir',
+    'a=rtcp-fb:118 nack',
+    'a=rtcp-fb:118 nack pli',
+    'a=sctp-port:5000',
+    'a=max-message-size:262144',
+    'a=mid:0',
+    'a=mid:1',
+    'a=mid:2',
+    'a=mid:3',
+    'a=msid:stream track',
+    'a=msid:stream mic',
+    'a=msid:stream screen-audio',
+    'a=rtpmap:96 VP8/90000',
+    'a=rtpmap:97 rtx/90000',
+    'a=fmtp:97 apt=96',
+    'a=rtpmap:98 VP9/90000',
+    'a=rtpmap:99 rtx/90000',
+    'a=fmtp:99 apt=98',
+    'a=rtpmap:100 VP9/90000',
+    'a=rtpmap:101 rtx/90000',
+    'a=fmtp:101 apt=100',
+    'a=rtpmap:102 H264/90000',
+    'a=rtpmap:103 rtx/90000',
+    'a=fmtp:103 apt=102',
+    'a=rtpmap:104 H264/90000',
+    'a=rtpmap:105 rtx/90000',
+    'a=fmtp:105 apt=104',
+    'a=rtpmap:106 H264/90000',
+    'a=rtpmap:107 rtx/90000',
+    'a=fmtp:107 apt=106',
+    'a=rtpmap:108 AV1/90000',
+    'a=rtpmap:109 rtx/90000',
+    'a=fmtp:109 apt=108',
+    'a=rtpmap:35 AV1/90000',
+    'a=rtpmap:36 rtx/90000',
+    'a=fmtp:36 apt=35',
+    'a=rtpmap:9 G722/8000',
+    'a=rtpmap:0 PCMU/8000',
+    'a=rtpmap:8 PCMA/8000',
+    'a=group:BUNDLE 0 1 2',
+    'a=group:BUNDLE 0 1',
+    'a=group:BUNDLE 0 1 2 3',
+    'm=application 9 UDP/DTLS/SCTP webrtc-datachannel',
+    'a=rtcp-fb:96 goog-remb',
+    'a=rtcp-fb:96 transport-cc',
+    'a=rtcp-fb:96 ccm fir',
+    'a=rtcp-fb:96 nack',
+    'a=rtcp-fb:96 nack pli',
+    'a=rtcp-fb:98 goog-remb',
+    'a=rtcp-fb:98 transport-cc',
+    'a=rtcp-fb:98 ccm fir',
+    'a=rtcp-fb:98 nack',
+    'a=rtcp-fb:98 nack pli',
+    'a=rtcp-fb:100 goog-remb',
+    'a=rtcp-fb:100 transport-cc',
+    'a=rtcp-fb:100 ccm fir',
+    'a=rtcp-fb:100 nack',
+    'a=rtcp-fb:100 nack pli',
+    'a=rtcp-fb:102 goog-remb',
+    'a=rtcp-fb:102 transport-cc',
+    'a=rtcp-fb:102 ccm fir',
+    'a=rtcp-fb:102 nack',
+    'a=rtcp-fb:102 nack pli',
+    'a=rtcp-fb:104 goog-remb',
+    'a=rtcp-fb:104 transport-cc',
+    'a=rtcp-fb:104 ccm fir',
+    'a=rtcp-fb:104 nack',
+    'a=rtcp-fb:104 nack pli',
+    'a=rtcp-fb:106 goog-remb',
+    'a=rtcp-fb:106 transport-cc',
+    'a=rtcp-fb:106 ccm fir',
+    'a=rtcp-fb:106 nack',
+    'a=rtcp-fb:106 nack pli',
+    'a=rtcp-fb:108 goog-remb',
+    'a=rtcp-fb:108 transport-cc',
+    'a=rtcp-fb:108 ccm fir',
+    'a=rtcp-fb:108 nack',
+    'a=rtcp-fb:108 nack pli',
+    'a=rtcp-fb:35 goog-remb',
+    'a=rtcp-fb:35 transport-cc',
+    'a=rtcp-fb:35 ccm fir',
+    'a=rtcp-fb:35 nack',
+    'a=rtcp-fb:35 nack pli',
+  ];
+
+  const DICT_MAP = new Map(DICT.map((line, i) => [line, i]));
+
+  const PREFIX = 'SS2:';
+  const LEGACY_PREFIX = 'SS1:';
+
+  /* ------------------------- base64url ------------------------- */
+  function bytesToB64url(bytes) {
+    let bin = '';
+    for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+    return btoa(bin).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+  }
+
+  function b64urlToBytes(text) {
+    let b64 = text.replace(/\s+/g, '').replace(/-/g, '+').replace(/_/g, '/');
+    while (b64.length % 4) b64 += '=';
+    const bin = atob(b64);
+    const out = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+    return out;
+  }
+
+  /* --------------------- отпечаток (fingerprint) --------------------- */
+  const FP_RE = /^a=fingerprint:sha-256 (.+)$/;
+
+  function packFingerprint(line) {
+    const m = FP_RE.exec(line);
+    if (!m) return null;
+    const hex = m[1].replace(/:/g, '');
+    if (hex.length !== 64 || !/^[0-9a-fA-F]{64}$/.test(hex)) return null;
+    const out = new Uint8Array(32);
+    for (let i = 0; i < 32; i++) out[i] = parseInt(hex.substr(i * 2, 2), 16);
+    return out;
+  }
+
+  function unpackFingerprint(bytes) {
+    let hex = '';
+    for (let i = 0; i < bytes.length; i++) hex += bytes[i].toString(16).padStart(2, '0').toUpperCase();
+    const parts = [];
+    for (let i = 0; i < hex.length; i += 2) parts.push(hex.substr(i, 2));
+    return 'a=fingerprint:sha-256 ' + parts.join(':');
+  }
+
+  /* --------------------------- строки --------------------------- */
+  const TAG_DICT = 0x01;
+  const TAG_LITERAL = 0x02;
+  const TAG_FP = 0x03;
+  const TAG_CAND = 0x04;
+
+  const enc = new TextEncoder();
+  const dec = new TextDecoder();
+
+  const CAND_RE = /^a=candidate:(\S+) (\d+) (\S+) (\d+) (\S+) (\d+) typ (\S+)(?: tcptype (\S+))?(?: raddr (\S+))?(?: rport (\d+))?(?: generation (\d+))?(?: network-id (\d+))?(?: network-cost (\d+))?$/;
+  const CAND_TYPES = { host: 0, srflx: 1, prflx: 2, relay: 3 };
+  const CAND_TYPES_REV = ['host', 'srflx', 'prflx', 'relay'];
+  const TCP_TYPES = { active: 0, passive: 1, so: 2 };
+  const TCP_TYPES_REV = ['active', 'passive', 'so'];
+  // Транспорт пишут по-разному: Chrome — udp, Firefox — UDP.
+  const TRANSPORTS = ['udp', 'tcp', 'UDP', 'TCP'];
+  const TRANSPORTS_REV = { udp: 0, tcp: 1, UDP: 2, TCP: 3 };
+
+  /* Кандидат ICE — самая длинная и самая повторяющаяся часть SDP.
+     Пишем его полями: адрес 4 байта вместо строки, порт 2 байта,
+     приоритет 4 байта, тип — один байт. */
+  function packCandidate(line) {
+    const m = CAND_RE.exec(line);
+    if (!m) return null;
+    const [, foundation, component, transport, priority, ip, port, typ, tcptype, raddr, rport, gen, netid, cost] = m;
+    const out = [];
+    const fb = enc.encode(foundation);
+    if (fb.length > 255) return null;
+    out.push(fb.length, ...fb);
+    out.push(Number(component) & 0xff);
+    out.push(TRANSPORTS_REV[transport] !== undefined ? TRANSPORTS_REV[transport] : 0);
+    const p = Number(priority) >>> 0;
+    out.push(p & 0xff, (p >>> 8) & 0xff, (p >>> 16) & 0xff, (p >>> 24) & 0xff);
+    const oct = ip.split('.').map(Number);
+    if (oct.length === 4 && oct.every((n) => n >= 0 && n <= 255)) {
+      out.push(0, ...oct);
+    } else {
+      const ib = enc.encode(ip);
+      if (ib.length > 255) return null;
+      out.push(1, ib.length, ...ib);
+    }
+    const pt = Number(port) & 0xffff;
+    out.push(pt & 0xff, (pt >>> 8) & 0xff);
+    out.push(CAND_TYPES[typ] !== undefined ? CAND_TYPES[typ] : 9);
+    out.push(tcptype && TCP_TYPES[tcptype] !== undefined ? TCP_TYPES[tcptype] : 9);
+    // raddr/rport (есть у srflx в Firefox): 0 — нет, 1 — IPv4, 2 — IPv6/имя
+    if (raddr) {
+      const ro = raddr.split('.').map(Number);
+      if (ro.length === 4 && ro.every((n) => n >= 0 && n <= 255)) {
+        out.push(1, ...ro);
+      } else {
+        const rb = enc.encode(raddr);
+        if (rb.length > 255) return null;
+        out.push(2, rb.length, ...rb);
+      }
+      const rp = Number(rport) & 0xffff;
+      out.push(rp & 0xff, (rp >>> 8) & 0xff);
+    } else {
+      out.push(0);
+    }
+    out.push(gen !== undefined ? Number(gen) & 0xff : 255);
+    out.push(netid !== undefined ? Number(netid) & 0xff : 255);
+    out.push(cost !== undefined ? Number(cost) & 0xff : 255);
+    return new Uint8Array(out);
+  }
+
+  function unpackCandidate(bytes, start) {
+    let i = start;
+    const flen = bytes[i++];
+    const foundation = dec.decode(bytes.subarray(i, i + flen));
+    i += flen;
+    const component = bytes[i++];
+    const transportCode = bytes[i++];
+    const transport = TRANSPORTS[transportCode] || 'udp';
+    const priority = (bytes[i] | (bytes[i + 1] << 8) | (bytes[i + 2] << 16) | (bytes[i + 3] << 24)) >>> 0;
+    i += 4;
+    const ipKind = bytes[i++];
+    let ip;
+    if (ipKind === 0) {
+      ip = bytes[i] + '.' + bytes[i + 1] + '.' + bytes[i + 2] + '.' + bytes[i + 3];
+      i += 4;
+    } else {
+      const ilen = bytes[i++];
+      ip = dec.decode(bytes.subarray(i, i + ilen));
+      i += ilen;
+    }
+    const port = bytes[i] | (bytes[i + 1] << 8);
+    i += 2;
+    const typ = CAND_TYPES_REV[bytes[i++]] || 'host';
+    const tcpIdx = bytes[i++];
+    const tcptype = tcpIdx !== 9 && TCP_TYPES_REV[tcpIdx] ? TCP_TYPES_REV[tcpIdx] : null;
+    const raddrKind = bytes[i++];
+    let raddr = null;
+    let rport = 0;
+    if (raddrKind === 1) {
+      raddr = bytes[i] + '.' + bytes[i + 1] + '.' + bytes[i + 2] + '.' + bytes[i + 3];
+      i += 4;
+      rport = bytes[i] | (bytes[i + 1] << 8);
+      i += 2;
+    } else if (raddrKind === 2) {
+      const rlen = bytes[i++];
+      raddr = dec.decode(bytes.subarray(i, i + rlen));
+      i += rlen;
+      rport = bytes[i] | (bytes[i + 1] << 8);
+      i += 2;
+    }
+    const gen = bytes[i++];
+    const netid = bytes[i++];
+    const cost = bytes[i++];
+
+    let line = 'a=candidate:' + foundation + ' ' + component + ' ' + transport + ' ' + priority +
+      ' ' + ip + ' ' + port + ' typ ' + typ;
+    if (tcptype) line += ' tcptype ' + tcptype;
+    if (raddr) line += ' raddr ' + raddr + ' rport ' + rport;
+    if (gen !== 255) line += ' generation ' + gen;
+    if (netid !== 255) line += ' network-id ' + netid;
+    if (cost !== 255) line += ' network-cost ' + cost;
+    return { line, next: i };
+  }
+
+  function encodeLines(sdpText) {
+    const lines = sdpText.split('\n');
+    const chunks = [];
+    const push = (arr) => { for (let i = 0; i < arr.length; i++) chunks.push(arr[i]); };
+
+    for (const line of lines) {
+      if (!line) continue;
+      const idx = DICT_MAP.get(line);
+      if (idx !== undefined) {
+        push([TAG_DICT, idx & 0xff, (idx >> 8) & 0xff]);
+        continue;
+      }
+      const fp = packFingerprint(line);
+      if (fp) {
+        push([TAG_FP]);
+        push(fp);
+        continue;
+      }
+      const cand = packCandidate(line);
+      if (cand) {
+        push([TAG_CAND]);
+        push(cand);
+        continue;
+      }
+      const bytes = enc.encode(line);
+      push([TAG_LITERAL, bytes.length & 0xff, (bytes.length >> 8) & 0xff]);
+      push(bytes);
+    }
+    return new Uint8Array(chunks);
+  }
+
+  function decodeLines(bytes) {
+    const lines = [];
+    let i = 0;
+    while (i < bytes.length) {
+      const tag = bytes[i++];
+      if (tag === TAG_DICT) {
+        const idx = bytes[i] | (bytes[i + 1] << 8);
+        i += 2;
+        lines.push(DICT[idx]);
+      } else if (tag === TAG_FP) {
+        const fp = bytes.subarray(i, i + 32);
+        i += 32;
+        lines.push(unpackFingerprint(fp));
+      } else if (tag === TAG_CAND) {
+        const { line, next } = unpackCandidate(bytes, i);
+        i = next;
+        lines.push(line);
+      } else if (tag === TAG_LITERAL) {
+        const len = bytes[i] | (bytes[i + 1] << 8);
+        i += 2;
+        lines.push(dec.decode(bytes.subarray(i, i + len)));
+        i += len;
+      } else {
+        throw new Error('Повреждённый код: неизвестный тег ' + tag);
+      }
+    }
+    return lines.join('\n') + '\n';
+  }
+
+  /* ---------------------- deflate-raw ---------------------- */
+  const canCompress = typeof CompressionStream === 'function' && typeof DecompressionStream === 'function';
+
+  async function deflateRaw(bytes) {
+    const stream = new Blob([bytes]).stream().pipeThrough(new CompressionStream('deflate-raw'));
+    return new Uint8Array(await new Response(stream).arrayBuffer());
+  }
+
+  async function inflateRaw(bytes) {
+    const stream = new Blob([bytes]).stream().pipeThrough(new DecompressionStream('deflate-raw'));
+    return new Uint8Array(await new Response(stream).arrayBuffer());
+  }
+
+  /* --------------------------- API --------------------------- */
+  function cleanSdp(text) {
+    const s = (text || '')
+      .replace(/^\uFEFF/, '')
+      .replace(/\r\n/g, '\n')
+      .replace(/\r/g, '\n')
+      .trim();
+    return s ? s + '\n' : s;
+  }
+
+  async function encode(sdp) {
+    const clean = cleanSdp(sdp);
+    if (!canCompress || typeof Blob === 'undefined') return clean;
+    try {
+      const packed = await deflateRaw(encodeLines(clean));
+      return PREFIX + bytesToB64url(packed);
+    } catch {
+      return clean;
+    }
+  }
+
+  async function decode(text) {
+    const t = (text || '').trim();
+    if (!t) throw new Error('Пустой код');
+    if (t.startsWith(PREFIX)) {
+      if (!canCompress) throw new Error('Этот браузер не умеет читать короткие коды');
+      const raw = b64urlToBytes(t.slice(PREFIX.length));
+      const unpacked = await inflateRaw(raw);
+      return cleanSdp(decodeLines(unpacked));
+    }
+    if (t.startsWith(LEGACY_PREFIX)) {
+      if (!canCompress) throw new Error('Этот браузер не умеет читать короткие коды');
+      const raw = b64urlToBytes(t.slice(LEGACY_PREFIX.length));
+      const unpacked = await inflateRaw(raw);
+      return cleanSdp(dec.decode(unpacked));
+    }
+    return cleanSdp(t);
+  }
+
+  global.SSCodec = {
+    encode,
+    decode,
+    cleanSdp,
+    PREFIX,
+    LEGACY_PREFIX,
+    DICT_SIZE: DICT.length,
+    canCompress,
+  };
+})(typeof window !== 'undefined' ? window : globalThis);

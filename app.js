@@ -5,12 +5,12 @@
    bitrate — максимальная скорость потока в битах в секунду.
 ------------------------------------------------------------------- */
 const QUALITIES = [
-  { label: '2K',    height: 1440, bitrate: 14_000_000 },
-  { label: '1080p', height: 1080, bitrate: 7_000_000 },
-  { label: '720p',  height: 720,  bitrate: 4_000_000 },
-  { label: '480p',  height: 480,  bitrate: 2_000_000 },
-  { label: '360p',  height: 360,  bitrate: 1_100_000 },
-  { label: '144p',  height: 144,  bitrate: 450_000 },
+  { label: '2K',    height: 1440, bitrate: 10_000_000, fps: 60 },
+  { label: '1080p', height: 1080, bitrate: 6_000_000,  fps: 60 },
+  { label: '720p',  height: 720,  bitrate: 3_000_000,  fps: 30 },
+  { label: '480p',  height: 480,  bitrate: 1_500_000,  fps: 30 },
+  { label: '360p',  height: 360,  bitrate: 900_000,    fps: 30 },
+  { label: '144p',  height: 144,  bitrate: 350_000,    fps: 15 },
 ];
 
 /* Публичные STUN-серверы. Своего сервера нет: они только помогают
@@ -25,6 +25,10 @@ const RTC_CONFIG = {
     { urls: 'stun:stun2.l.google.com:19302' },
     { urls: 'stun:global.stun.twilio.com:3478' },
   ],
+  // Один транспорт на всё соединение: меньше служебных пакетов и портов.
+  bundlePolicy: 'max-bundle',
+  rtcpMuxPolicy: 'require',
+  iceCandidatePoolSize: 2,
 };
 
 /* Настройки микрофона: эхоподавление, шумоподавление, усиление голоса,
@@ -38,6 +42,7 @@ const MIC_AUDIO = {
 };
 
 const AUDIO_MAX_BITRATE = 128_000;
+const VOICE_BITRATE = 64_000;
 
 const $ = (id) => document.getElementById(id);
 
@@ -256,56 +261,21 @@ function isSdp(text) {
   return text.startsWith('v=0');
 }
 
-/* Короткий код для пересылки. Обычный код соединения (SDP) длинный,
-   потому что повторяет одни и те же строки. Мы сжимаем его и пишем
-   в короткую строку из букв и цифр с меткой SS1:.
-   Старые коды, которые начинаются с v=0, тоже принимаются. */
-const CODE_PREFIX = 'SS1:';
-const canCompress = typeof CompressionStream === 'function' && typeof DecompressionStream === 'function';
+/* Короткий код для пересылки. Код соединения (SDP) длинный, потому что
+   повторяет одни и те же строки. Кодировщик (codec.js) заменяет частые
+   строки номерами из словаря, отпечаток ключа пакует в 32 байта, а
+   остаток сжимает deflate и пишет в одну строку с меткой SS2:.
+   Старые коды SS1: и обычные длинные с v=0 тоже принимаются. */
+const CODE_PREFIX = (window.SSCodec && window.SSCodec.PREFIX) || 'SS2:';
 
-function bytesToB64url(bytes) {
-  let bin = '';
-  for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
-  return btoa(bin).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
-}
-
-function b64urlToBytes(text) {
-  let b64 = text.replace(/\s+/g, '').replace(/-/g, '+').replace(/_/g, '/');
-  while (b64.length % 4) b64 += '=';
-  const bin = atob(b64);
-  const out = new Uint8Array(bin.length);
-  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
-  return out;
-}
-
-/* Код соединения -> короткий код. Если сжатие недоступно,
-   отдаём обычный длинный код. */
 async function encodeCode(sdp) {
-  const clean = cleanSdp(sdp);
-  if (!canCompress || typeof Blob === 'undefined') return clean;
-  try {
-    const packed = new Blob([new TextEncoder().encode(clean)])
-      .stream()
-      .pipeThrough(new CompressionStream('deflate-raw'));
-    const buf = new Uint8Array(await new Response(packed).arrayBuffer());
-    return CODE_PREFIX + bytesToB64url(buf);
-  } catch {
-    return clean;
-  }
+  if (window.SSCodec) return window.SSCodec.encode(sdp);
+  return cleanSdp(sdp);
 }
 
-/* Короткий код -> код соединения. Понимает и обычный длинный код.
-   Если короткий код повреждён, бросает ошибку. */
 async function decodeCode(text) {
-  const t = (text || '').trim();
-  if (!t.startsWith(CODE_PREFIX)) return cleanSdp(t);
-  if (!canCompress || typeof Blob === 'undefined') throw new Error('Этот браузер не умеет читать короткие коды');
-  const raw = b64urlToBytes(t.slice(CODE_PREFIX.length));
-  const unpacked = new Blob([raw])
-    .stream()
-    .pipeThrough(new DecompressionStream('deflate-raw'));
-  const sdp = await new Response(unpacked).text();
-  return cleanSdp(sdp);
+  if (window.SSCodec) return window.SSCodec.decode(text);
+  return cleanSdp(text);
 }
 
 
@@ -462,13 +432,15 @@ function createMicMeter(stream, wrapEl, barEl, noteEl) {
   };
 }
 
-/* Даём звуковой дорожке больше скорости: голос звучит чище. */
-async function tuneAudioSender(sender) {
+/* Скорость звуковой дорожки. Голосу хватает 64 кбит/с — opus на этой
+   скорости звучит чисто. Звуку экрана даём больше, чтобы музыка и
+   эффекты не хрипели. */
+async function tuneAudioSender(sender, bitrate) {
   if (!sender || !sender.track) return;
   try {
     const params = sender.getParameters();
     if (!params.encodings || params.encodings.length === 0) params.encodings = [{}];
-    params.encodings[0].maxBitrate = AUDIO_MAX_BITRATE;
+    params.encodings[0].maxBitrate = bitrate || AUDIO_MAX_BITRATE;
     await sender.setParameters(params);
   } catch { /* необязательная настройка */ }
 }
@@ -518,8 +490,11 @@ async function copyText(text, button) {
   setTimeout(() => { button.textContent = old; }, 1500);
 }
 
-/* Ставим H.264 первым: его почти всегда кодирует видеокарта,
-   и он легче всего даёт 2K при 60 кадрах в секунду. */
+/* Выбираем кодеки видео. H.264 первым: его почти всегда кодирует
+   видеокарта, и он легче всего даёт 2K при 60 кадрах в секунду.
+   VP8 оставляем как запасной — если собеседник H.264 не умеет.
+   Остальные кодеки (VP9, AV1) убираем совсем: они раздувают код
+   соединения и почти никогда не выбираются при H264 первым. */
 function preferH264(pc) {
   try {
     if (typeof RTCRtpSender === 'undefined' || !RTCRtpSender.getCapabilities) return;
@@ -530,13 +505,38 @@ function preferH264(pc) {
     const all = RTCRtpSender.getCapabilities('video').codecs || [];
     const h264 = all.filter((c) => c.mimeType.toLowerCase() === 'video/h264');
     if (h264.length === 0) return;
+    const vp8 = all.filter((c) => c.mimeType.toLowerCase() === 'video/vp8');
     const rtx = all.filter((c) => c.mimeType.toLowerCase() === 'video/rtx');
-    // Остальные кодеки оставляем в конце: если собеседник не умеет H.264,
-    // браузеры всё равно договорятся.
-    const rest = all.filter((c) => !h264.includes(c) && !rtx.includes(c));
-    transceiver.setCodecPreferences([...h264, ...rtx, ...rest]);
+    const chosen = [...h264, ...vp8, ...rtx];
+    // Если по какой-то причине список пуст, не трогаем настройки браузера.
+    if (chosen.length === 0) return;
+    transceiver.setCodecPreferences(chosen);
   } catch {
     /* Если браузер не принял настройку, останется обычный выбор кодека */
+  }
+}
+
+/* Аудио: opus первым, остальные кодеки убираем — они не нужны
+   и только удлиняют код соединения. */
+function preferOpus(pc) {
+  try {
+    if (typeof RTCRtpSender === 'undefined' || !RTCRtpSender.getCapabilities) return;
+    const all = RTCRtpSender.getCapabilities('audio').codecs || [];
+    const opus = all.filter((c) => c.mimeType.toLowerCase() === 'audio/opus');
+    if (opus.length === 0) return;
+    const red = all.filter((c) => c.mimeType.toLowerCase() === 'audio/red');
+    const cn = all.filter((c) => c.mimeType.toLowerCase() === 'audio/cn');
+    const tel = all.filter((c) => c.mimeType.toLowerCase() === 'audio/telephone-event');
+    const chosen = [...opus, ...red, ...cn, ...tel];
+    if (chosen.length === 0) return;
+    pc.getTransceivers().forEach((t) => {
+      if (t.receiver && t.receiver.track && t.receiver.track.kind === 'audio' &&
+          typeof t.setCodecPreferences === 'function') {
+        try { t.setCodecPreferences(chosen); } catch { /* необязательно */ }
+      }
+    });
+  } catch {
+    /* необязательная настройка */
   }
 }
 
@@ -557,7 +557,87 @@ const S = {
   baseWidth: 2560,
   baseHeight: 1440,
   qualityLabel: '2K',
+  statsTimer: null,
+  lastBytes: 0,
+  lastTs: 0,
+  lastLossCheck: 0,
+  lastLost: 0,
+  lastSent: 0,
+  autoDowngrades: 0,
 };
+
+/* Следим за отдачей. Если пакеты теряются, снижаем качество на одну
+   ступень, чтобы картинка не рассыпалась. Обратно не поднимаем:
+   зритель всегда может выбрать качество вручную. */
+function startSenderStats() {
+  stopSenderStats();
+  S.statsTimer = setInterval(async () => {
+    if (!S.pc) return;
+    try {
+      const stats = await S.pc.getStats();
+      let outbound = null;
+      stats.forEach((r) => {
+        if (r.type === 'outbound-rtp' && (r.kind === 'video' || r.mediaType === 'video')) outbound = r;
+      });
+      if (!outbound) return;
+
+      const now = performance.now();
+      let mbps = null;
+      if (S.lastTs && typeof outbound.bytesSent === 'number' && outbound.bytesSent >= S.lastBytes) {
+        mbps = ((outbound.bytesSent - S.lastBytes) * 8) / ((now - S.lastTs) / 1000) / 1e6;
+      }
+      if (typeof outbound.bytesSent === 'number') {
+        S.lastBytes = outbound.bytesSent;
+        S.lastTs = now;
+      }
+
+      // Доля потерь за последний интервал.
+      let lossPct = null;
+      if (typeof outbound.packetsSent === 'number') {
+        const sent = outbound.packetsSent;
+        const lost = typeof outbound.packetsLost === 'number' ? outbound.packetsLost : 0;
+        if (S.lastLossCheck && sent >= S.lastSent) {
+          const dSent = sent - S.lastSent;
+          const dLost = Math.max(0, lost - S.lastLost);
+          if (dSent + dLost > 0) lossPct = (dLost / (dSent + dLost)) * 100;
+        }
+        S.lastSent = sent;
+        S.lastLost = lost;
+        S.lastLossCheck = now;
+      }
+
+      const parts = [];
+      if (outbound.frameWidth && outbound.frameHeight) parts.push(outbound.frameWidth + '×' + outbound.frameHeight);
+      if (outbound.framesPerSecond) parts.push(Math.round(outbound.framesPerSecond) + ' кадров/с');
+      if (mbps !== null) parts.push(mbps.toFixed(1) + ' Мбит/с');
+      if (lossPct !== null) parts.push('потери ' + lossPct.toFixed(1) + '%');
+      if (parts.length) $('senderStats').textContent = 'Отдача: ' + parts.join(' · ');
+
+      // Три замера подряд с потерями больше 8% — снижаем качество.
+      if (lossPct !== null && lossPct > 8 && S.autoDowngrades < 3) {
+        const idx = QUALITIES.findIndex((q) => q.label === S.qualityLabel);
+        const next = QUALITIES[Math.min(QUALITIES.length - 1, idx + 1)];
+        if (next && next.height !== QUALITIES[idx].height) {
+          S.autoDowngrades++;
+          applySenderQuality(next.height);
+        }
+      }
+    } catch { /* статистика необязательна */ }
+  }, 2000);
+}
+
+function stopSenderStats() {
+  if (S.statsTimer) {
+    clearInterval(S.statsTimer);
+    S.statsTimer = null;
+  }
+  S.lastBytes = 0;
+  S.lastTs = 0;
+  S.lastLossCheck = 0;
+  S.lastLost = 0;
+  S.lastSent = 0;
+  S.autoDowngrades = 0;
+}
 
 function stopSenderSession(clearUi) {
   if (S.dc) {
@@ -587,10 +667,12 @@ function stopSenderSession(clearUi) {
   S.videoSender = null;
   S.micTransceiver = null;
   S.screenAudioTransceiver = null;
+  stopSenderStats();
 
   if (clearUi) {
     senderPlayer.stop();
     setDiag('senderDiag', '');
+    $('senderStats').textContent = '';
     $('senderOffer').value = '';
     $('senderAnswer').value = '';
     $('btnCopyOffer').disabled = true;
@@ -620,6 +702,7 @@ function onSenderState(state) {
     setStatus(el, 'Друг подключён. Трансляция идёт.', 'ok');
     $('senderQuality').hidden = false;
     $('senderQuality').textContent = 'Качество: ' + S.qualityLabel;
+    startSenderStats();
     if (S.pc) describeConnection(S.pc).then((t) => { if (S.pc) setDiag('senderDiag', t); });
   } else if (state === 'connecting') {
     setStatus(el, 'Подключаемся к другу…', 'work');
@@ -628,8 +711,10 @@ function onSenderState(state) {
   } else if (state === 'failed') {
     setStatus(el, 'Соединение не установилось. Проверьте коды и попробуйте снова.', 'error');
     setDiag('senderDiag', 'Часто мешают VPN, блокировщик рекламы или «Защита» в браузере. Выключите их и начните заново.');
+    stopSenderStats();
   } else if (state === 'closed') {
     setStatus(el, 'Трансляция остановлена.', 'idle');
+    stopSenderStats();
   }
 }
 
@@ -654,6 +739,21 @@ function wireSenderDc(dc) {
   };
 }
 
+/* Начальные параметры кодирования видео: сразу задаём потолок скорости
+   и приоритет чёткости, не дожидаясь выбора зрителя. */
+async function applyInitialVideoParams() {
+  if (!S.videoSender) return;
+  const q = QUALITIES[0];
+  try {
+    const params = S.videoSender.getParameters();
+    if (!params.encodings || params.encodings.length === 0) params.encodings = [{}];
+    params.encodings[0].maxBitrate = q.bitrate;
+    params.encodings[0].maxFramerate = q.fps;
+    params.degradationPreference = 'maintain-resolution';
+    await S.videoSender.setParameters(params);
+  } catch { /* браузер применит свои значения */ }
+}
+
 /* Меняем качество на отправителе: уменьшаем картинку и битрейт. */
 async function applySenderQuality(targetHeight) {
   if (!S.videoSender || !S.track) return;
@@ -672,8 +772,9 @@ async function applySenderQuality(targetHeight) {
     if (!params.encodings || params.encodings.length === 0) params.encodings = [{}];
     params.encodings[0].scaleResolutionDownBy = scale;
     params.encodings[0].maxBitrate = q.bitrate;
-    params.encodings[0].maxFramerate = 60;
-    params.degradationPreference = 'maintain-framerate';
+    params.encodings[0].maxFramerate = q.fps;
+    // Экран: при нехватке скорости лучше сбросить кадры, чем мыло в тексте.
+    params.degradationPreference = 'maintain-resolution';
     await S.videoSender.setParameters(params);
     reportOk();
     return;
@@ -770,7 +871,8 @@ async function startBroadcast() {
 
   const track = stream.getVideoTracks()[0];
   S.track = track;
-  track.contentHint = 'motion';
+  // Для показа экрана важнее чёткость текста, чем плавность движения.
+  track.contentHint = 'detail';
   track.addEventListener('ended', onShareEnded);
 
   const settings = track.getSettings ? track.getSettings() : {};
@@ -831,6 +933,9 @@ async function startBroadcast() {
   } else if (canTransceive) {
     try { S.screenAudioTransceiver = pc.addTransceiver('audio', { direction: 'inactive' }); } catch { S.screenAudioTransceiver = null; }
   }
+
+  preferOpus(pc);
+  applyInitialVideoParams();
 
   pc.ontrack = (ev) => {
     setLowLatency(ev.receiver, ev.track.kind);
@@ -907,8 +1012,8 @@ $('btnConnect').addEventListener('click', async () => {
     setStatus(statusEl, 'Подключаемся к другу…', 'work');
     await S.pc.setRemoteDescription({ type: 'answer', sdp });
     $('btnConnect').disabled = true;
-    if (S.micTransceiver) tuneAudioSender(S.micTransceiver.sender);
-    if (S.screenAudioTransceiver) tuneAudioSender(S.screenAudioTransceiver.sender);
+    if (S.micTransceiver) tuneAudioSender(S.micTransceiver.sender, VOICE_BITRATE);
+    if (S.screenAudioTransceiver) tuneAudioSender(S.screenAudioTransceiver.sender, AUDIO_MAX_BITRATE);
   } catch (err) {
     setStatus(statusEl, 'Не удалось принять ответ. Проверьте, что код скопирован полностью и без изменений. ' + (err && err.message ? '(' + err.message + ')' : ''), 'error');
   }
@@ -1159,9 +1264,12 @@ async function createViewerAnswer() {
       }
     }
 
+    // Кодеки в ответе берутся из кода-приглашения: отправитель уже
+    // оставил там только H.264, VP8 и opus. Здесь их не трогаем.
+
     const answer = await pc.createAnswer();
     await pc.setLocalDescription(answer);
-    if (V.micTransceiver) tuneAudioSender(V.micTransceiver.sender);
+    if (V.micTransceiver) tuneAudioSender(V.micTransceiver.sender, VOICE_BITRATE);
     setStatus(statusEl, 'Готовим ответ…', 'work');
     await waitForIce(pc);
 

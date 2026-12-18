@@ -77,7 +77,7 @@
       <li class="card">
         <div class="step-head"><span class="step-no">03</span><h2>Вставьте ответ друга</h2></div>
         <p class="hint">Друг пришлёт ответный код. Вставьте его сюда и нажмите «Подключить».</p>
-        <textarea id="senderAnswer" class="code" spellcheck="false" rows="3" placeholder="Вставьте сюда ответный код друга (начинается с SS1:)"></textarea>
+        <textarea id="senderAnswer" class="code" spellcheck="false" rows="3" placeholder="Вставьте сюда ответный код друга (начинается с SS2:)"></textarea>
         <button id="btnConnect" class="btn primary" type="button" disabled>Подключить</button>
       </li>
     </ol>
@@ -86,6 +86,7 @@
       <span id="senderStatus" class="status" data-kind="idle">Ожидание</span>
       <span id="senderQuality" class="pill" hidden>Качество: 2K</span>
       <p id="senderDiag" class="meta diag" hidden></p>
+      <p id="senderStats" class="meta diag"></p>
     </div>
   </section>
 
@@ -95,7 +96,7 @@
       <li class="card">
         <div class="step-head"><span class="step-no">01</span><h2>Вставьте код-приглашение</h2></div>
         <p class="hint">Вставьте код, который прислал друг, и нажмите «Создать ответ». Браузер попросит доступ к микрофону — разрешите, чтобы говорить с другом.</p>
-        <textarea id="viewerOffer" class="code" spellcheck="false" rows="3" placeholder="Вставьте сюда код-приглашение (начинается с SS1:)"></textarea>
+        <textarea id="viewerOffer" class="code" spellcheck="false" rows="3" placeholder="Вставьте сюда код-приглашение (начинается с SS2:)"></textarea>
         <button id="btnAnswer" class="btn primary" type="button">Создать ответ</button>
       </li>
 
@@ -159,10 +160,11 @@
   </section>
 
   <footer class="foot">
-    <p>Видео и голос идут напрямую между браузерами, без сервера. Задержка обычно 0,1–0,5 секунды. Если картинка или звук отстают, выберите качество ниже. Код короткий, начинается с <code>SS1:</code> и должен быть вставлен целиком. Старые длинные коды с <code>v=0</code> тоже подходят. В некоторых строгих сетях прямое соединение может не пройти.</p>
+    <p>Видео и голос идут напрямую между браузерами, без сервера. Задержка обычно 0,1–0,5 секунды. Если картинка или звук отстают, выберите качество ниже. Код короткий, начинается с <code>SS2:</code> и должен быть вставлен целиком. Старые коды <code>SS1:</code> и длинные с <code>v=0</code> тоже подходят. В некоторых строгих сетях прямое соединение может не пройти.</p>
     <p>Смотреть можно с компьютера и с телефона: Chrome, Edge, Firefox, Safari. Показывать экран можно только с компьютера. Если не слышно голоса, включите звук на устройстве и проверьте кнопку «Микрофон» и ползунок громкости.</p>
   </footer>
 </main>
+<script src="codec.js"></script>
 <script src="app.js"></script>
 </body>
 </html>
