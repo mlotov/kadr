@@ -151,6 +151,15 @@
         </div>
 
         <p id="viewerStats" class="meta"></p>
+
+        <div class="row latency-row">
+          <span class="quality-label">Буфер</span>
+          <div class="quality-btns" id="latencyBtns" role="group" aria-label="Режим буфера">
+            <button class="qbtn active" data-latency="low" type="button">Низкая задержка</button>
+            <button class="qbtn" data-latency="stable" type="button">Стабильнее</button>
+          </div>
+          <p id="latencyNote" class="meta">«Стабильнее» добавляет небольшую задержку, зато картинка меньше заикается на плохой сети.</p>
+        </div>
       </li>
     </ol>
 

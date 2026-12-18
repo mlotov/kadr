@@ -360,12 +360,42 @@ function explainCaptureError(err) {
   return 'Не удалось начать захват: ' + (err && err.message ? err.message : String(err));
 }
 
-/* Просим браузер не копить буфер. Для видео буфер нулевой.
-   Для голоса оставляем маленький запас 20 мс, чтобы звук не трещал. */
+/* Буфер воспроизведения. Два режима:
+   'low'    — минимальная задержка (по умолчанию): видео 0, голос 20 мс;
+   'stable' — плавнее на плохой сети: видео 120 мс, голос 60 мс.
+   Режим хранится в localStorage и применяется ко всем приёмникам. */
+const LATENCY_KEY = 'ss-latency-mode';
+let latencyMode = 'low';
+try {
+  const saved = localStorage.getItem(LATENCY_KEY);
+  if (saved === 'stable' || saved === 'low') latencyMode = saved;
+} catch { /* закрыто */ }
+
+function latencyDelays() {
+  return latencyMode === 'stable'
+    ? { video: 0.12, audio: 0.06 }
+    : { video: 0, audio: 0.02 };
+}
+
 function setLowLatency(receiver, kind) {
-  const delay = kind === 'audio' ? 0.02 : 0;
+  const d = latencyDelays();
+  const delay = kind === 'audio' ? d.audio : d.video;
   try { receiver.playoutDelayHint = delay; } catch { /* не поддерживается */ }
   try { receiver.jitterBufferTarget = delay * 1000; } catch { /* не поддерживается */ }
+}
+
+function setLatencyMode(mode) {
+  latencyMode = mode === 'stable' ? 'stable' : 'low';
+  try { localStorage.setItem(LATENCY_KEY, latencyMode); } catch { /* закрыто */ }
+  // Переприменяем к активным приёмникам.
+  const pcs = [S.pc, V.pc].filter(Boolean);
+  pcs.forEach((pc) => {
+    try {
+      pc.getTransceivers().forEach((t) => {
+        if (t.receiver && t.receiver.track) setLowLatency(t.receiver, t.receiver.track.kind);
+      });
+    } catch { /* необязательно */ }
+  });
 }
 
 /* Коротко пишем, как соединились браузеры. Это помогает понять,
@@ -907,11 +937,17 @@ const S = {
   connectTimer: null,
   starting: false,
   sessionId: 0,
+  smoothLoss: null,
+  recoverStreak: 0,
+  lastQualitySwitch: 0,
+  manualQuality: false,
+  reconnectTimer: null,
 };
 
-/* Следим за отдачей. Если пакеты теряются, снижаем качество на одну
-   ступень, чтобы картинка не рассыпалась. Обратно не поднимаем:
-   зритель всегда может выбрать качество вручную. */
+/* Следим за отдачей и адаптируем качество.
+   Пороги разные для снижения и повышения, показатели сглаживаются,
+   между переключениями пауза — чтобы не дёргать профиль из-за
+   случайного всплеска. Ручной выбор зрителя отключает автоматику. */
 function startSenderStats() {
   stopSenderStats();
   S.statsTimer = setInterval(async () => {
@@ -955,27 +991,66 @@ function startSenderStats() {
         S.lastLossCheck = now;
       }
 
+      // RTT и джиттер из remote-inbound-rtp.
+      const rttMs = (remoteIn && typeof remoteIn.roundTripTime === 'number')
+        ? Math.round(remoteIn.roundTripTime * 1000) : null;
+      const jitterMs = (remoteIn && typeof remoteIn.jitter === 'number')
+        ? Math.round(remoteIn.jitter * 1000) : null;
+
+      // Сглаживание: экспоненциальное среднее (вес нового замера 0.35).
+      if (lossPct !== null) {
+        S.smoothLoss = S.smoothLoss === null ? lossPct : S.smoothLoss * 0.65 + lossPct * 0.35;
+      }
+
       const parts = [];
       if (outbound.frameWidth && outbound.frameHeight) parts.push(outbound.frameWidth + '×' + outbound.frameHeight);
       if (outbound.framesPerSecond) parts.push(Math.round(outbound.framesPerSecond) + ' кадров/с');
       if (mbps !== null) parts.push(mbps.toFixed(1) + ' Мбит/с');
       if (lossPct !== null) parts.push('потери ' + lossPct.toFixed(1) + '%');
+      if (rttMs !== null) parts.push('отклик ' + rttMs + ' мс');
+      if (jitterMs !== null) parts.push('джиттер ' + jitterMs + ' мс');
       if (parts.length) $('senderStats').textContent = 'Отдача: ' + parts.join(' · ');
 
-      // Три замера подряд с потерями больше 8% — снижаем качество на ступень.
+      // Адаптация. Ручной выбор зрителя отключает автоматику.
+      if (S.manualQuality) return;
+      const smooth = S.smoothLoss;
+      if (smooth === null) return;
+      const sinceSwitch = now - S.lastQualitySwitch;
+
+      // Снижение: потери выше 8% три замера подряд и пауза после
+      // прошлого переключения (не чаще раза в 8 секунд).
       if (lossPct !== null && lossPct > 8) {
         S.lossStreak++;
-        if (S.lossStreak >= 3 && S.autoDowngrades < 3) {
+        if (S.lossStreak >= 3 && sinceSwitch > 8000) {
           S.lossStreak = 0;
           const idx = QUALITIES.findIndex((q) => q.label === S.qualityLabel);
           const next = QUALITIES[Math.min(QUALITIES.length - 1, idx + 1)];
           if (next && idx >= 0 && next.height !== QUALITIES[idx].height) {
+            S.lastQualitySwitch = now;
             S.autoDowngrades++;
             applySenderQuality(next.height);
           }
         }
       } else if (lossPct !== null) {
         S.lossStreak = 0;
+      }
+
+      // Повышение: потери стабильно низкие (меньше 2%) восемь замеров
+      // подряд (16 секунд) и есть куда расти — возвращаем ступень вверх.
+      if (smooth < 2 && S.autoDowngrades > 0) {
+        S.recoverStreak++;
+        if (S.recoverStreak >= 8 && sinceSwitch > 16000) {
+          S.recoverStreak = 0;
+          const idx = QUALITIES.findIndex((q) => q.label === S.qualityLabel);
+          const prev = QUALITIES[Math.max(0, idx - 1)];
+          if (prev && idx > 0 && prev.height !== QUALITIES[idx].height) {
+            S.lastQualitySwitch = now;
+            S.autoDowngrades--;
+            applySenderQuality(prev.height);
+          }
+        }
+      } else if (smooth >= 2) {
+        S.recoverStreak = 0;
       }
     } catch { /* статистика необязательна */ }
   }, 2000);
@@ -993,6 +1068,10 @@ function stopSenderStats() {
   S.lastSent = 0;
   S.autoDowngrades = 0;
   S.lossStreak = 0;
+  S.recoverStreak = 0;
+  S.smoothLoss = null;
+  S.lastQualitySwitch = 0;
+  S.manualQuality = false;
 }
 
 function stopSenderSession(clearUi) {
@@ -1060,6 +1139,7 @@ function onSenderState(state) {
   const el = $('senderStatus');
   if (state === 'connected') {
     stopConnectTimeout();
+    stopReconnectTimer();
     setStatus(el, 'Друг подключён. Трансляция идёт.', 'ok');
     $('senderQuality').hidden = false;
     $('senderQuality').textContent = 'Качество: ' + S.qualityLabel;
@@ -1068,14 +1148,60 @@ function onSenderState(state) {
   } else if (state === 'connecting') {
     setStatus(el, 'Подключаемся к другу…', 'work');
   } else if (state === 'disconnected') {
+    // Кратковременный обрыв не рвём: даём сети шанс, через 6 секунд
+    // пробуем ICE restart, ещё через 12 — показываем подсказку.
     setStatus(el, 'Связь пропала. Ждём восстановления…', 'work');
+    startReconnectTimer('sender');
   } else if (state === 'failed') {
     setStatus(el, 'Соединение не установилось. Проверьте коды и попробуйте снова.', 'error');
     setDiag('senderDiag', 'Часто мешают VPN, блокировщик рекламы или «Защита» в браузере. Выключите их и начните заново.');
     stopSenderStats();
+    stopReconnectTimer();
   } else if (state === 'closed') {
     setStatus(el, 'Трансляция остановлена.', 'idle');
     stopSenderStats();
+    stopReconnectTimer();
+  }
+}
+
+/* Восстановление после обрыва. Сначала ждём: при переключении Wi-Fi
+   связь часто возвращается сама. Если нет — делаем ICE restart
+   (новые адреса на том же соединении), это не требует обмена кодами. */
+function startReconnectTimer(who) {
+  stopReconnectTimer();
+  S.reconnectTimer = setTimeout(async () => {
+    const pc = who === 'sender' ? S.pc : V.pc;
+    if (!pc) return;
+    const st = pcState(pc);
+    if (st === 'connected' || st === 'closed') return;
+    try {
+      // ICE restart: новый набор кандидатов, SDP остаётся тем же.
+      const offer = await pc.createOffer({ iceRestart: true });
+      await pc.setLocalDescription(offer);
+      // Передаём новый offer по DataChannel, если он ещё открыт.
+      const dc = who === 'sender' ? S.dc : V.dc;
+      if (dc && dc.readyState === 'open') {
+        try { dc.send(JSON.stringify({ type: 'ice-restart', sdp: offer.sdp })); } catch { /* канал закрыт */ }
+      }
+      setStatus(who === 'sender' ? $('senderStatus') : $('viewerStatus'),
+        'Пробуем восстановить связь…', 'work');
+    } catch { /* не удалось — покажем подсказку ниже */ }
+    // Ещё через 12 секунд, если всё ещё нет связи, — подсказка.
+    S.reconnectTimer = setTimeout(() => {
+      const pc2 = who === 'sender' ? S.pc : V.pc;
+      if (!pc2) return;
+      const st2 = pcState(pc2);
+      if (st2 === 'connected' || st2 === 'closed') return;
+      setStatus(who === 'sender' ? $('senderStatus') : $('viewerStatus'),
+        'Связь не восстановилась. Перезапустите трансляцию и обменяйтесь кодами заново.', 'error');
+    }, 12000);
+  }, 6000);
+}
+
+function stopReconnectTimer() {
+  if (S.reconnectTimer) {
+    clearTimeout(S.reconnectTimer);
+    S.reconnectTimer = null;
   }
 }
 
@@ -1098,7 +1224,16 @@ function wireSenderDc(dc) {
       // Принимаем только известные профили: неизвестное число не должно
       // превращаться в 2K.
       const q = QUALITIES.find((x) => x.height === msg.height);
-      if (q) applySenderQuality(q.height);
+      if (q) {
+        // Зритель выбрал вручную: автоматика больше не вмешивается.
+        S.manualQuality = true;
+        applySenderQuality(q.height);
+      }
+    } else if (msg.type === 'ice-restart-answer') {
+      // Зритель ответил на наш ICE restart.
+      if (S.pc) {
+        S.pc.setRemoteDescription({ type: 'answer', sdp: msg.sdp }).catch(() => {});
+      }
     }
   };
 }
@@ -1118,6 +1253,12 @@ function parseControlMessage(data) {
     return { type: msg.type, height: Number(msg.height) || 0, label: String(msg.label || '') };
   }
   if (msg.type === 'stream-ended') return { type: 'stream-ended' };
+  if (msg.type === 'ice-restart' && typeof msg.sdp === 'string') {
+    return { type: 'ice-restart', sdp: msg.sdp };
+  }
+  if (msg.type === 'ice-restart-answer' && typeof msg.sdp === 'string') {
+    return { type: 'ice-restart-answer', sdp: msg.sdp };
+  }
   return null;
 }
 
@@ -1719,8 +1860,27 @@ function wireViewerDc(dc) {
       setStatus($('viewerStatus'), 'Трансляция остановлена. Друг закончил показ экрана.', 'idle');
       setQualityButtonsEnabled(false);
       stopViewerStats();
+    } else if (msg.type === 'ice-restart') {
+      // Отправитель перезапустил ICE: принимаем его offer и отвечаем.
+      handleIceRestart(msg.sdp);
     }
   };
+}
+
+/* ICE restart со стороны отправителя: принимаем offer с новыми
+   адресами и отвечаем своим answer. Коды пересылать не нужно. */
+async function handleIceRestart(sdp) {
+  const pc = V.pc;
+  if (!pc) return;
+  try {
+    await pc.setRemoteDescription({ type: 'offer', sdp });
+    const answer = await pc.createAnswer();
+    await pc.setLocalDescription(answer);
+    if (V.dc && V.dc.readyState === 'open') {
+      try { V.dc.send(JSON.stringify({ type: 'ice-restart-answer', sdp: answer.sdp })); } catch { /* закрыт */ }
+    }
+    setStatus($('viewerStatus'), 'Пробуем восстановить связь…', 'work');
+  } catch { /* не удалось — останется текущее состояние */ }
 }
 
 function startViewerStats() {
@@ -1730,8 +1890,10 @@ function startViewerStats() {
     try {
       const stats = await V.pc.getStats();
       let inbound = null;
+      let pair = null;
       stats.forEach((r) => {
         if (r.type === 'inbound-rtp' && (r.kind === 'video' || r.mediaType === 'video')) inbound = r;
+        if (r.type === 'candidate-pair' && r.state === 'succeeded' && (r.selected || r.nominated)) pair = r;
       });
       if (!inbound) return;
 
@@ -1749,6 +1911,17 @@ function startViewerStats() {
       const parts = [];
       if (inbound.frameWidth && inbound.frameHeight) parts.push(inbound.frameWidth + '×' + inbound.frameHeight);
       if (inbound.framesPerSecond) parts.push(Math.round(inbound.framesPerSecond) + ' кадров/с');
+      if (inbound.packetsLost && inbound.packetsReceived) {
+        const total = inbound.packetsLost + inbound.packetsReceived;
+        if (total > 0) parts.push('потери ' + ((inbound.packetsLost / total) * 100).toFixed(1) + '%');
+      }
+      if (typeof inbound.jitter === 'number') parts.push('джиттер ' + Math.round(inbound.jitter * 1000) + ' мс');
+      if (pair && typeof pair.currentRoundTripTime === 'number') {
+        parts.push('отклик ' + Math.round(pair.currentRoundTripTime * 1000) + ' мс');
+      }
+      if (typeof inbound.framesDropped === 'number' && inbound.framesDropped > 0) {
+        parts.push('пропущено кадров ' + inbound.framesDropped);
+      }
       if (parts.length) $('viewerStats').textContent = 'Входящий поток: ' + parts.join(' · ') + bitrate;
     } catch {
       /* статистика необязательна */
@@ -1759,6 +1932,7 @@ function startViewerStats() {
 function onViewerState(state) {
   const el = $('viewerStatus');
   if (state === 'connected') {
+    stopReconnectTimer();
     setStatus(el, 'Подключено. Смотрите трансляцию.', 'ok');
     setQualityButtonsEnabled(true);
     startViewerStats();
@@ -1768,13 +1942,16 @@ function onViewerState(state) {
   } else if (state === 'disconnected') {
     setStatus(el, 'Связь пропала. Ждём восстановления…', 'work');
     setQualityButtonsEnabled(false);
+    startReconnectTimer('viewer');
   } else if (state === 'failed') {
     setStatus(el, 'Соединение не установилось. Попробуйте создать ответ заново.', 'error');
     setDiag('viewerDiag', 'Часто мешают VPN, блокировщик рекламы или «Защита» в браузере. Выключите их и нажмите «Создать ответ» снова.');
     setQualityButtonsEnabled(false);
     stopViewerStats();
+    stopReconnectTimer();
   } else if (state === 'closed') {
     setQualityButtonsEnabled(false);
+    stopReconnectTimer();
   }
 }
 
@@ -1966,6 +2143,19 @@ $('btnViewerMic').addEventListener('click', () => {
 
 $('btnCopyAnswer').addEventListener('click', () => {
   copyText($('viewerAnswer').value, $('btnCopyAnswer'));
+});
+
+$('latencyBtns').addEventListener('click', (ev) => {
+  const btn = ev.target.closest('.qbtn');
+  if (!btn) return;
+  setLatencyMode(btn.dataset.latency);
+  document.querySelectorAll('#latencyBtns .qbtn').forEach((b) => {
+    b.classList.toggle('active', b === btn);
+  });
+});
+// При загрузке отмечаем сохранённый режим.
+document.querySelectorAll('#latencyBtns .qbtn').forEach((b) => {
+  b.classList.toggle('active', b.dataset.latency === latencyMode);
 });
 
 $('qualityBtns').addEventListener('click', (ev) => {
