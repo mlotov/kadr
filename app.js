@@ -537,7 +537,7 @@ function createIceCollector(pc) {
 /* Ждём, пока браузер соберёт сетевые адреса (кандидаты ICE).
    Считаем их двумя способами: из localDescription и из событий
    icecandidate (через сборщик). */
-function waitForIce(pc, collector, timeoutMs = 6000) {
+function waitForIce(pc, collector, timeoutMs = 12000) {
   return new Promise((resolve) => {
     const started = performance.now();
     const lines = collector ? collector.lines : [];
@@ -608,7 +608,9 @@ async function probeIce() {
 
 /* SDP с кандидатами. Если браузер не положил их в localDescription,
    дописываем собранные из событий в первую m-секцию: при BUNDLE все
-   адреса идут на одном транспорте. */
+   адреса идут на одном транспорте. В конце списка ставим
+   a=end-of-candidates — так браузер понимает, что адресов больше не
+   будет, и не ждёт их (Safari и часть сборок Chromium это любят). */
 function sdpWithCandidates(sdp, lines) {
   if (!lines || lines.length === 0) return sdp;
   if (/^a=candidate:/m.test(sdp)) return sdp;
@@ -623,7 +625,9 @@ function sdpWithCandidates(sdp, lines) {
       break;
     }
   }
-  arr.splice(insertAt, 0, ...lines.map((c) => 'a=' + c));
+  const added = lines.map((c) => 'a=' + c);
+  if (!/^a=end-of-candidates/m.test(sdp)) added.push('a=end-of-candidates');
+  arr.splice(insertAt, 0, ...added);
   return arr.join('\n');
 }
 
@@ -651,40 +655,64 @@ async function copyText(text, button) {
   setTimeout(() => { button.textContent = old; }, 1500);
 }
 
-/* Выбираем кодеки видео. H.264 первым: его почти всегда кодирует
-   видеокарта, и он легче всего даёт 2K при 60 кадрах в секунду.
-   VP8 оставляем как запасной — если собеседник H.264 не умеет.
-   Остальные кодеки (VP9, AV1) убираем совсем: они раздувают код
-   соединения и почти никогда не выбираются при H264 первым. */
+/* Выбираем кодеки видео.
+   Первым всегда Constrained Baseline H.264 (profile-level-id 42e0… или
+   4200…): его умеют все — Chrome, Яндекс, Firefox, Safari. Если поставить
+   первым High/level 5.x, Safari и Chromium не договариваются о профиле:
+   соединение поднимается, а картинки нет.
+   Дальше — остальные H.264, потом VP8 запасным.
+   К rtx добавляем red и ulpfec, если браузер их отдаёт: без них часть
+   браузеров отвергает список целиком. */
 function preferH264(pc) {
   try {
     if (typeof RTCRtpSender === 'undefined' || !RTCRtpSender.getCapabilities) return;
-    const transceiver = pc.getTransceivers().find(
-      (t) => t.receiver && t.receiver.track && t.receiver.track.kind === 'video'
-    );
-    if (!transceiver || typeof transceiver.setCodecPreferences !== 'function') return;
     const all = RTCRtpSender.getCapabilities('video').codecs || [];
-    const h264 = all.filter((c) => c.mimeType.toLowerCase() === 'video/h264');
+    const mime = (c) => (c.mimeType || '').toLowerCase();
+    const h264 = all.filter((c) => mime(c) === 'video/h264');
     if (h264.length === 0) return;
-    const vp8 = all.filter((c) => c.mimeType.toLowerCase() === 'video/vp8');
-    const rtx = all.filter((c) => c.mimeType.toLowerCase() === 'video/rtx');
-    // Уровень H.264 ограничивает разрешение: level 3.1 (…1f) тянет примерно
-    // 720p30, level 5.0 (…32) — 2K60. Ставим старшие уровни первыми,
-    // иначе браузер согласует 3.1 и 2K не получится при любом битрейте.
-    const levelOf = (c) => {
+    const vp8 = all.filter((c) => mime(c) === 'video/vp8');
+    const rtx = all.filter((c) => mime(c) === 'video/rtx');
+    const red = all.filter((c) => mime(c) === 'video/red');
+    const ulpfec = all.filter((c) => mime(c) === 'video/ulpfec');
+
+    const profileOf = (c) => {
       const m = /profile-level-id=([0-9a-f]{6})/i.exec(c.sdpFmtpLine || '');
-      return m ? parseInt(m[1].slice(4), 16) : 0;
+      return m ? m[1].toLowerCase() : '';
     };
-    const h264Sorted = [...h264].sort((a, b) => levelOf(b) - levelOf(a));
-    const chosen = [...h264Sorted, ...vp8, ...rtx];
-    // Если по какой-то причине список пуст, не трогаем настройки браузера.
+    const isBaseline = (c) => {
+      const p = profileOf(c);
+      return p.startsWith('42e0') || p.startsWith('4200');
+    };
+    const levelOf = (c) => {
+      const p = profileOf(c);
+      return p ? parseInt(p.slice(4), 16) : 0;
+    };
+    // Baseline первыми (внутри группы — старший уровень впереди), потом
+    // остальные H.264 по убыванию уровня.
+    const baseline = h264.filter(isBaseline).sort((a, b) => levelOf(b) - levelOf(a));
+    const rest = h264.filter((c) => !isBaseline(c)).sort((a, b) => levelOf(b) - levelOf(a));
+    const h264Sorted = [...baseline, ...rest];
+
+    const extras = [...rtx, ...red, ...ulpfec];
+    const chosen = [...h264Sorted, ...vp8, ...extras];
     if (chosen.length === 0) return;
-    try {
-      transceiver.setCodecPreferences(chosen);
-    } catch {
-      // Safari строг к списку: пробуем только H.264, потом только H.264+rtx.
-      try { transceiver.setCodecPreferences(h264Sorted); } catch {
-        try { transceiver.setCodecPreferences([...h264Sorted, ...rtx]); } catch { /* обычный выбор */ }
+
+    // Настройку ставим всем видео-трансиверам: и отправителю, и приёмнику.
+    const videoTrs = pc.getTransceivers().filter((t) =>
+      (t.sender && t.sender.track && t.sender.track.kind === 'video') ||
+      (t.receiver && t.receiver.track && t.receiver.track.kind === 'video')
+    );
+    if (videoTrs.length === 0) return;
+
+    for (const tr of videoTrs) {
+      if (typeof tr.setCodecPreferences !== 'function') continue;
+      try {
+        tr.setCodecPreferences(chosen);
+      } catch {
+        // Safari строг к списку: пробуем проще — baseline, потом baseline+rtx.
+        try { tr.setCodecPreferences(baseline); } catch {
+          try { tr.setCodecPreferences([...baseline, ...rtx]); } catch { /* обычный выбор */ }
+        }
       }
     }
   } catch {
@@ -692,25 +720,30 @@ function preferH264(pc) {
   }
 }
 
-/* Аудио: opus первым, остальные кодеки убираем — они не нужны
-   и только удлиняют код соединения. */
+/* Аудио: opus первым. red, CN и telephone-event оставляем в конце —
+   без них Safari и часть сборок Chromium отвергают список целиком. */
 function preferOpus(pc) {
   try {
     if (typeof RTCRtpSender === 'undefined' || !RTCRtpSender.getCapabilities) return;
     const all = RTCRtpSender.getCapabilities('audio').codecs || [];
-    const opus = all.filter((c) => c.mimeType.toLowerCase() === 'audio/opus');
+    const mime = (c) => (c.mimeType || '').toLowerCase();
+    const opus = all.filter((c) => mime(c) === 'audio/opus');
     if (opus.length === 0) return;
-    const red = all.filter((c) => c.mimeType.toLowerCase() === 'audio/red');
-    const cn = all.filter((c) => c.mimeType.toLowerCase() === 'audio/cn');
-    const tel = all.filter((c) => c.mimeType.toLowerCase() === 'audio/telephone-event');
+    const red = all.filter((c) => mime(c) === 'audio/red');
+    const cn = all.filter((c) => mime(c) === 'audio/cn');
+    const tel = all.filter((c) => mime(c) === 'audio/telephone-event');
     const chosen = [...opus, ...red, ...cn, ...tel];
     if (chosen.length === 0) return;
-    pc.getTransceivers().forEach((t) => {
-      if (t.receiver && t.receiver.track && t.receiver.track.kind === 'audio' &&
-          typeof t.setCodecPreferences === 'function') {
-        try { t.setCodecPreferences(chosen); } catch { /* необязательно */ }
+    const audioTrs = pc.getTransceivers().filter((t) =>
+      (t.sender && t.sender.track && t.sender.track.kind === 'audio') ||
+      (t.receiver && t.receiver.track && t.receiver.track.kind === 'audio')
+    );
+    for (const t of audioTrs) {
+      if (typeof t.setCodecPreferences !== 'function') continue;
+      try { t.setCodecPreferences(chosen); } catch {
+        try { t.setCodecPreferences(opus); } catch { /* необязательно */ }
       }
-    });
+    }
   } catch {
     /* необязательная настройка */
   }
@@ -1195,17 +1228,22 @@ async function startBroadcast() {
     try { return pc.addTransceiver('audio', { direction: dir }); } catch { return null; }
   };
 
+  // Голос: одна audio m-line. Если микрофона нет, всё равно оставляем
+  // её в режиме recvonly — зритель вставит туда свой микрофон, и голос
+  // пойдёт в обе стороны. Лишних audio m-line Safari не любит.
   if (S.micTrack) {
     S.micTransceiver = addAudioTransceiver(S.micTrack, 'sendrecv', S.micStream);
   } else {
     S.micTransceiver = addAudioTransceiver(null, 'recvonly');
   }
 
-  // Вторая звуковая дорожка: звук экрана. Только в сторону друга.
+  // Вторая звуковая дорожка — только если реально есть звук экрана.
+  // Пустой inactive m-line не создаём: Safari и часть сборок Chromium
+  // на него спотыкаются, а пользы от него нет.
   if (screenAudioTrack) {
     S.screenAudioTransceiver = addAudioTransceiver(screenAudioTrack, 'sendonly', stream);
   } else {
-    S.screenAudioTransceiver = addAudioTransceiver(null, 'inactive');
+    S.screenAudioTransceiver = null;
   }
 
   preferOpus(pc);
@@ -1314,8 +1352,36 @@ async function connectSenderAnswer(statusEl) {
     if (S.screenAudioTransceiver) tuneAudioSender(S.screenAudioTransceiver.sender, AUDIO_MAX_BITRATE);
     startConnectTimeout(S.pc, statusEl);
   } catch (err) {
-    setStatus(statusEl, 'Не удалось принять ответ. Проверьте, что код скопирован полностью и без изменений. ' + (err && err.message ? '(' + err.message + ')' : ''), 'error');
+    const info = explainSdpError(err);
+    setStatus(statusEl, info.status, 'error');
+    setDiag('senderDiag', info.diag);
   }
+}
+
+/* Понятный текст для ошибки setRemoteDescription. Чаще всего это либо
+   несовместимый кодек (Safari и Chromium не сошлись на профиле H.264),
+   либо сеть, либо просто обрезанный код. */
+function explainSdpError(err) {
+  const name = (err && err.name) ? err.name : '';
+  const msg = (err && err.message) ? err.message : String(err || '');
+  const low = (name + ' ' + msg).toLowerCase();
+  if (/codec|payload|h264|h\.264|vp8|profile|fmtp|rtpmap|invalidaccesserror|notsupported/.test(low)) {
+    return {
+      status: 'Браузеры не договорились о видеокодеке.',
+      diag: 'Ошибка: ' + name + ' — ' + msg + '. Обновите Safari и Яндекс.Браузер до последних версий или попробуйте Chrome. ' +
+        'Если не помогло, начните трансляцию заново: код должен быть создан в том же браузере, что и ответ.',
+    };
+  }
+  if (/ice|network|candidate|transport|sdp.*line|parse|sessiondescription/.test(low)) {
+    return {
+      status: 'Не удалось принять код: он повреждён или не подходит к этому приглашению.',
+      diag: 'Ошибка: ' + name + ' — ' + msg + '. Проверьте, что код скопирован целиком и что ответ сделан на это же приглашение.',
+    };
+  }
+  return {
+    status: 'Не удалось принять ответ. Проверьте, что код скопирован полностью и без изменений.',
+    diag: 'Ошибка: ' + name + ' — ' + msg,
+  };
 }
 
 /* Голос или звук экрана? Голос — первый аудио-m-line приглашения,
@@ -1677,7 +1743,9 @@ async function createViewerAnswerNow(statusEl, micPromise) {
     resetViewer();
     $('viewerAnswer').value = '';
     $('btnCopyAnswer').disabled = true;
-    setStatus(statusEl, 'Не удалось создать ответ. Проверьте, что код-приглашение вставлен полностью и без изменений. ' + (err && err.message ? '(' + err.message + ')' : ''), 'error');
+    const info = explainSdpError(err);
+    setStatus(statusEl, info.status, 'error');
+    setDiag('viewerDiag', info.diag);
   }
 }
 
