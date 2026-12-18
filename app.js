@@ -375,7 +375,12 @@ async function getMicStream() {
   ];
   for (const constraints of attempts) {
     try {
-      const stream = await navigator.mediaDevices.getUserMedia(constraints);
+      // На iOS запрос может висеть, если окно разрешения закрыли или
+      // система не ответила. Ограничиваем ожидание, чтобы кнопка не залипла.
+      const stream = await Promise.race([
+        navigator.mediaDevices.getUserMedia(constraints),
+        new Promise((_, rej) => setTimeout(() => rej(new Error('mic-timeout')), 20000)),
+      ]);
       const track = stream.getAudioTracks()[0];
       if (track) {
         try { track.contentHint = 'speech'; } catch { /* необязательно */ }
@@ -387,6 +392,7 @@ async function getMicStream() {
       if (err && (err.name === 'NotAllowedError' || err.name === 'SecurityError' || err.name === 'NotFoundError')) {
         return null;
       }
+      // Таймаут или другая ошибка: пробуем следующий набор настроек.
     }
   }
   return null;
@@ -1413,20 +1419,24 @@ function onViewerState(state) {
   }
 }
 
-async function createViewerAnswer() {
+/* iOS Safari требует, чтобы getUserMedia вызывался прямо в обработчике
+   клика, до любого await: иначе жест пользователя теряется, запрос
+   висит без ответа, а кнопка остаётся заблокированной. Поэтому запускаем
+   запрос микрофона синхронно в обработчике и передаём сюда готовый промис. */
+async function createViewerAnswer(micPromise) {
   const statusEl = $('viewerStatus');
   if (V.busy) return;
   V.busy = true;
   $('btnAnswer').disabled = true;
   try {
-    await createViewerAnswerNow(statusEl);
+    await createViewerAnswerNow(statusEl, micPromise);
   } finally {
     V.busy = false;
     $('btnAnswer').disabled = false;
   }
 }
 
-async function createViewerAnswerNow(statusEl) {
+async function createViewerAnswerNow(statusEl, micPromise) {
   let sdp;
   try {
     sdp = await decodeCode($('viewerOffer').value);
@@ -1445,8 +1455,9 @@ async function createViewerAnswerNow(statusEl) {
   $('btnCopyAnswer').disabled = true;
   setStatus(statusEl, 'Готовим ответ…', 'work');
 
-  // Микрофон зрителя: без него друг вас не услышит.
-  const micStream = await getMicStream();
+  // Микрофон зрителя: без него друг вас не услышит. Промис уже запущен
+  // в обработчике клика (см. btnAnswer), здесь только ждём его.
+  const micStream = await (micPromise || getMicStream());
   const micTrack = micStream ? micStream.getAudioTracks()[0] || null : null;
   V.micStream = micTrack ? micStream : null;
   V.micTrack = micTrack;
@@ -1561,7 +1572,12 @@ async function createViewerAnswerNow(statusEl) {
   }
 }
 
-$('btnAnswer').addEventListener('click', createViewerAnswer);
+$('btnAnswer').addEventListener('click', () => {
+  if (V.busy) return;
+  // getUserMedia запускаем синхронно, пока жив жест пользователя (iOS Safari).
+  const micPromise = getMicStream();
+  createViewerAnswer(micPromise);
+});
 
 $('btnViewerMic').addEventListener('click', () => {
   if (!V.micTrack) return;
