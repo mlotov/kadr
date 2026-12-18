@@ -28,7 +28,10 @@ const RTC_CONFIG = {
   // Один транспорт на всё соединение: меньше служебных пакетов и портов.
   bundlePolicy: 'max-bundle',
   rtcpMuxPolicy: 'require',
-  iceCandidatePoolSize: 2,
+  // iceCandidatePoolSize не задаём: в старом Chromium (Яндекс.Браузер,
+  // старые Opera) пул кандидатов даёт iceGatheringState === 'complete'
+  // сразу, а адреса в SDP ещё не попали. Код уходит без кандидатов,
+  // и соединение висит вечно.
 };
 
 /* Настройки микрофона: эхоподавление, шумоподавление, усиление голоса,
@@ -466,10 +469,23 @@ async function tuneAudioSender(sender, bitrate) {
   } catch { /* необязательная настройка */ }
 }
 
-/* Ждём, пока браузер соберёт все сетевые адреса (кандидаты ICE).
-   Тогда весь код помещается в одну строку для пересылки. */
+/* Сколько ICE-кандидатов уже попало в локальное описание. */
+function countCandidates(pc) {
+  try {
+    const sdp = pc.localDescription && pc.localDescription.sdp ? pc.localDescription.sdp : '';
+    const m = sdp.match(/^a=candidate:/gm);
+    return m ? m.length : 0;
+  } catch {
+    return 0;
+  }
+}
+
+/* Ждём, пока браузер соберёт сетевые адреса (кандидаты ICE) и они
+   реально окажутся в SDP. Одного iceGatheringState === 'complete' мало:
+   в старом Chromium (Яндекс.Браузер) состояние становится complete
+   раньше, чем кандидаты попадают в localDescription, и код уходит
+   без адресов — соединение потом висит вечно. */
 function waitForIce(pc, timeoutMs = 6000) {
-  if (pc.iceGatheringState === 'complete') return Promise.resolve({ timedOut: false, ms: 0 });
   return new Promise((resolve) => {
     const started = performance.now();
     let finished = false;
@@ -477,14 +493,29 @@ function waitForIce(pc, timeoutMs = 6000) {
       if (finished) return;
       finished = true;
       clearTimeout(timer);
+      clearInterval(poll);
       pc.removeEventListener('icegatheringstatechange', onChange);
-      resolve({ timedOut, ms: Math.round(performance.now() - started) });
+      pc.removeEventListener('icecandidate', onCandidate);
+      resolve({
+        timedOut,
+        ms: Math.round(performance.now() - started),
+        candidates: countCandidates(pc),
+      });
     };
-    const onChange = () => {
-      if (pc.iceGatheringState === 'complete') finish(false);
+    const check = () => {
+      if (pc.iceGatheringState === 'complete' && countCandidates(pc) > 0) finish(false);
+    };
+    const onChange = () => check();
+    const onCandidate = (ev) => {
+      // ev.candidate === null — сбор закончен.
+      if (!ev.candidate && countCandidates(pc) > 0) finish(false);
     };
     const timer = setTimeout(() => finish(true), timeoutMs);
+    // Опрос на случай, если событие не пришло (старые сборки Chromium).
+    const poll = setInterval(check, 150);
     pc.addEventListener('icegatheringstatechange', onChange);
+    pc.addEventListener('icecandidate', onCandidate);
+    check();
   });
 }
 
@@ -578,16 +609,28 @@ function preferOpus(pc) {
 }
 
 /* Если после принятия ответа соединение не поднялось за 35 секунд,
-   показываем подсказку: чаще всего ответ сделан на другое приглашение
-   или сеть не пропускает прямое соединение. */
+   показываем подсказку и состояние: ICE, кандидаты, сигнализация.
+   Так видно, дело в кодах, в сети или в браузере. */
 function startConnectTimeout(pc, statusEl) {
   clearTimeout(S.connectTimer);
   S.connectTimer = setTimeout(() => {
     if (!S.pc || S.pc !== pc) return;
     const st = pcState(pc);
     if (st === 'connected') return;
+    const local = countCandidates(pc);
+    let remote = 0;
+    try {
+      const sdp = pc.remoteDescription && pc.remoteDescription.sdp ? pc.remoteDescription.sdp : '';
+      const m = sdp.match(/^a=candidate:/gm);
+      remote = m ? m.length : 0;
+    } catch { /* нет описания */ }
     setStatus(statusEl, 'Соединение не поднялось за 35 секунд.', 'error');
-    setDiag('senderDiag', 'Проверьте, что ответ сделан на этот же код-приглашение. Если коды верные, мешает сеть: VPN, блокировщик рекламы или мобильный оператор с CGNAT. TURN-сервера у сайта нет, поэтому часть сетей не соединится.');
+    setDiag('senderDiag',
+      'Состояние: ' + st + ', ICE ' + pc.iceConnectionState +
+      ', адресов в вашем коде ' + local + ', в ответе друга ' + remote + '. ' +
+      (local === 0 || remote === 0
+        ? 'Один из кодов пришёл без сетевых адресов — пересоздайте его.'
+        : 'Проверьте, что ответ сделан на этот же код-приглашение. Если коды верные, мешает сеть: VPN, блокировщик рекламы или мобильный оператор с CGNAT. TURN-сервера у сайта нет, поэтому часть сетей не соединится.'));
   }, 35000);
 }
 
@@ -1079,12 +1122,16 @@ async function startBroadcast() {
     $('btnCopyOffer').disabled = false;
     $('btnConnect').disabled = false;
     btn.textContent = 'Остановить трансляцию';
-    if (ice.timedOut) {
+    if (ice.candidates === 0) {
+      setStatus(statusEl, 'Код готов, но в нём нет сетевых адресов. Друг не сможет подключиться.', 'error');
+      setDiag('senderDiag', 'Браузер не собрал ни одного ICE-кандидата за ' + ice.ms + ' мс. Проверьте, что сайт открыт по https, и перезагрузите страницу. Если не помогло — виноват VPN или блокировщик.');
+    } else if (ice.timedOut) {
       setStatus(statusEl, 'Код готов, но сбор адресов занял больше 6 секунд. Часть сетей может не ответить.', 'work');
       setDiag('senderDiag', 'STUN-серверы не ответили полностью за 6 секунд: ' + ice.ms + ' мс. Код всё равно рабочий, но если друг не подключается, проверьте VPN и блокировщик рекламы.');
     } else {
       setStatus(statusEl, 'Код готов. Отправьте его другу и вставьте его ответ ниже.', 'ok');
     }
+    $('captureInfo').textContent += ' Адресов в коде: ' + ice.candidates + '.';
   } catch (err) {
     stopSenderSession(true);
     setStatus(statusEl, 'Не удалось создать код: ' + (err && err.message ? err.message : String(err)), 'error');
@@ -1489,7 +1536,9 @@ async function createViewerAnswerNow(statusEl) {
     const ice = await waitForIce(pc);
 
     $('viewerAnswer').value = await encodeCode(pc.localDescription.sdp);
-    if (ice.timedOut) {
+    if (ice.candidates === 0) {
+      setDiag('viewerDiag', 'Браузер не собрал ни одного ICE-кандидата за ' + ice.ms + ' мс. Проверьте https и перезагрузите страницу.');
+    } else if (ice.timedOut) {
       setDiag('viewerDiag', 'Сбор адресов занял ' + ice.ms + ' мс: STUN-серверы ответили не полностью. Если друг не подключается, проверьте VPN и блокировщик рекламы.');
     }
     $('btnCopyAnswer').disabled = false;
