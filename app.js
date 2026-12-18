@@ -241,6 +241,18 @@ initVolumeSlider('voiceVol', 'voiceVolOut', 'ss-vol-voice', () => viewerVoicePla
 initVolumeSlider('streamVol', 'streamVolOut', 'ss-vol-stream', () => viewerStreamPlayer.update());
 
 /* --------------------------- Помощники --------------------------- */
+/* Старые Safari не знают pc.connectionState — берём iceConnectionState. */
+function pcState(pc) {
+  if (pc.connectionState) return pc.connectionState;
+  const ice = pc.iceConnectionState;
+  if (ice === 'completed' || ice === 'connected') return 'connected';
+  if (ice === 'checking') return 'connecting';
+  if (ice === 'disconnected') return 'disconnected';
+  if (ice === 'failed') return 'failed';
+  if (ice === 'closed') return 'closed';
+  return 'new';
+}
+
 function setStatus(el, text, kind = 'idle') {
   el.textContent = text;
   el.dataset.kind = kind;
@@ -510,7 +522,14 @@ function preferH264(pc) {
     const chosen = [...h264, ...vp8, ...rtx];
     // Если по какой-то причине список пуст, не трогаем настройки браузера.
     if (chosen.length === 0) return;
-    transceiver.setCodecPreferences(chosen);
+    try {
+      transceiver.setCodecPreferences(chosen);
+    } catch {
+      // Safari строг к списку: пробуем только H.264, потом только H.264+rtx.
+      try { transceiver.setCodecPreferences(h264); } catch {
+        try { transceiver.setCodecPreferences([...h264, ...rtx]); } catch { /* обычный выбор */ }
+      }
+    }
   } catch {
     /* Если браузер не принял настройку, останется обычный выбор кодека */
   }
@@ -646,6 +665,7 @@ function stopSenderSession(clearUi) {
   }
   if (S.pc) {
     S.pc.onconnectionstatechange = null;
+  S.pc.oniceconnectionstatechange = null;
     try { S.pc.close(); } catch { /* уже закрыт */ }
     S.pc = null;
   }
@@ -739,19 +759,36 @@ function wireSenderDc(dc) {
   };
 }
 
+/* Safari (и часть сборок на старом Chromium) отвергает setParameters
+   целиком, если в объекте есть хоть одно непонятное поле. Поэтому
+   применяем настройки по одной: сначала главное, потом остальное. */
+async function setSenderParams(sender, wanted) {
+  if (!sender || typeof sender.setParameters !== 'function') return false;
+  const steps = [
+    (p) => { p.encodings[0].maxBitrate = wanted.bitrate; },
+    (p) => { p.encodings[0].maxFramerate = wanted.fps; },
+    (p) => { p.encodings[0].scaleResolutionDownBy = wanted.scale; },
+    (p) => { p.degradationPreference = 'maintain-resolution'; },
+  ];
+  let applied = false;
+  for (const step of steps) {
+    try {
+      const params = sender.getParameters();
+      if (!params.encodings || params.encodings.length === 0) params.encodings = [{}];
+      step(params);
+      await sender.setParameters(params);
+      applied = true;
+    } catch { /* это поле браузер не принимает — идём дальше */ }
+  }
+  return applied;
+}
+
 /* Начальные параметры кодирования видео: сразу задаём потолок скорости
    и приоритет чёткости, не дожидаясь выбора зрителя. */
 async function applyInitialVideoParams() {
   if (!S.videoSender) return;
   const q = QUALITIES[0];
-  try {
-    const params = S.videoSender.getParameters();
-    if (!params.encodings || params.encodings.length === 0) params.encodings = [{}];
-    params.encodings[0].maxBitrate = q.bitrate;
-    params.encodings[0].maxFramerate = q.fps;
-    params.degradationPreference = 'maintain-resolution';
-    await S.videoSender.setParameters(params);
-  } catch { /* браузер применит свои значения */ }
+  await setSenderParams(S.videoSender, { bitrate: q.bitrate, fps: q.fps });
 }
 
 /* Меняем качество на отправителе: уменьшаем картинку и битрейт. */
@@ -767,20 +804,13 @@ async function applySenderQuality(targetHeight) {
     sendSenderMsg({ type: 'quality-applied', height: q.height, label: q.label });
   };
 
-  try {
-    const params = S.videoSender.getParameters();
-    if (!params.encodings || params.encodings.length === 0) params.encodings = [{}];
-    params.encodings[0].scaleResolutionDownBy = scale;
-    params.encodings[0].maxBitrate = q.bitrate;
-    params.encodings[0].maxFramerate = q.fps;
-    // Экран: при нехватке скорости лучше сбросить кадры, чем мыло в тексте.
-    params.degradationPreference = 'maintain-resolution';
-    await S.videoSender.setParameters(params);
+  // Экран: при нехватке скорости лучше сбросить кадры, чем мыло в тексте.
+  const ok = await setSenderParams(S.videoSender, { bitrate: q.bitrate, fps: q.fps, scale });
+  if (ok) {
     reportOk();
     return;
-  } catch {
-    /* запасной путь: ограничить сам захват */
   }
+  /* запасной путь: ограничить сам захват */
 
   try {
     const ratio = Math.min(1, q.height / S.baseHeight);
@@ -872,7 +902,8 @@ async function startBroadcast() {
   const track = stream.getVideoTracks()[0];
   S.track = track;
   // Для показа экрана важнее чёткость текста, чем плавность движения.
-  track.contentHint = 'detail';
+  // Safari до 16 не знает 'detail' и может бросить — тогда ставим 'motion'.
+  try { track.contentHint = 'detail'; } catch { try { track.contentHint = 'motion'; } catch { /* необязательно */ } }
   track.addEventListener('ended', onShareEnded);
 
   const settings = track.getSettings ? track.getSettings() : {};
@@ -912,26 +943,31 @@ async function startBroadcast() {
   preferH264(pc);
 
   // Голос в обе стороны: сначала дорожка микрофона.
+  // Safari не принимает addTransceiver с полем streams — пробуем с ним,
+  // при отказе без него, в самом конце через addTrack.
   const canTransceive = typeof pc.addTransceiver === 'function';
-  if (S.micTrack) {
-    if (canTransceive) {
-      S.micTransceiver = pc.addTransceiver(S.micTrack, { direction: 'sendrecv', streams: [S.micStream] });
-    } else {
-      try { pc.addTrack(S.micTrack, S.micStream); } catch { /* без голоса */ }
+  const addAudioTransceiver = (track, dir, stream) => {
+    if (!canTransceive) return null;
+    if (track) {
+      try { return pc.addTransceiver(track, { direction: dir, streams: [stream] }); } catch { /* ниже */ }
+      try { return pc.addTransceiver(track, { direction: dir }); } catch { /* ниже */ }
+      try { pc.addTrack(track, stream); } catch { /* без дорожки */ }
+      return null;
     }
-  } else if (canTransceive) {
-    try { S.micTransceiver = pc.addTransceiver('audio', { direction: 'recvonly' }); } catch { S.micTransceiver = null; }
+    try { return pc.addTransceiver('audio', { direction: dir }); } catch { return null; }
+  };
+
+  if (S.micTrack) {
+    S.micTransceiver = addAudioTransceiver(S.micTrack, 'sendrecv', S.micStream);
+  } else {
+    S.micTransceiver = addAudioTransceiver(null, 'recvonly');
   }
 
   // Вторая звуковая дорожка: звук экрана. Только в сторону друга.
   if (screenAudioTrack) {
-    if (canTransceive) {
-      S.screenAudioTransceiver = pc.addTransceiver(screenAudioTrack, { direction: 'sendonly', streams: [stream] });
-    } else {
-      try { pc.addTrack(screenAudioTrack, stream); } catch { /* без звука экрана */ }
-    }
-  } else if (canTransceive) {
-    try { S.screenAudioTransceiver = pc.addTransceiver('audio', { direction: 'inactive' }); } catch { S.screenAudioTransceiver = null; }
+    S.screenAudioTransceiver = addAudioTransceiver(screenAudioTrack, 'sendonly', stream);
+  } else {
+    S.screenAudioTransceiver = addAudioTransceiver(null, 'inactive');
   }
 
   preferOpus(pc);
@@ -945,7 +981,8 @@ async function startBroadcast() {
     }
   };
 
-  pc.onconnectionstatechange = () => onSenderState(pc.connectionState);
+  pc.onconnectionstatechange = () => onSenderState(pcState(pc));
+  pc.oniceconnectionstatechange = () => onSenderState(pcState(pc));
 
   try {
     const offer = await pc.createOffer();
@@ -996,7 +1033,7 @@ $('btnConnect').addEventListener('click', async () => {
   }
 
   if (!isSdp(sdp)) {
-    setStatus(statusEl, 'Вставьте ответный код друга целиком. Он начинается с SS1: или с v=0.', 'error');
+    setStatus(statusEl, 'Вставьте ответный код друга целиком. Он начинается с SS2:, SS3: или с v=0.', 'error');
     return;
   }
   if (!S.pc) {
@@ -1071,6 +1108,7 @@ function resetViewer() {
     V.pc.ontrack = null;
     V.pc.ondatachannel = null;
     V.pc.onconnectionstatechange = null;
+    V.pc.oniceconnectionstatechange = null;
     try { V.pc.close(); } catch { /* уже закрыт */ }
     V.pc = null;
   }
@@ -1193,7 +1231,7 @@ async function createViewerAnswer() {
   }
 
   if (!isSdp(sdp)) {
-    setStatus(statusEl, 'Вставьте код-приглашение целиком. Он начинается с SS1: или с v=0.', 'error');
+    setStatus(statusEl, 'Вставьте код-приглашение целиком. Он начинается с SS2:, SS3: или с v=0.', 'error');
     return;
   }
 
@@ -1211,24 +1249,29 @@ async function createViewerAnswer() {
   const pc = new RTCPeerConnection(RTC_CONFIG);
   V.pc = pc;
 
+  // Считаем звуковые дорожки по порядку прихода: первая — голос друга,
+  // вторая — звук его экрана. Так работает во всех браузерах, включая
+  // Safari, где ev.transceiver бывает не задан.
+  let audioCount = 0;
   pc.ontrack = (ev) => {
     setLowLatency(ev.receiver, ev.track.kind);
     if (ev.track.kind === 'video') {
       const video = $('remoteVideo');
-      if (!video.srcObject) video.srcObject = new MediaStream();
-      video.srcObject.addTrack(ev.track);
+      // Safari надёжнее работает с новым MediaStream, чем с addTrack.
+      if (!video.srcObject || typeof video.srcObject.addTrack !== 'function') {
+        video.srcObject = new MediaStream([ev.track]);
+      } else {
+        const has = video.srcObject.getVideoTracks().some((t) => t.id === ev.track.id);
+        if (!has) video.srcObject.addTrack(ev.track);
+      }
       $('screenPlaceholder').hidden = true;
       video.play().catch(() => {});
       return;
     }
     if (ev.track.kind === 'audio') {
-      // Первая звуковая дорожка — голос друга, вторая — звук его экрана.
-      const audioTrs = pc.getTransceivers().filter(
-        (t) => t.receiver && t.receiver.track && t.receiver.track.kind === 'audio'
-      );
       const stream = new MediaStream([ev.track]);
-      // Если браузер не сообщил дорожку, считаем её голосом.
-      const isVoice = ev.transceiver ? audioTrs[0] === ev.transceiver : true;
+      const isVoice = audioCount === 0;
+      audioCount++;
       if (isVoice) {
         viewerVoicePlayer.play(stream);
       } else {
@@ -1243,24 +1286,33 @@ async function createViewerAnswer() {
     wireViewerDc(V.dc);
   };
 
-  pc.onconnectionstatechange = () => onViewerState(pc.connectionState);
+  pc.onconnectionstatechange = () => onViewerState(pcState(pc));
+  pc.oniceconnectionstatechange = () => onViewerState(pcState(pc));
 
   try {
     await pc.setRemoteDescription({ type: 'offer', sdp });
 
     // Вставляем свой микрофон в первую звуковую дорожку из кода-приглашения.
+    // Safari не умеет replaceTrack на дорожке без потока — тогда пробуем
+    // addTrack и, если не вышло, остаёмся без своего голоса.
     if (micTrack) {
       const audioTr = pc.getTransceivers().find(
         (t) => t.receiver && t.receiver.track && t.receiver.track.kind === 'audio'
       );
-      if (audioTr && audioTr.sender) {
+      let attached = false;
+      if (audioTr && audioTr.sender && typeof audioTr.sender.replaceTrack === 'function') {
         try {
           await audioTr.sender.replaceTrack(micTrack);
           audioTr.direction = 'sendrecv';
           V.micTransceiver = audioTr;
-        } catch {
-          /* останемся без своего голоса */
-        }
+          attached = true;
+        } catch { /* ниже */ }
+      }
+      if (!attached) {
+        try {
+          pc.addTrack(micTrack, V.micStream);
+          attached = true;
+        } catch { /* без голоса */ }
       }
     }
 
