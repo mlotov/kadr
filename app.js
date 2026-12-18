@@ -486,43 +486,124 @@ function countCandidates(pc) {
   }
 }
 
-/* Ждём, пока браузер соберёт сетевые адреса (кандидаты ICE) и они
-   реально окажутся в SDP. Одного iceGatheringState === 'complete' мало:
-   в старом Chromium (Яндекс.Браузер) состояние становится complete
-   раньше, чем кандидаты попадают в localDescription, и код уходит
-   без адресов — соединение потом висит вечно. */
-function waitForIce(pc, timeoutMs = 6000) {
+/* Сборщик кандидатов. Вешаем сразу после создания PeerConnection,
+   до createOffer: иначе события icecandidate успевают пройти раньше,
+   чем мы начнём их слушать, и кандидаты теряются. Safari и часть
+   сборок Chromium (Яндекс.Браузер) не кладут адреса в localDescription —
+   они приходят только этими событиями. */
+function createIceCollector(pc) {
+  const lines = [];
+  let done = pc.iceGatheringState === 'complete';
+  const onCandidate = (ev) => {
+    if (ev.candidate && ev.candidate.candidate) lines.push(ev.candidate.candidate);
+    else if (!ev.candidate) done = true;
+  };
+  const onState = () => {
+    if (pc.iceGatheringState === 'complete') done = true;
+  };
+  pc.addEventListener('icecandidate', onCandidate);
+  pc.addEventListener('icegatheringstatechange', onState);
+  return {
+    lines,
+    get done() { return done || pc.iceGatheringState === 'complete'; },
+    stop() {
+      pc.removeEventListener('icecandidate', onCandidate);
+      pc.removeEventListener('icegatheringstatechange', onState);
+    },
+  };
+}
+
+/* Ждём, пока браузер соберёт сетевые адреса (кандидаты ICE).
+   Считаем их двумя способами: из localDescription и из событий
+   icecandidate (через сборщик). */
+function waitForIce(pc, collector, timeoutMs = 6000) {
   return new Promise((resolve) => {
     const started = performance.now();
+    const lines = collector ? collector.lines : [];
     let finished = false;
+
+    const total = () => countCandidates(pc) || lines.length;
+
     const finish = (timedOut) => {
       if (finished) return;
       finished = true;
       clearTimeout(timer);
       clearInterval(poll);
-      pc.removeEventListener('icegatheringstatechange', onChange);
-      pc.removeEventListener('icecandidate', onCandidate);
+      if (collector) collector.stop();
       resolve({
         timedOut,
         ms: Math.round(performance.now() - started),
-        candidates: countCandidates(pc),
+        candidates: total(),
+        lines,
       });
     };
+
     const check = () => {
-      if (pc.iceGatheringState === 'complete' && countCandidates(pc) > 0) finish(false);
+      const done = collector ? collector.done : pc.iceGatheringState === 'complete';
+      if (done && total() > 0) finish(false);
     };
-    const onChange = () => check();
-    const onCandidate = (ev) => {
-      // ev.candidate === null — сбор закончен.
-      if (!ev.candidate && countCandidates(pc) > 0) finish(false);
-    };
+
     const timer = setTimeout(() => finish(true), timeoutMs);
     // Опрос на случай, если событие не пришло (старые сборки Chromium).
     const poll = setInterval(check, 150);
-    pc.addEventListener('icegatheringstatechange', onChange);
-    pc.addEventListener('icecandidate', onCandidate);
+    pc.addEventListener('icegatheringstatechange', check);
+    pc.addEventListener('icecandidate', check);
     check();
   });
+}
+
+/* Если кандидатов нет совсем, выясняем причину отдельной пробой:
+   собираем адреса без STUN-серверов. Есть адреса — значит, браузер
+   режет только STUN (VPN, прокси, «Защита»). Нет и их — браузер
+   вообще не пускает WebRTC (политика прокси, расширение, настройка). */
+async function probeIce() {
+  let pc = null;
+  try {
+    pc = new RTCPeerConnection({ iceServers: [] });
+    pc.createDataChannel('probe');
+    const offer = await pc.createOffer();
+    await pc.setLocalDescription(offer);
+    const lines = [];
+    await new Promise((resolve) => {
+      const t = setTimeout(resolve, 2500);
+      pc.addEventListener('icecandidate', (ev) => {
+        if (ev.candidate && ev.candidate.candidate) {
+          lines.push(ev.candidate.candidate);
+          clearTimeout(t);
+          resolve();
+        }
+      });
+      pc.addEventListener('icegatheringstatechange', () => {
+        if (pc.iceGatheringState === 'complete') { clearTimeout(t); resolve(); }
+      });
+    });
+    return { host: lines.length, sample: lines[0] || '' };
+  } catch {
+    return { host: 0, sample: '' };
+  } finally {
+    if (pc) { try { pc.close(); } catch { /* уже */ } }
+  }
+}
+
+/* SDP с кандидатами. Если браузер не положил их в localDescription,
+   дописываем собранные из событий в первую m-секцию: при BUNDLE все
+   адреса идут на одном транспорте. */
+function sdpWithCandidates(sdp, lines) {
+  if (!lines || lines.length === 0) return sdp;
+  if (/^a=candidate:/m.test(sdp)) return sdp;
+  const arr = sdp.split('\n');
+  let insertAt = arr.length;
+  for (let i = 0; i < arr.length; i++) {
+    if (arr[i].startsWith('m=')) {
+      insertAt = arr.length;
+      for (let j = i + 1; j < arr.length; j++) {
+        if (arr[j].startsWith('m=')) { insertAt = j; break; }
+      }
+      break;
+    }
+  }
+  arr.splice(insertAt, 0, ...lines.map((c) => 'a=' + c));
+  return arr.join('\n');
 }
 
 async function copyText(text, button) {
@@ -1068,6 +1149,8 @@ async function startBroadcast() {
 
   const pc = new RTCPeerConnection(RTC_CONFIG);
   S.pc = pc;
+  // Слушаем кандидатов сразу: события могут пройти до waitForIce.
+  const iceCollector = createIceCollector(pc);
 
   const dc = pc.createDataChannel('control', { ordered: true });
   S.dc = dc;
@@ -1122,15 +1205,18 @@ async function startBroadcast() {
     const offer = await pc.createOffer();
     await pc.setLocalDescription(offer);
     setStatus(statusEl, 'Готовим код…', 'work');
-    const ice = await waitForIce(pc);
+    const ice = await waitForIce(pc, iceCollector);
 
-    $('senderOffer').value = await encodeCode(pc.localDescription.sdp);
+    $('senderOffer').value = await encodeCode(sdpWithCandidates(pc.localDescription.sdp, ice.lines));
     $('btnCopyOffer').disabled = false;
     $('btnConnect').disabled = false;
     btn.textContent = 'Остановить трансляцию';
     if (ice.candidates === 0) {
       setStatus(statusEl, 'Код готов, но в нём нет сетевых адресов. Друг не сможет подключиться.', 'error');
-      setDiag('senderDiag', 'Браузер не собрал ни одного ICE-кандидата за ' + ice.ms + ' мс. Проверьте, что сайт открыт по https, и перезагрузите страницу. Если не помогло — виноват VPN или блокировщик.');
+      const probe = await probeIce();
+      setDiag('senderDiag', probe.host > 0
+        ? 'Браузер собрал ' + probe.host + ' локальных адресов, но ни одного через STUN. Значит, режется только STUN: выключите VPN и прокси, отключите «Защиту» и блокировщики в браузере, затем начните трансляцию заново.'
+        : 'Браузер не собрал ни одного ICE-кандидата за ' + ice.ms + ' мс, даже локального. WebRTC в браузере заблокирован: проверьте настройки прокси (в Chrome и Яндекс.Браузере — «WebRTC: не использовать UDP» / политика WebRTCIPHandling), расширения-блокировщики и «Защиту» в Яндекс.Браузере. Затем перезагрузите страницу.');
     } else if (ice.timedOut) {
       setStatus(statusEl, 'Код готов, но сбор адресов занял больше 6 секунд. Часть сетей может не ответить.', 'work');
       setDiag('senderDiag', 'STUN-серверы не ответили полностью за 6 секунд: ' + ice.ms + ' мс. Код всё равно рабочий, но если друг не подключается, проверьте VPN и блокировщик рекламы.');
@@ -1464,6 +1550,8 @@ async function createViewerAnswerNow(statusEl, micPromise) {
 
   const pc = new RTCPeerConnection(RTC_CONFIG);
   V.pc = pc;
+  // Слушаем кандидатов сразу: события могут пройти до waitForIce.
+  const iceCollector = createIceCollector(pc);
 
   // Классифицируем звук по mid дорожки: в приглашении голос всегда идёт
   // первым аудио-m-line, звук экрана — вторым. Порядок прихода дорожек
@@ -1544,9 +1632,9 @@ async function createViewerAnswerNow(statusEl, micPromise) {
     await pc.setLocalDescription(answer);
     if (V.micTransceiver) tuneAudioSender(V.micTransceiver.sender, VOICE_BITRATE);
     setStatus(statusEl, 'Готовим ответ…', 'work');
-    const ice = await waitForIce(pc);
+    const ice = await waitForIce(pc, iceCollector);
 
-    $('viewerAnswer').value = await encodeCode(pc.localDescription.sdp);
+    $('viewerAnswer').value = await encodeCode(sdpWithCandidates(pc.localDescription.sdp, ice.lines));
     if (ice.candidates === 0) {
       setDiag('viewerDiag', 'Браузер не собрал ни одного ICE-кандидата за ' + ice.ms + ' мс. Проверьте https и перезагрузите страницу.');
     } else if (ice.timedOut) {
