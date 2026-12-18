@@ -317,8 +317,12 @@
     // Убираем пробелы и невидимые символы, которые появляются при
     // копировании кода из мессенджеров (U+200B…U+200D, U+2060).
     let b64 = text.replace(/[\s\u200B-\u200D\u2060]+/g, '').replace(/-/g, '+').replace(/_/g, '/');
+    if (!/^[A-Za-z0-9+/]*={0,2}$/.test(b64)) {
+      throw new Error('В коде недопустимые символы. Скопируйте его целиком и вставьте снова.');
+    }
     while (b64.length % 4) b64 += '=';
-    const bin = atob(b64);
+    let bin;
+    try { bin = atob(b64); } catch { throw new Error('Код обрезан. Скопируйте его целиком.'); }
     const out = new Uint8Array(bin.length);
     for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
     return out;
@@ -883,6 +887,85 @@
     return new Uint8Array(out);
   }
 
+  /* --------------------------- SS6 ---------------------------
+     Формат для надёжной пересылки через мессенджеры:
+       SS6.<base64url(пакет)>
+     Алфавит base64url — только A-Z a-z 0-9 - _ : никаких < > & # { }
+     и прочих символов, которые мессенджеры и редакторы ломают.
+
+     Пакет:
+       [0]     версия формата = 6
+       [1]     флаги: биты 0-1 — сжатие (0 нет, 1 deflate-raw)
+       [2]     тип: 1 = приглашение (offer), 2 = ответ (answer), 0 = нет
+       [3..6]  идентификатор сессии (4 байта, LE), 0 если нет
+       [7]     версия схемы строк (1 = encodeLines5)
+       [8..9]  длина сжатых данных (LE)
+       [10..13] длина исходных данных (LE)
+       [14..17] CRC32 сжатых данных (LE)
+       [18..]  данные
+
+     Сжатие только deflate-raw: он есть везде, а если браузер не умеет
+     DecompressionStream, работает свой JS-распаковщик. Brotli в SS6 не
+     используем: отправитель может его уметь, а получатель нет. */
+  const V6_PREFIX = 'SS6.';
+  const V6_VERSION = 6;
+  const V6_HEADER = 18;
+  const V6_MAX_PAYLOAD = 65535;      // сжатые данные
+  const V6_MAX_ORIGINAL = 262144;    // распакованные данные
+  const V6_SCHEMA = 1;
+  const V6_TYPE = { unknown: 0, offer: 1, answer: 2 };
+
+  function v6Wrap(payload, opts) {
+    const o = opts || {};
+    const out = new Uint8Array(V6_HEADER + payload.length);
+    out[0] = V6_VERSION;
+    out[1] = (o.compressed ? 1 : 0);
+    out[2] = V6_TYPE[o.type] !== undefined ? V6_TYPE[o.type] : 0;
+    const sid = (o.sessionId >>> 0) || 0;
+    out[3] = sid & 0xff;
+    out[4] = (sid >>> 8) & 0xff;
+    out[5] = (sid >>> 16) & 0xff;
+    out[6] = (sid >>> 24) & 0xff;
+    out[7] = V6_SCHEMA;
+    out[8] = payload.length & 0xff;
+    out[9] = (payload.length >>> 8) & 0xff;
+    const orig = (o.originalLength >>> 0) || 0;
+    out[10] = orig & 0xff;
+    out[11] = (orig >>> 8) & 0xff;
+    out[12] = (orig >>> 16) & 0xff;
+    out[13] = (orig >>> 24) & 0xff;
+    const crc = crc32(payload);
+    out[14] = crc & 0xff;
+    out[15] = (crc >>> 8) & 0xff;
+    out[16] = (crc >>> 16) & 0xff;
+    out[17] = (crc >>> 24) & 0xff;
+    out.set(payload, V6_HEADER);
+    return out;
+  }
+
+  function v6Unwrap(bytes) {
+    if (bytes.length < V6_HEADER) throw new Error('Код обрезан. Скопируйте его целиком.');
+    if (bytes[0] !== V6_VERSION) throw new Error('Неподдерживаемая версия кода: ' + bytes[0]);
+    const flags = bytes[1];
+    const comp = flags & 3;
+    if (comp > 1) throw new Error('Неизвестный алгоритм сжатия в коде.');
+    const typeCode = bytes[2];
+    const type = typeCode === 1 ? 'offer' : typeCode === 2 ? 'answer' : 'unknown';
+    const sessionId = (bytes[3] | (bytes[4] << 8) | (bytes[5] << 16) | (bytes[6] << 24)) >>> 0;
+    const schema = bytes[7];
+    if (schema !== V6_SCHEMA) throw new Error('Неподдерживаемая версия схемы кода: ' + schema);
+    const plen = bytes[8] | (bytes[9] << 8);
+    const olen = (bytes[10] | (bytes[11] << 8) | (bytes[12] << 16) | (bytes[13] << 24)) >>> 0;
+    const crc = (bytes[14] | (bytes[15] << 8) | (bytes[16] << 16) | (bytes[17] << 24)) >>> 0;
+    if (plen > V6_MAX_PAYLOAD) throw new Error('Код слишком большой.');
+    if (olen > V6_MAX_ORIGINAL) throw new Error('Код слишком большой.');
+    if (bytes.length < V6_HEADER + plen) throw new Error('Код обрезан. Скопируйте его целиком.');
+    if (bytes.length > V6_HEADER + plen) throw new Error('В коде лишние данные.');
+    const payload = bytes.subarray(V6_HEADER, V6_HEADER + plen);
+    if (crc32(payload) !== crc) throw new Error('Код повреждён при копировании. Скопируйте его заново.');
+    return { payload, compressed: comp === 1, type, sessionId, originalLength: olen };
+  }
+
   /* --------------------------- API --------------------------- */
   function cleanSdp(text) {
     const s = (text || '')
@@ -952,26 +1035,41 @@
     return new Uint8Array(await new Response(stream).arrayBuffer());
   }
 
-  async function encode(sdp) {
+  /* Кодирует SDP в SS6. opts: { type: 'offer'|'answer', sessionId }.
+     Всегда deflate-raw + base64url: получатель сможет прочитать код
+     в любом браузере, даже без встроенного сжатия. */
+  async function encode(sdp, opts) {
     const clean = cleanSdp(sdp);
     const lines = encodeLines5(clean);
-    // Сжатие есть не во всех браузерах: тогда пишем словарь без сжатия.
-    if (!canCompress || typeof Blob === 'undefined') {
-      return V5_PREFIX + bytesToZ85(wrapChecked(lines, 0));
+    const o = Object.assign({}, opts || {});
+    o.originalLength = lines.length;
+    if (canCompress && typeof Blob !== 'undefined') {
+      try {
+        const packed = await deflateRaw(lines);
+        o.compressed = true;
+        return V6_PREFIX + bytesToB64url(v6Wrap(packed, o));
+      } catch { /* ниже — без сжатия */ }
     }
-    try {
-      const algo = canBrotli() ? 'brotli' : 'deflate-raw';
-      const packed = await deflateAlgo(lines, algo);
-      const flags = algo === 'brotli' ? 0x03 : 0x01;
-      return V5_PREFIX + bytesToZ85(wrapChecked(packed, flags));
-    } catch {
-      return V5_PREFIX + bytesToZ85(wrapChecked(lines, 0));
-    }
+    o.compressed = false;
+    return V6_PREFIX + bytesToB64url(v6Wrap(lines, o));
   }
 
   async function decode(text) {
     const t = (text || '').replace(/[\u200B-\u200D\u2060]/g, '').trim();
     if (!t) throw new Error('Пустой код');
+    if (t.startsWith(V6_PREFIX)) {
+      const bytes = b64urlToBytes(t.slice(V6_PREFIX.length));
+      const pkg = v6Unwrap(bytes);
+      let unpacked = pkg.payload;
+      if (pkg.compressed) {
+        unpacked = await inflateAny(pkg.payload);
+        if (pkg.originalLength && unpacked.length !== pkg.originalLength) {
+          throw new Error('Код повреждён: длина после распаковки не совпала.');
+        }
+      }
+      if (unpacked.length > V6_MAX_ORIGINAL) throw new Error('Код слишком большой.');
+      return cleanSdp(decodeLines5(unpacked));
+    }
     if (t.startsWith(V5_PREFIX)) {
       const { payload, flags } = unwrapChecked(z85ToBytes(t.slice(V5_PREFIX.length)));
       const compressed = (flags & 1) === 1;
@@ -1009,15 +1107,37 @@
     return cleanSdp(t);
   }
 
+  /* Метаданные кода без полной распаковки: тип (offer/answer) и id
+     сессии. Для старых форматов возвращает null. */
+  function inspect(text) {
+    const t = (text || '').replace(/[\u200B-\u200D\u2060]/g, '').trim();
+    if (!t.startsWith(V6_PREFIX)) return null;
+    try {
+      const bytes = b64urlToBytes(t.slice(V6_PREFIX.length));
+      if (bytes.length < V6_HEADER) return null;
+      const typeCode = bytes[2];
+      return {
+        version: bytes[0],
+        type: typeCode === 1 ? 'offer' : typeCode === 2 ? 'answer' : 'unknown',
+        sessionId: (bytes[3] | (bytes[4] << 8) | (bytes[5] << 16) | (bytes[6] << 24)) >>> 0,
+        compressed: (bytes[1] & 1) === 1,
+      };
+    } catch {
+      return null;
+    }
+  }
+
   global.SSCodec = {
     encode,
     decode,
+    inspect,
     cleanSdp,
     PREFIX,
     PLAIN_PREFIX,
     LEGACY_PREFIX,
     CHECK_PREFIX,
     V5_PREFIX,
+    V6_PREFIX,
     DICT_SIZE: DICT.length,
     DICT5_SIZE: DICT5.length,
     canCompress,

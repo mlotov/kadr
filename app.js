@@ -308,19 +308,44 @@ function isSdp(text) {
 /* Короткий код для пересылки. Код соединения (SDP) длинный, потому что
    повторяет одни и те же строки. Кодировщик (codec.js) заменяет частые
    строки номерами из словаря, отпечаток ключа пакует в 32 байта, а
-   остаток сжимает и пишет в одну строку с меткой SS5: и контрольной
-   суммой. Старые коды SS1:, SS2:, SS3:, SS4: и обычные длинные
-   с v=0 тоже принимаются. */
-const CODE_PREFIX = (window.SSCodec && window.SSCodec.V5_PREFIX) || 'SS5:';
+   остаток сжимает и пишет в одну строку с меткой SS6. и контрольной
+   суммой. Старые коды SS1:–SS5: и обычные длинные с v=0 тоже
+   принимаются. */
+const CODE_PREFIX = (window.SSCodec && window.SSCodec.V6_PREFIX) || 'SS6.';
 
-async function encodeCode(sdp) {
-  if (window.SSCodec) return window.SSCodec.encode(sdp);
+/* Идентификатор сессии: 4 случайных байта. Он попадает в код
+   приглашения и в ответ; при подключении сверяем, что ответ сделан
+   на это же приглашение. */
+function newSessionId() {
+  try {
+    const buf = new Uint8Array(4);
+    crypto.getRandomValues(buf);
+    return (buf[0] | (buf[1] << 8) | (buf[2] << 16) | (buf[3] << 24)) >>> 0;
+  } catch {
+    return (Math.random() * 0xffffffff) >>> 0;
+  }
+}
+
+async function encodeCode(sdp, opts) {
+  if (window.SSCodec) return window.SSCodec.encode(sdp, opts);
   return cleanSdp(sdp);
 }
 
 async function decodeCode(text) {
   if (window.SSCodec) return window.SSCodec.decode(text);
   return cleanSdp(text);
+}
+
+/* Разбор кода с метаданными SS6 (тип, id сессии). Для старых форматов
+   возвращает только sdp. */
+async function decodeCodeInfo(text) {
+  if (!window.SSCodec) return { sdp: cleanSdp(text), info: null };
+  const sdp = await window.SSCodec.decode(text);
+  let info = null;
+  try {
+    if (window.SSCodec.inspect) info = window.SSCodec.inspect(text);
+  } catch { info = null; }
+  return { sdp, info };
 }
 
 
@@ -881,6 +906,7 @@ const S = {
   connecting: false,
   connectTimer: null,
   starting: false,
+  sessionId: 0,
 };
 
 /* Следим за отдачей. Если пакеты теряются, снижаем качество на одну
@@ -1379,7 +1405,12 @@ async function startBroadcastNow(btn, statusEl) {
     setStatus(statusEl, 'Готовим код…', 'work');
     const ice = await waitForIce(pc, iceCollector);
 
-    $('senderOffer').value = await encodeCode(sdpWithCandidates(pc.localDescription.sdp, ice.lines));
+    // Новая сессия: свой id, тип «приглашение».
+    S.sessionId = newSessionId();
+    $('senderOffer').value = await encodeCode(
+      sdpWithCandidates(pc.localDescription.sdp, ice.lines),
+      { type: 'offer', sessionId: S.sessionId }
+    );
     $('btnCopyOffer').disabled = false;
     $('btnConnect').disabled = false;
     btn.textContent = 'Остановить трансляцию';
@@ -1439,15 +1470,19 @@ $('btnConnect').addEventListener('click', async () => {
 
 async function connectSenderAnswer(statusEl) {
   let sdp;
+  let info = null;
   try {
-    sdp = await decodeCode($('senderAnswer').value);
-  } catch {
-    setStatus(statusEl, 'Код повреждён или скопирован не полностью. Скопируйте его целиком и вставьте снова.', 'error');
+    const parsed = await decodeCodeInfo($('senderAnswer').value);
+    sdp = parsed.sdp;
+    info = parsed.info;
+  } catch (err) {
+    setStatus(statusEl, explainCodeError(err).status, 'error');
+    setDiag('senderDiag', explainCodeError(err).diag);
     return;
   }
 
   if (!isSdp(sdp)) {
-    setStatus(statusEl, 'Вставьте ответный код друга целиком. Он начинается с SS5: или с v=0.', 'error');
+    setStatus(statusEl, 'Вставьте ответный код друга целиком. Он начинается с SS6. или с v=0.', 'error');
     return;
   }
   if (!S.pc) {
@@ -1456,6 +1491,15 @@ async function connectSenderAnswer(statusEl) {
   }
   if (S.pc.signalingState !== 'have-local-offer') {
     setStatus(statusEl, 'Ответ уже принят. Чтобы подключиться заново, начните трансляцию заново.', 'error');
+    return;
+  }
+  // Ответ должен быть именно ответом и на это же приглашение.
+  if (info && info.type === 'offer') {
+    setStatus(statusEl, 'Это код-приглашение, а нужен ответный код. Попросите друга нажать «Создать ответ».', 'error');
+    return;
+  }
+  if (info && info.sessionId && S.sessionId && info.sessionId !== S.sessionId) {
+    setStatus(statusEl, 'Этот ответ сделан на другое приглашение. Попросите друга вставить ваш код заново.', 'error');
     return;
   }
 
@@ -1473,6 +1517,31 @@ async function connectSenderAnswer(statusEl) {
     // Ответ не принят — кнопка должна снова работать.
     $('btnConnect').disabled = false;
   }
+}
+
+/* Понятный текст для ошибки разбора кода. */
+function explainCodeError(err) {
+  const msg = (err && err.message) ? err.message : String(err || '');
+  const low = msg.toLowerCase();
+  if (/слишком большой/.test(low)) {
+    return { status: 'Код слишком большой.', diag: 'Сообщение: ' + msg };
+  }
+  if (/версия|версии/.test(low)) {
+    return { status: 'Код сделан другой версией сайта. Обновите страницу.', diag: 'Сообщение: ' + msg };
+  }
+  if (/сжат|распаков/.test(low)) {
+    return { status: 'Не удалось распаковать код. Скопируйте его заново.', diag: 'Сообщение: ' + msg };
+  }
+  if (/лишние данные/.test(low)) {
+    return { status: 'В коде лишние символы. Скопируйте его целиком и вставьте снова.', diag: 'Сообщение: ' + msg };
+  }
+  if (/повреждён/.test(low)) {
+    return { status: 'Код повреждён при копировании. Скопируйте его заново.', diag: 'Сообщение: ' + msg };
+  }
+  if (/обрезан/.test(low)) {
+    return { status: 'Код обрезан. Скопируйте его целиком.', diag: 'Сообщение: ' + msg };
+  }
+  return { status: 'Код повреждён или скопирован не полностью. Скопируйте его целиком и вставьте снова.', diag: 'Сообщение: ' + msg };
 }
 
 /* Понятный текст для ошибки setRemoteDescription. Чаще всего это либо
@@ -1555,6 +1624,7 @@ const V = {
   lastTs: 0,
   busy: false,
   connectTimer: null,
+  sessionId: 0,
 };
 
 function setQualityButtonsEnabled(enabled) {
@@ -1727,17 +1797,29 @@ async function createViewerAnswer(micPromise) {
 
 async function createViewerAnswerNow(statusEl, micPromise) {
   let sdp;
+  let info = null;
   try {
-    sdp = await decodeCode($('viewerOffer').value);
-  } catch {
-    setStatus(statusEl, 'Код повреждён или скопирован не полностью. Скопируйте его целиком и вставьте снова.', 'error');
+    const parsed = await decodeCodeInfo($('viewerOffer').value);
+    sdp = parsed.sdp;
+    info = parsed.info;
+  } catch (err) {
+    const e = explainCodeError(err);
+    setStatus(statusEl, e.status, 'error');
+    setDiag('viewerDiag', e.diag);
     return;
   }
 
   if (!isSdp(sdp)) {
-    setStatus(statusEl, 'Вставьте код-приглашение целиком. Он начинается с SS5: или с v=0.', 'error');
+    setStatus(statusEl, 'Вставьте код-приглашение целиком. Он начинается с SS6. или с v=0.', 'error');
     return;
   }
+  // Приглашение должно быть приглашением, а не ответом.
+  if (info && info.type === 'answer') {
+    setStatus(statusEl, 'Это ответный код, а нужно приглашение. Попросите друга прислать код с вкладки «Я транслирую».', 'error');
+    return;
+  }
+  // Запоминаем id сессии: ответ уйдёт с тем же.
+  V.sessionId = info && info.sessionId ? info.sessionId : 0;
 
   resetViewer();
   $('viewerAnswer').value = '';
@@ -1837,7 +1919,11 @@ async function createViewerAnswerNow(statusEl, micPromise) {
     setStatus(statusEl, 'Готовим ответ…', 'work');
     const ice = await waitForIce(pc, iceCollector);
 
-    $('viewerAnswer').value = await encodeCode(sdpWithCandidates(pc.localDescription.sdp, ice.lines));
+    // Ответ несёт тот же id сессии, что и приглашение.
+    $('viewerAnswer').value = await encodeCode(
+      sdpWithCandidates(pc.localDescription.sdp, ice.lines),
+      { type: 'answer', sessionId: V.sessionId }
+    );
     if (ice.candidates === 0) {
       setDiag('viewerDiag', 'Браузер не собрал ни одного ICE-кандидата за ' + ice.ms + ' мс. Проверьте https и перезагрузите страницу.');
     } else if (ice.timedOut) {
