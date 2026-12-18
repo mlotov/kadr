@@ -1,4 +1,4 @@
-'use strict';
+﻿'use strict';
 
 /* ------------------------------------------------------------------
    Варианты качества. height — целевая высота картинки,
@@ -236,11 +236,17 @@ const senderPlayer = createPlayer(() => Number($('senderVol').value));
 const viewerVoicePlayer = createPlayer(() => Number($('voiceVol').value));
 const viewerStreamPlayer = createPlayer(() => Number($('streamVol').value));
 
-initVolumeSlider('senderVol', 'senderVolOut', 'ss-vol-voice', () => senderPlayer.update());
+initVolumeSlider('senderVol', 'senderVolOut', 'ss-vol-sender-voice', () => senderPlayer.update());
 initVolumeSlider('voiceVol', 'voiceVolOut', 'ss-vol-voice', () => viewerVoicePlayer.update());
 initVolumeSlider('streamVol', 'streamVolOut', 'ss-vol-stream', () => viewerStreamPlayer.update());
 
 /* --------------------------- Помощники --------------------------- */
+/* Метка качества по высоте: 1440 → 2K, 1080 → 1080p и т. д. */
+function labelForHeight(height) {
+  const q = QUALITIES.find((x) => x.height <= height) || QUALITIES[QUALITIES.length - 1];
+  return q.label;
+}
+
 /* Старые Safari не знают pc.connectionState — берём iceConnectionState. */
 function pcState(pc) {
   if (pc.connectionState) return pc.connectionState;
@@ -263,6 +269,8 @@ function setStatus(el, text, kind = 'idle') {
 function cleanSdp(text) {
   const s = (text || '')
     .replace(/^\uFEFF/, '')
+    // Невидимые символы, которые появляются при копировании из мессенджеров.
+    .replace(/[\u200B-\u200D\u2060]/g, '')
     .replace(/\r\n/g, '\n')
     .replace(/\r/g, '\n')
     .trim();
@@ -276,9 +284,10 @@ function isSdp(text) {
 /* Короткий код для пересылки. Код соединения (SDP) длинный, потому что
    повторяет одни и те же строки. Кодировщик (codec.js) заменяет частые
    строки номерами из словаря, отпечаток ключа пакует в 32 байта, а
-   остаток сжимает deflate и пишет в одну строку с меткой SS2:.
-   Старые коды SS1: и обычные длинные с v=0 тоже принимаются. */
-const CODE_PREFIX = (window.SSCodec && window.SSCodec.PREFIX) || 'SS2:';
+   остаток сжимает deflate и пишет в одну строку с меткой SS4:
+   и контрольной суммой. Старые коды SS1:, SS2:, SS3: и обычные
+   длинные с v=0 тоже принимаются. */
+const CODE_PREFIX = (window.SSCodec && window.SSCodec.CHECK_PREFIX) || 'SS4:';
 
 async function encodeCode(sdp) {
   if (window.SSCodec) return window.SSCodec.encode(sdp);
@@ -460,20 +469,21 @@ async function tuneAudioSender(sender, bitrate) {
 /* Ждём, пока браузер соберёт все сетевые адреса (кандидаты ICE).
    Тогда весь код помещается в одну строку для пересылки. */
 function waitForIce(pc, timeoutMs = 6000) {
-  if (pc.iceGatheringState === 'complete') return Promise.resolve();
+  if (pc.iceGatheringState === 'complete') return Promise.resolve({ timedOut: false, ms: 0 });
   return new Promise((resolve) => {
+    const started = performance.now();
     let finished = false;
-    const finish = () => {
+    const finish = (timedOut) => {
       if (finished) return;
       finished = true;
       clearTimeout(timer);
       pc.removeEventListener('icegatheringstatechange', onChange);
-      resolve();
+      resolve({ timedOut, ms: Math.round(performance.now() - started) });
     };
     const onChange = () => {
-      if (pc.iceGatheringState === 'complete') finish();
+      if (pc.iceGatheringState === 'complete') finish(false);
     };
-    const timer = setTimeout(finish, timeoutMs);
+    const timer = setTimeout(() => finish(true), timeoutMs);
     pc.addEventListener('icegatheringstatechange', onChange);
   });
 }
@@ -519,15 +529,23 @@ function preferH264(pc) {
     if (h264.length === 0) return;
     const vp8 = all.filter((c) => c.mimeType.toLowerCase() === 'video/vp8');
     const rtx = all.filter((c) => c.mimeType.toLowerCase() === 'video/rtx');
-    const chosen = [...h264, ...vp8, ...rtx];
+    // Уровень H.264 ограничивает разрешение: level 3.1 (…1f) тянет примерно
+    // 720p30, level 5.0 (…32) — 2K60. Ставим старшие уровни первыми,
+    // иначе браузер согласует 3.1 и 2K не получится при любом битрейте.
+    const levelOf = (c) => {
+      const m = /profile-level-id=([0-9a-f]{6})/i.exec(c.sdpFmtpLine || '');
+      return m ? parseInt(m[1].slice(4), 16) : 0;
+    };
+    const h264Sorted = [...h264].sort((a, b) => levelOf(b) - levelOf(a));
+    const chosen = [...h264Sorted, ...vp8, ...rtx];
     // Если по какой-то причине список пуст, не трогаем настройки браузера.
     if (chosen.length === 0) return;
     try {
       transceiver.setCodecPreferences(chosen);
     } catch {
       // Safari строг к списку: пробуем только H.264, потом только H.264+rtx.
-      try { transceiver.setCodecPreferences(h264); } catch {
-        try { transceiver.setCodecPreferences([...h264, ...rtx]); } catch { /* обычный выбор */ }
+      try { transceiver.setCodecPreferences(h264Sorted); } catch {
+        try { transceiver.setCodecPreferences([...h264Sorted, ...rtx]); } catch { /* обычный выбор */ }
       }
     }
   } catch {
@@ -559,6 +577,25 @@ function preferOpus(pc) {
   }
 }
 
+/* Если после принятия ответа соединение не поднялось за 35 секунд,
+   показываем подсказку: чаще всего ответ сделан на другое приглашение
+   или сеть не пропускает прямое соединение. */
+function startConnectTimeout(pc, statusEl) {
+  clearTimeout(S.connectTimer);
+  S.connectTimer = setTimeout(() => {
+    if (!S.pc || S.pc !== pc) return;
+    const st = pcState(pc);
+    if (st === 'connected') return;
+    setStatus(statusEl, 'Соединение не поднялось за 35 секунд.', 'error');
+    setDiag('senderDiag', 'Проверьте, что ответ сделан на этот же код-приглашение. Если коды верные, мешает сеть: VPN, блокировщик рекламы или мобильный оператор с CGNAT. TURN-сервера у сайта нет, поэтому часть сетей не соединится.');
+  }, 35000);
+}
+
+function stopConnectTimeout() {
+  clearTimeout(S.connectTimer);
+  S.connectTimer = null;
+}
+
 /* ================================================================
    Я ТРАНСЛИРУЮ
 ================================================================ */
@@ -583,6 +620,11 @@ const S = {
   lastLost: 0,
   lastSent: 0,
   autoDowngrades: 0,
+  lossStreak: 0,
+  qualityBusy: false,
+  qualityPending: null,
+  connecting: false,
+  connectTimer: null,
 };
 
 /* Следим за отдачей. Если пакеты теряются, снижаем качество на одну
@@ -595,8 +637,12 @@ function startSenderStats() {
     try {
       const stats = await S.pc.getStats();
       let outbound = null;
+      let remoteIn = null;
       stats.forEach((r) => {
         if (r.type === 'outbound-rtp' && (r.kind === 'video' || r.mediaType === 'video')) outbound = r;
+        // Потери считает приёмник и присылает в RTCP — они лежат в
+        // remote-inbound-rtp, а не в outbound-rtp.
+        if (r.type === 'remote-inbound-rtp' && (r.kind === 'video' || r.mediaType === 'video')) remoteIn = r;
       });
       if (!outbound) return;
 
@@ -610,14 +656,16 @@ function startSenderStats() {
         S.lastTs = now;
       }
 
-      // Доля потерь за последний интервал.
+      // Доля потерь за последний интервал: дельта packetsLost из
+      // remote-inbound-rtp к дельте packetsSent из outbound-rtp.
       let lossPct = null;
-      if (typeof outbound.packetsSent === 'number') {
+      if (remoteIn && typeof remoteIn.packetsLost === 'number' &&
+          typeof outbound.packetsSent === 'number') {
         const sent = outbound.packetsSent;
-        const lost = typeof outbound.packetsLost === 'number' ? outbound.packetsLost : 0;
-        if (S.lastLossCheck && sent >= S.lastSent) {
+        const lost = remoteIn.packetsLost;
+        if (S.lastLossCheck && sent >= S.lastSent && lost >= S.lastLost) {
           const dSent = sent - S.lastSent;
-          const dLost = Math.max(0, lost - S.lastLost);
+          const dLost = lost - S.lastLost;
           if (dSent + dLost > 0) lossPct = (dLost / (dSent + dLost)) * 100;
         }
         S.lastSent = sent;
@@ -632,14 +680,20 @@ function startSenderStats() {
       if (lossPct !== null) parts.push('потери ' + lossPct.toFixed(1) + '%');
       if (parts.length) $('senderStats').textContent = 'Отдача: ' + parts.join(' · ');
 
-      // Три замера подряд с потерями больше 8% — снижаем качество.
-      if (lossPct !== null && lossPct > 8 && S.autoDowngrades < 3) {
-        const idx = QUALITIES.findIndex((q) => q.label === S.qualityLabel);
-        const next = QUALITIES[Math.min(QUALITIES.length - 1, idx + 1)];
-        if (next && next.height !== QUALITIES[idx].height) {
-          S.autoDowngrades++;
-          applySenderQuality(next.height);
+      // Три замера подряд с потерями больше 8% — снижаем качество на ступень.
+      if (lossPct !== null && lossPct > 8) {
+        S.lossStreak++;
+        if (S.lossStreak >= 3 && S.autoDowngrades < 3) {
+          S.lossStreak = 0;
+          const idx = QUALITIES.findIndex((q) => q.label === S.qualityLabel);
+          const next = QUALITIES[Math.min(QUALITIES.length - 1, idx + 1)];
+          if (next && idx >= 0 && next.height !== QUALITIES[idx].height) {
+            S.autoDowngrades++;
+            applySenderQuality(next.height);
+          }
         }
+      } else if (lossPct !== null) {
+        S.lossStreak = 0;
       }
     } catch { /* статистика необязательна */ }
   }, 2000);
@@ -656,9 +710,11 @@ function stopSenderStats() {
   S.lastLost = 0;
   S.lastSent = 0;
   S.autoDowngrades = 0;
+  S.lossStreak = 0;
 }
 
 function stopSenderSession(clearUi) {
+  stopConnectTimeout();
   if (S.dc) {
     try { S.dc.close(); } catch { /* уже закрыт */ }
     S.dc = null;
@@ -712,6 +768,8 @@ function stopSenderSession(clearUi) {
 }
 
 function onShareEnded() {
+  // Сообщаем зрителю, что трансляция закончилась, пока канал ещё открыт.
+  sendSenderMsg({ type: 'stream-ended' });
   stopSenderSession(true);
   setStatus($('senderStatus'), 'Трансляция остановлена.', 'idle');
 }
@@ -719,6 +777,7 @@ function onShareEnded() {
 function onSenderState(state) {
   const el = $('senderStatus');
   if (state === 'connected') {
+    stopConnectTimeout();
     setStatus(el, 'Друг подключён. Трансляция идёт.', 'ok');
     $('senderQuality').hidden = false;
     $('senderQuality').textContent = 'Качество: ' + S.qualityLabel;
@@ -791,17 +850,41 @@ async function applyInitialVideoParams() {
   await setSenderParams(S.videoSender, { bitrate: q.bitrate, fps: q.fps });
 }
 
-/* Меняем качество на отправителе: уменьшаем картинку и битрейт. */
+/* Меняем качество на отправителе: уменьшаем картинку и битрейт.
+   Быстрые переключения ставятся в очередь: пока идёт один setParameters,
+   следующий ждёт, а промежуточные значения заменяются последним. */
 async function applySenderQuality(targetHeight) {
+  if (!S.videoSender || !S.track) return;
+  if (S.qualityBusy) {
+    S.qualityPending = targetHeight;
+    return;
+  }
+  S.qualityBusy = true;
+  try {
+    await applySenderQualityNow(targetHeight);
+    while (S.qualityPending !== null) {
+      const next = S.qualityPending;
+      S.qualityPending = null;
+      await applySenderQualityNow(next);
+    }
+  } finally {
+    S.qualityBusy = false;
+  }
+}
+
+async function applySenderQualityNow(targetHeight) {
   if (!S.videoSender || !S.track) return;
   const q = QUALITIES.find((x) => x.height === targetHeight) || QUALITIES[0];
   const scale = Math.max(1, S.baseHeight / Math.min(q.height, S.baseHeight));
 
   const reportOk = () => {
-    S.qualityLabel = q.label;
+    // Нельзя показать больше, чем захвачено: берём минимум из двух.
+    const realHeight = Math.min(q.height, S.baseHeight);
+    const label = labelForHeight(realHeight);
+    S.qualityLabel = label;
     $('senderQuality').hidden = false;
-    $('senderQuality').textContent = 'Качество: ' + q.label;
-    sendSenderMsg({ type: 'quality-applied', height: q.height, label: q.label });
+    $('senderQuality').textContent = 'Качество: ' + label;
+    sendSenderMsg({ type: 'quality-applied', height: q.height, label });
   };
 
   // Экран: при нехватке скорости лучше сбросить кадры, чем мыло в тексте.
@@ -887,7 +970,6 @@ async function startBroadcast() {
   setDiag('senderDiag', '');
 
   S.stream = stream;
-  S.qualityLabel = '2K';
 
   // Микрофон нужен, чтобы говорить с другом. Если доступа нет,
   // трансляция экрана всё равно продолжится без голоса.
@@ -911,6 +993,9 @@ async function startBroadcast() {
   const h = settings.height || 0;
   S.baseWidth = w || 2560;
   S.baseHeight = h || 1440;
+  // Метка качества не должна врать: если экран меньше 2K, показываем
+  // реальный потолок захвата, а не «2K».
+  S.qualityLabel = labelForHeight(S.baseHeight);
   const fps = settings.frameRate ? Math.round(settings.frameRate) : null;
 
   $('senderPreview').srcObject = stream;
@@ -971,7 +1056,7 @@ async function startBroadcast() {
   }
 
   preferOpus(pc);
-  applyInitialVideoParams();
+  await applyInitialVideoParams();
 
   pc.ontrack = (ev) => {
     setLowLatency(ev.receiver, ev.track.kind);
@@ -988,13 +1073,18 @@ async function startBroadcast() {
     const offer = await pc.createOffer();
     await pc.setLocalDescription(offer);
     setStatus(statusEl, 'Готовим код…', 'work');
-    await waitForIce(pc);
+    const ice = await waitForIce(pc);
 
     $('senderOffer').value = await encodeCode(pc.localDescription.sdp);
     $('btnCopyOffer').disabled = false;
     $('btnConnect').disabled = false;
     btn.textContent = 'Остановить трансляцию';
-    setStatus(statusEl, 'Код готов. Отправьте его другу и вставьте его ответ ниже.', 'ok');
+    if (ice.timedOut) {
+      setStatus(statusEl, 'Код готов, но сбор адресов занял больше 6 секунд. Часть сетей может не ответить.', 'work');
+      setDiag('senderDiag', 'STUN-серверы не ответили полностью за 6 секунд: ' + ice.ms + ' мс. Код всё равно рабочий, но если друг не подключается, проверьте VPN и блокировщик рекламы.');
+    } else {
+      setStatus(statusEl, 'Код готов. Отправьте его другу и вставьте его ответ ниже.', 'ok');
+    }
   } catch (err) {
     stopSenderSession(true);
     setStatus(statusEl, 'Не удалось создать код: ' + (err && err.message ? err.message : String(err)), 'error');
@@ -1024,6 +1114,17 @@ $('btnCopyOffer').addEventListener('click', () => {
 
 $('btnConnect').addEventListener('click', async () => {
   const statusEl = $('senderStatus');
+  if (S.connecting) return;
+  S.connecting = true;
+  $('btnConnect').disabled = true;
+  try {
+    await connectSenderAnswer(statusEl);
+  } finally {
+    S.connecting = false;
+  }
+});
+
+async function connectSenderAnswer(statusEl) {
   let sdp;
   try {
     sdp = await decodeCode($('senderAnswer').value);
@@ -1033,7 +1134,7 @@ $('btnConnect').addEventListener('click', async () => {
   }
 
   if (!isSdp(sdp)) {
-    setStatus(statusEl, 'Вставьте ответный код друга целиком. Он начинается с SS2:, SS3: или с v=0.', 'error');
+    setStatus(statusEl, 'Вставьте ответный код друга целиком. Он начинается с SS4: или с v=0.', 'error');
     return;
   }
   if (!S.pc) {
@@ -1051,10 +1152,49 @@ $('btnConnect').addEventListener('click', async () => {
     $('btnConnect').disabled = true;
     if (S.micTransceiver) tuneAudioSender(S.micTransceiver.sender, VOICE_BITRATE);
     if (S.screenAudioTransceiver) tuneAudioSender(S.screenAudioTransceiver.sender, AUDIO_MAX_BITRATE);
+    startConnectTimeout(S.pc, statusEl);
   } catch (err) {
     setStatus(statusEl, 'Не удалось принять ответ. Проверьте, что код скопирован полностью и без изменений. ' + (err && err.message ? '(' + err.message + ')' : ''), 'error');
   }
-});
+}
+
+/* Голос или звук экрана? Голос — первый аудио-m-line приглашения,
+   звук экрана — второй. Список аудио-mid в порядке m-line берём из
+   трансиверов после setRemoteDescription; дорожка сверяется по mid
+   (или по id, если mid недоступен). */
+function audioMidOrder(pc) {
+  try {
+    return pc.getTransceivers()
+      .filter((t) => t.receiver && t.receiver.track && t.receiver.track.kind === 'audio')
+      .map((t) => t.mid)
+      .filter((m) => typeof m === 'string');
+  } catch {
+    return [];
+  }
+}
+
+function classifyAudio(ev, pc, audioMids, streamIds) {
+  let mid = null;
+  try {
+    if (ev.transceiver && typeof ev.transceiver.mid === 'string') mid = ev.transceiver.mid;
+  } catch { /* нет доступа */ }
+  if (mid === null) {
+    try {
+      const trs = pc.getTransceivers().filter(
+        (t) => t.receiver && t.receiver.track && t.receiver.track.kind === 'audio'
+      );
+      const found = trs.find((t) => t.receiver.track.id === ev.track.id);
+      if (found && typeof found.mid === 'string') mid = found.mid;
+    } catch { /* нет доступа */ }
+  }
+  if (mid !== null && audioMids.length > 0) {
+    return audioMids.indexOf(mid) === 0;
+  }
+  // Совсем старый браузер: различаем по id потока.
+  const sid = ev.streams && ev.streams[0] ? ev.streams[0].id : ev.track.id;
+  if (!streamIds.has(sid)) streamIds.set(sid, streamIds.size);
+  return streamIds.get(sid) === 0;
+}
 
 /* ================================================================
    Я СМОТРЮ
@@ -1070,6 +1210,8 @@ const V = {
   statsTimer: null,
   lastBytes: 0,
   lastTs: 0,
+  busy: false,
+  connectTimer: null,
 };
 
 function setQualityButtonsEnabled(enabled) {
@@ -1161,6 +1303,10 @@ function wireViewerDc(dc) {
     } else if (msg.type === 'quality-failed') {
       setActiveQuality(V.selectedHeight);
       setQualityNote('Не удалось переключить качество. Попробуйте другое.');
+    } else if (msg.type === 'stream-ended') {
+      setStatus($('viewerStatus'), 'Трансляция остановлена. Друг закончил показ экрана.', 'idle');
+      setQualityButtonsEnabled(false);
+      stopViewerStats();
     }
   };
 }
@@ -1222,6 +1368,18 @@ function onViewerState(state) {
 
 async function createViewerAnswer() {
   const statusEl = $('viewerStatus');
+  if (V.busy) return;
+  V.busy = true;
+  $('btnAnswer').disabled = true;
+  try {
+    await createViewerAnswerNow(statusEl);
+  } finally {
+    V.busy = false;
+    $('btnAnswer').disabled = false;
+  }
+}
+
+async function createViewerAnswerNow(statusEl) {
   let sdp;
   try {
     sdp = await decodeCode($('viewerOffer').value);
@@ -1231,7 +1389,7 @@ async function createViewerAnswer() {
   }
 
   if (!isSdp(sdp)) {
-    setStatus(statusEl, 'Вставьте код-приглашение целиком. Он начинается с SS2:, SS3: или с v=0.', 'error');
+    setStatus(statusEl, 'Вставьте код-приглашение целиком. Он начинается с SS4: или с v=0.', 'error');
     return;
   }
 
@@ -1249,10 +1407,13 @@ async function createViewerAnswer() {
   const pc = new RTCPeerConnection(RTC_CONFIG);
   V.pc = pc;
 
-  // Считаем звуковые дорожки по порядку прихода: первая — голос друга,
-  // вторая — звук его экрана. Так работает во всех браузерах, включая
-  // Safari, где ev.transceiver бывает не задан.
-  let audioCount = 0;
+  // Классифицируем звук по mid дорожки: в приглашении голос всегда идёт
+  // первым аудио-m-line, звук экрана — вторым. Порядок прихода дорожек
+  // не совпадает с порядком m-line (если у друга нет микрофона, звук
+  // экрана приходит первым), поэтому считаем по mid.
+  // В старом Safari ev.transceiver может быть не задан — тогда по id потока.
+  const audioMids = []; // заполняется после setRemoteDescription
+  const streamIds = new Map();
   pc.ontrack = (ev) => {
     setLowLatency(ev.receiver, ev.track.kind);
     if (ev.track.kind === 'video') {
@@ -1270,8 +1431,7 @@ async function createViewerAnswer() {
     }
     if (ev.track.kind === 'audio') {
       const stream = new MediaStream([ev.track]);
-      const isVoice = audioCount === 0;
-      audioCount++;
+      const isVoice = classifyAudio(ev, pc, audioMids, streamIds);
       if (isVoice) {
         viewerVoicePlayer.play(stream);
       } else {
@@ -1291,6 +1451,9 @@ async function createViewerAnswer() {
 
   try {
     await pc.setRemoteDescription({ type: 'offer', sdp });
+
+    // Порядок аудио-m-line из приглашения: [голос, звук экрана].
+    audioMids.push(...audioMidOrder(pc));
 
     // Вставляем свой микрофон в первую звуковую дорожку из кода-приглашения.
     // Safari не умеет replaceTrack на дорожке без потока — тогда пробуем
@@ -1323,9 +1486,12 @@ async function createViewerAnswer() {
     await pc.setLocalDescription(answer);
     if (V.micTransceiver) tuneAudioSender(V.micTransceiver.sender, VOICE_BITRATE);
     setStatus(statusEl, 'Готовим ответ…', 'work');
-    await waitForIce(pc);
+    const ice = await waitForIce(pc);
 
     $('viewerAnswer').value = await encodeCode(pc.localDescription.sdp);
+    if (ice.timedOut) {
+      setDiag('viewerDiag', 'Сбор адресов занял ' + ice.ms + ' мс: STUN-серверы ответили не полностью. Если друг не подключается, проверьте VPN и блокировщик рекламы.');
+    }
     $('btnCopyAnswer').disabled = false;
     if (micTrack) {
       const micBtn = $('btnViewerMic');

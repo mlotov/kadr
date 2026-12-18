@@ -168,6 +168,27 @@
   const PREFIX = 'SS2:';
   const PLAIN_PREFIX = 'SS3:';
   const LEGACY_PREFIX = 'SS1:';
+  /* SS4: тот же словарь, но с заголовком [длина 2 байта][CRC32 4 байта].
+     Позволяет отличить обрезанный код от испорченного и не отдавать
+     в SDP мусор. Старые SS1/SS2/SS3 читаются по-прежнему. */
+  const CHECK_PREFIX = 'SS4:';
+
+  /* CRC32 (IEEE 802.3), таблица считается один раз. */
+  const CRC_TABLE = (() => {
+    const t = new Uint32Array(256);
+    for (let n = 0; n < 256; n++) {
+      let c = n;
+      for (let k = 0; k < 8; k++) c = (c & 1) ? (0xEDB88320 ^ (c >>> 1)) : (c >>> 1);
+      t[n] = c >>> 0;
+    }
+    return t;
+  })();
+
+  function crc32(bytes) {
+    let c = 0xFFFFFFFF;
+    for (let i = 0; i < bytes.length; i++) c = CRC_TABLE[(c ^ bytes[i]) & 0xFF] ^ (c >>> 8);
+    return (c ^ 0xFFFFFFFF) >>> 0;
+  }
 
   /* ------------------------- base64url ------------------------- */
   function bytesToB64url(bytes) {
@@ -177,7 +198,9 @@
   }
 
   function b64urlToBytes(text) {
-    let b64 = text.replace(/\s+/g, '').replace(/-/g, '+').replace(/_/g, '/');
+    // Убираем пробелы и невидимые символы, которые появляются при
+    // копировании кода из мессенджеров (U+200B…U+200D, U+2060).
+    let b64 = text.replace(/[\s\u200B-\u200D\u2060]+/g, '').replace(/-/g, '+').replace(/_/g, '/');
     while (b64.length % 4) b64 += '=';
     const bin = atob(b64);
     const out = new Uint8Array(bin.length);
@@ -360,13 +383,19 @@
   function decodeLines(bytes) {
     const lines = [];
     let i = 0;
+    const need = (n) => {
+      if (i + n > bytes.length) throw new Error('Код обрезан. Скопируйте его целиком.');
+    };
     while (i < bytes.length) {
       const tag = bytes[i++];
       if (tag === TAG_DICT) {
+        need(2);
         const idx = bytes[i] | (bytes[i + 1] << 8);
         i += 2;
+        if (idx >= DICT.length) throw new Error('Повреждённый код: нет строки словаря ' + idx);
         lines.push(DICT[idx]);
       } else if (tag === TAG_FP) {
+        need(32);
         const fp = bytes.subarray(i, i + 32);
         i += 32;
         lines.push(unpackFingerprint(fp));
@@ -375,8 +404,10 @@
         i = next;
         lines.push(line);
       } else if (tag === TAG_LITERAL) {
+        need(2);
         const len = bytes[i] | (bytes[i + 1] << 8);
         i += 2;
+        need(len);
         lines.push(dec.decode(bytes.subarray(i, i + len)));
         i += len;
       } else {
@@ -527,6 +558,7 @@
   function cleanSdp(text) {
     const s = (text || '')
       .replace(/^\uFEFF/, '')
+      .replace(/[\u200B-\u200D\u2060]/g, '')
       .replace(/\r\n/g, '\n')
       .replace(/\r/g, '\n')
       .trim();
@@ -541,24 +573,56 @@
     return inflateRawJS(bytes);
   }
 
+  /* Заголовок SS4: [флаги 1 байт][длина 2 байта LE][CRC32 4 байта LE] + данные.
+     Флаг 0x01 — данные сжаты deflate-raw, 0x00 — просто словарь. */
+  function wrapChecked(payload, compressed) {
+    const out = new Uint8Array(7 + payload.length);
+    out[0] = compressed ? 1 : 0;
+    out[1] = payload.length & 0xff;
+    out[2] = (payload.length >> 8) & 0xff;
+    const crc = crc32(payload);
+    out[3] = crc & 0xff;
+    out[4] = (crc >>> 8) & 0xff;
+    out[5] = (crc >>> 16) & 0xff;
+    out[6] = (crc >>> 24) & 0xff;
+    out.set(payload, 7);
+    return out;
+  }
+
+  function unwrapChecked(bytes) {
+    if (bytes.length < 7) throw new Error('Код обрезан. Скопируйте его целиком.');
+    const flags = bytes[0];
+    const len = bytes[1] | (bytes[2] << 8);
+    const crc = (bytes[3] | (bytes[4] << 8) | (bytes[5] << 16) | (bytes[6] << 24)) >>> 0;
+    const payload = bytes.subarray(7);
+    if (payload.length !== len) throw new Error('Код обрезан. Скопируйте его целиком.');
+    if (crc32(payload) !== crc) throw new Error('Код повреждён при копировании. Скопируйте его заново.');
+    return { payload, compressed: (flags & 1) === 1 };
+  }
+
   async function encode(sdp) {
     const clean = cleanSdp(sdp);
     const lines = encodeLines(clean);
     // Сжатие есть не во всех браузерах: тогда пишем словарь без deflate.
     if (!canCompress || typeof Blob === 'undefined') {
-      return PLAIN_PREFIX + bytesToB64url(lines);
+      return CHECK_PREFIX + bytesToB64url(wrapChecked(lines, false));
     }
     try {
       const packed = await deflateRaw(lines);
-      return PREFIX + bytesToB64url(packed);
+      return CHECK_PREFIX + bytesToB64url(wrapChecked(packed, true));
     } catch {
-      return PLAIN_PREFIX + bytesToB64url(lines);
+      return CHECK_PREFIX + bytesToB64url(wrapChecked(lines, false));
     }
   }
 
   async function decode(text) {
-    const t = (text || '').trim();
+    const t = (text || '').replace(/[\u200B-\u200D\u2060]/g, '').trim();
     if (!t) throw new Error('Пустой код');
+    if (t.startsWith(CHECK_PREFIX)) {
+      const { payload, compressed } = unwrapChecked(b64urlToBytes(t.slice(CHECK_PREFIX.length)));
+      const unpacked = compressed ? await inflateAny(payload) : payload;
+      return cleanSdp(decodeLines(unpacked));
+    }
     if (t.startsWith(PREFIX)) {
       const raw = b64urlToBytes(t.slice(PREFIX.length));
       const unpacked = await inflateAny(raw);
@@ -583,8 +647,10 @@
     PREFIX,
     PLAIN_PREFIX,
     LEGACY_PREFIX,
+    CHECK_PREFIX,
     DICT_SIZE: DICT.length,
     canCompress,
     inflateRawJS,
+    crc32,
   };
 })(typeof window !== 'undefined' ? window : globalThis);
