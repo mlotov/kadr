@@ -183,7 +183,10 @@ function createPlayer(getVolume) {
       el.srcObject = newStream;
       apply();
       const p = el.play();
-      if (p && p.catch) p.catch(() => { /* ждём касания или клика */ });
+      if (p && p.catch) p.catch(() => {
+        // iOS Safari не даёт играть звук без касания: показываем кнопку.
+        showUnmute();
+      });
     },
     update() { apply(); },
     unlock() {
@@ -205,14 +208,32 @@ function createPlayer(getVolume) {
   return player;
 }
 
+/* Кнопка «включить звук» поверх видео. Показываем, когда браузер
+   не дал запустить звук без касания (iOS Safari, часть Android). */
+function showUnmute() {
+  const btn = $('btnUnmute');
+  if (btn) btn.hidden = false;
+}
+
+function hideUnmute() {
+  const btn = $('btnUnmute');
+  if (btn) btn.hidden = true;
+}
+
 /* Телефон и Safari иногда не дают включить звук без касания.
    Первое касание или нажатие клавиши показывает звук. */
 function unlockAudio() {
   players.forEach((p) => p.unlock());
   if (audioCtx && audioCtx.state === 'suspended') audioCtx.resume().catch(() => {});
+  hideUnmute();
 }
 document.addEventListener('pointerdown', unlockAudio, true);
 document.addEventListener('keydown', unlockAudio, true);
+
+$('btnUnmute').addEventListener('click', (ev) => {
+  ev.stopPropagation();
+  unlockAudio();
+});
 
 /* Ползунок громкости. Запоминает значение в браузере. */
 function initVolumeSlider(inputId, outId, key, onChange) {
@@ -287,10 +308,10 @@ function isSdp(text) {
 /* Короткий код для пересылки. Код соединения (SDP) длинный, потому что
    повторяет одни и те же строки. Кодировщик (codec.js) заменяет частые
    строки номерами из словаря, отпечаток ключа пакует в 32 байта, а
-   остаток сжимает deflate и пишет в одну строку с меткой SS4:
-   и контрольной суммой. Старые коды SS1:, SS2:, SS3: и обычные
-   длинные с v=0 тоже принимаются. */
-const CODE_PREFIX = (window.SSCodec && window.SSCodec.CHECK_PREFIX) || 'SS4:';
+   остаток сжимает и пишет в одну строку с меткой SS5: и контрольной
+   суммой. Старые коды SS1:, SS2:, SS3:, SS4: и обычные длинные
+   с v=0 тоже принимаются. */
+const CODE_PREFIX = (window.SSCodec && window.SSCodec.V5_PREFIX) || 'SS5:';
 
 async function encodeCode(sdp) {
   if (window.SSCodec) return window.SSCodec.encode(sdp);
@@ -1273,7 +1294,7 @@ async function connectSenderAnswer(statusEl) {
   }
 
   if (!isSdp(sdp)) {
-    setStatus(statusEl, 'Вставьте ответный код друга целиком. Он начинается с SS4: или с v=0.', 'error');
+    setStatus(statusEl, 'Вставьте ответный код друга целиком. Он начинается с SS5: или с v=0.', 'error');
     return;
   }
   if (!S.pc) {
@@ -1532,7 +1553,7 @@ async function createViewerAnswerNow(statusEl, micPromise) {
   }
 
   if (!isSdp(sdp)) {
-    setStatus(statusEl, 'Вставьте код-приглашение целиком. Он начинается с SS4: или с v=0.', 'error');
+    setStatus(statusEl, 'Вставьте код-приглашение целиком. Он начинается с SS5: или с v=0.', 'error');
     return;
   }
 
@@ -1706,6 +1727,11 @@ function enterFullscreen() {
       if (video && typeof video.webkitEnterFullscreen === 'function') video.webkitEnterFullscreen();
     } catch { /* браузер не разрешил */ }
   };
+  // iPhone/iPad: у контейнера requestFullscreen нет или он не работает —
+  // сразу разворачиваем видео, не пытаясь сначала контейнер.
+  const isIOS = /iPad|iPhone|iPod/.test(navigator.userAgent) ||
+    (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+  if (isIOS) { videoFullscreen(); return; }
   try {
     if (screenBox.requestFullscreen) {
       screenBox.requestFullscreen().catch(videoFullscreen);

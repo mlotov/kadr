@@ -402,6 +402,28 @@ input[type="range"]:focus-visible {
   padding: 16px;
 }
 
+/* Кнопка «включить звук»: iOS не даёт играть звук без касания,
+   поэтому показываем её поверх видео, пока звук не запущен. */
+.unmute-overlay {
+  position: absolute;
+  left: 50%;
+  bottom: 18px;
+  transform: translateX(-50%);
+  z-index: 3;
+  padding: 12px 20px;
+  border: 1px solid var(--accent);
+  border-radius: 999px;
+  background: var(--accent);
+  color: var(--accent-ink);
+  font: inherit;
+  font-size: 14px;
+  font-weight: 700;
+  cursor: pointer;
+  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.45);
+}
+
+.unmute-overlay:active { transform: translateX(-50%) translateY(1px); }
+
 /* Качество */
 .quality {
   display: flex;
