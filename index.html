@@ -70,14 +70,14 @@
       <li class="card">
         <div class="step-head"><span class="step-no">02</span><h2>Отправьте код-приглашение</h2></div>
         <p class="hint">Скопируйте код и отправьте другу. Друг вставит его на вкладке «Я смотрю».</p>
-        <textarea id="senderOffer" class="code" readonly spellcheck="false" rows="5" placeholder="Код появится здесь после начала трансляции"></textarea>
+        <textarea id="senderOffer" class="code" readonly spellcheck="false" rows="3" placeholder="Код появится здесь после начала трансляции"></textarea>
         <button id="btnCopyOffer" class="btn" type="button" disabled>Скопировать код</button>
       </li>
 
       <li class="card">
         <div class="step-head"><span class="step-no">03</span><h2>Вставьте ответ друга</h2></div>
         <p class="hint">Друг пришлёт ответный код. Вставьте его сюда и нажмите «Подключить».</p>
-        <textarea id="senderAnswer" class="code" spellcheck="false" rows="5" placeholder="Вставьте сюда ответный код друга (начинается с v=0)"></textarea>
+        <textarea id="senderAnswer" class="code" spellcheck="false" rows="3" placeholder="Вставьте сюда ответный код друга (начинается с SS1:)"></textarea>
         <button id="btnConnect" class="btn primary" type="button" disabled>Подключить</button>
       </li>
     </ol>
@@ -95,14 +95,14 @@
       <li class="card">
         <div class="step-head"><span class="step-no">01</span><h2>Вставьте код-приглашение</h2></div>
         <p class="hint">Вставьте код, который прислал друг, и нажмите «Создать ответ». Браузер попросит доступ к микрофону — разрешите, чтобы говорить с другом.</p>
-        <textarea id="viewerOffer" class="code" spellcheck="false" rows="5" placeholder="Вставьте сюда код-приглашение (начинается с v=0)"></textarea>
+        <textarea id="viewerOffer" class="code" spellcheck="false" rows="3" placeholder="Вставьте сюда код-приглашение (начинается с SS1:)"></textarea>
         <button id="btnAnswer" class="btn primary" type="button">Создать ответ</button>
       </li>
 
       <li class="card">
         <div class="step-head"><span class="step-no">02</span><h2>Отправьте ответ другу</h2></div>
         <p class="hint">Скопируйте ответный код и отправьте другу. После этого ждите поток.</p>
-        <textarea id="viewerAnswer" class="code" readonly spellcheck="false" rows="5" placeholder="Ответ появится здесь"></textarea>
+        <textarea id="viewerAnswer" class="code" readonly spellcheck="false" rows="3" placeholder="Ответ появится здесь"></textarea>
         <button id="btnCopyAnswer" class="btn" type="button" disabled>Скопировать ответ</button>
       </li>
 
@@ -159,7 +159,7 @@
   </section>
 
   <footer class="foot">
-    <p>Видео и голос идут напрямую между браузерами, без сервера. Задержка обычно 0,1–0,5 секунды. Если картинка или звук отстают, выберите качество ниже. Код должен начинаться с <code>v=0</code> и быть вставлен целиком. В некоторых строгих сетях прямое соединение может не пройти.</p>
+    <p>Видео и голос идут напрямую между браузерами, без сервера. Задержка обычно 0,1–0,5 секунды. Если картинка или звук отстают, выберите качество ниже. Код короткий, начинается с <code>SS1:</code> и должен быть вставлен целиком. Старые длинные коды с <code>v=0</code> тоже подходят. В некоторых строгих сетях прямое соединение может не пройти.</p>
     <p>Смотреть можно с компьютера и с телефона: Chrome, Edge, Firefox, Safari. Показывать экран можно только с компьютера. Если не слышно голоса, включите звук на устройстве и проверьте кнопку «Микрофон» и ползунок громкости.</p>
   </footer>
 </main>

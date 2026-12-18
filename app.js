@@ -256,6 +256,59 @@ function isSdp(text) {
   return text.startsWith('v=0');
 }
 
+/* Короткий код для пересылки. Обычный код соединения (SDP) длинный,
+   потому что повторяет одни и те же строки. Мы сжимаем его и пишем
+   в короткую строку из букв и цифр с меткой SS1:.
+   Старые коды, которые начинаются с v=0, тоже принимаются. */
+const CODE_PREFIX = 'SS1:';
+const canCompress = typeof CompressionStream === 'function' && typeof DecompressionStream === 'function';
+
+function bytesToB64url(bytes) {
+  let bin = '';
+  for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+  return btoa(bin).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+
+function b64urlToBytes(text) {
+  let b64 = text.replace(/\s+/g, '').replace(/-/g, '+').replace(/_/g, '/');
+  while (b64.length % 4) b64 += '=';
+  const bin = atob(b64);
+  const out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+  return out;
+}
+
+/* Код соединения -> короткий код. Если сжатие недоступно,
+   отдаём обычный длинный код. */
+async function encodeCode(sdp) {
+  const clean = cleanSdp(sdp);
+  if (!canCompress || typeof Blob === 'undefined') return clean;
+  try {
+    const packed = new Blob([new TextEncoder().encode(clean)])
+      .stream()
+      .pipeThrough(new CompressionStream('deflate-raw'));
+    const buf = new Uint8Array(await new Response(packed).arrayBuffer());
+    return CODE_PREFIX + bytesToB64url(buf);
+  } catch {
+    return clean;
+  }
+}
+
+/* Короткий код -> код соединения. Понимает и обычный длинный код.
+   Если короткий код повреждён, бросает ошибку. */
+async function decodeCode(text) {
+  const t = (text || '').trim();
+  if (!t.startsWith(CODE_PREFIX)) return cleanSdp(t);
+  if (!canCompress || typeof Blob === 'undefined') throw new Error('Этот браузер не умеет читать короткие коды');
+  const raw = b64urlToBytes(t.slice(CODE_PREFIX.length));
+  const unpacked = new Blob([raw])
+    .stream()
+    .pipeThrough(new DecompressionStream('deflate-raw'));
+  const sdp = await new Response(unpacked).text();
+  return cleanSdp(sdp);
+}
+
+
 /* Понятный текст для частых ошибок доступа к экрану и микрофону. */
 function explainCaptureError(err) {
   const name = err && err.name ? err.name : '';
@@ -795,7 +848,7 @@ async function startBroadcast() {
     setStatus(statusEl, 'Готовим код…', 'work');
     await waitForIce(pc);
 
-    $('senderOffer').value = pc.localDescription.sdp;
+    $('senderOffer').value = await encodeCode(pc.localDescription.sdp);
     $('btnCopyOffer').disabled = false;
     $('btnConnect').disabled = false;
     btn.textContent = 'Остановить трансляцию';
@@ -829,10 +882,16 @@ $('btnCopyOffer').addEventListener('click', () => {
 
 $('btnConnect').addEventListener('click', async () => {
   const statusEl = $('senderStatus');
-  const sdp = cleanSdp($('senderAnswer').value);
+  let sdp;
+  try {
+    sdp = await decodeCode($('senderAnswer').value);
+  } catch {
+    setStatus(statusEl, 'Код повреждён или скопирован не полностью. Скопируйте его целиком и вставьте снова.', 'error');
+    return;
+  }
 
   if (!isSdp(sdp)) {
-    setStatus(statusEl, 'Вставьте ответный код друга целиком. Он начинается с v=0.', 'error');
+    setStatus(statusEl, 'Вставьте ответный код друга целиком. Он начинается с SS1: или с v=0.', 'error');
     return;
   }
   if (!S.pc) {
@@ -1020,10 +1079,16 @@ function onViewerState(state) {
 
 async function createViewerAnswer() {
   const statusEl = $('viewerStatus');
-  const sdp = cleanSdp($('viewerOffer').value);
+  let sdp;
+  try {
+    sdp = await decodeCode($('viewerOffer').value);
+  } catch {
+    setStatus(statusEl, 'Код повреждён или скопирован не полностью. Скопируйте его целиком и вставьте снова.', 'error');
+    return;
+  }
 
   if (!isSdp(sdp)) {
-    setStatus(statusEl, 'Вставьте код-приглашение целиком. Он начинается с v=0.', 'error');
+    setStatus(statusEl, 'Вставьте код-приглашение целиком. Он начинается с SS1: или с v=0.', 'error');
     return;
   }
 
@@ -1100,7 +1165,7 @@ async function createViewerAnswer() {
     setStatus(statusEl, 'Готовим ответ…', 'work');
     await waitForIce(pc);
 
-    $('viewerAnswer').value = pc.localDescription.sdp;
+    $('viewerAnswer').value = await encodeCode(pc.localDescription.sdp);
     $('btnCopyAnswer').disabled = false;
     if (micTrack) {
       const micBtn = $('btnViewerMic');
