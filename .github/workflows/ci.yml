@@ -18,7 +18,7 @@ jobs:
         with:
           node-version: '24'
       - name: Тесты кодека, протокола и комнат
-        run: node --test tests/
+        run: node --test "tests/*.test.mjs"
       - name: Проверочная сборка Web Viewer
         run: node scripts/build-web.mjs
         env:

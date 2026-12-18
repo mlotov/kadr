@@ -140,7 +140,7 @@ HTTP API:
 
 ```bash
 # 1. Тесты общего кода (кодек, протокол, комнаты)
-node --test tests/
+node --test "tests/*.test.mjs"
 
 # 2. Сервер сигнализации локально (http://127.0.0.1:8787)
 cd signaling-server
@@ -196,7 +196,7 @@ npm run release        # tauri build → desktop/src-tauri/target/release/bundle
 
 Workflow:
 
-- **`ci.yml`** — на push и pull request: тесты `node --test tests/`, проверочные сборки Web Viewer и Desktop, `wrangler deploy --dry-run`, `cargo check --locked` на `windows-latest`.
+- **`ci.yml`** — на push и pull request: тесты `node --test "tests/*.test.mjs"`, проверочные сборки Web Viewer и Desktop, `wrangler deploy --dry-run`, `cargo check --locked` на `windows-latest`.
 - **`deploy-web.yml`** — на каждый push в `main`: сборка `web-viewer/dist` с `SS_SIGNALING_URL` и публикация в Cloudflare Pages (`wrangler pages deploy`).
 - **`deploy-signaling.yml`** — на каждый push в `main`: `wrangler deploy` Worker сигнализации из `signaling-server/`.
 - **`release.yml`** — на push тега `vX.Y.Z` (или ручной запуск): проверяет, что тег совпадает с версией в `desktop/package.json`, собирает NSIS-установщик через `tauri-action` и прикрепляет его к GitHub Release.
@@ -227,7 +227,7 @@ git push origin v3.0.0
 ## Тесты
 
 ```bash
-node --test tests/                  # кодек SS6 (и декодирование SS1–SS5), протокол, комнаты
+node --test "tests/*.test.mjs"                  # кодек SS6 (и декодирование SS1–SS5), протокол, комнаты
 node scripts/build-web.mjs          # проверочная сборка Web Viewer
 node scripts/build-desktop.mjs      # проверочная сборка фронтенда Desktop
 cd signaling-server && npm run dry-run   # проверка бандла Worker
