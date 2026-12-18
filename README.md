@@ -184,7 +184,7 @@ npm run release        # tauri build → desktop/src-tauri/target/release/bundle
 | `SS_SIGNALING_URL` | Web Viewer (обязательно), Desktop (по умолчанию) | `https://screen-share-signaling.<субдомен>.workers.dev` |
 | `SS_VIEWER_URL` | Desktop (по умолчанию для ссылок-приглашений) | `https://screen-share.pages.dev` |
 | `SS_APP_VERSION` | версия в сборке Desktop/Web | `3.0.0` |
-| `SS_REPO` | репозиторий для проверки обновлений | `mlotov/screen_share` |
+| `SS_REPO` | репозиторий для проверки обновлений | `mlotov/kadr` |
 
 Однократная настройка Cloudflare и GitHub:
 

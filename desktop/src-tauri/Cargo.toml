@@ -4,7 +4,7 @@ version = "3.0.0"
 description = "Screen Share Desktop — демонстрация экрана с передачей видео и звука по WebRTC P2P"
 authors = ["Screen Share"]
 license = "MIT"
-repository = "https://github.com/mlotov/screen_share"
+repository = "https://github.com/mlotov/kadr"
 edition = "2021"
 rust-version = "1.77.2"
 

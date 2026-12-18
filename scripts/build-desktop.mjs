@@ -21,7 +21,7 @@ const pkg = readJson(join(appDir, 'package.json'));
 const version = env('SS_APP_VERSION', pkg.version || '3.0.0');
 const signaling = env('SS_SIGNALING_URL').trim().replace(/\/+$/, '');
 const viewer = env('SS_VIEWER_URL').trim().replace(/\/+$/, '');
-const repo = env('SS_REPO', 'mlotov/screen_share');
+const repo = env('SS_REPO', 'mlotov/kadr');
 
 for (const [name, value] of [['SS_SIGNALING_URL', signaling], ['SS_VIEWER_URL', viewer]]) {
   if (value && !/^https?:\/\/[^\s]+$/i.test(value)) {

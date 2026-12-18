@@ -585,7 +585,7 @@ async function checkForUpdates() {
     if (!ok) showToast('Не удалось открыть браузер. Страница релиза: ' + url, 'error', 8000);
     return;
   }
-  const repo = cleanBuildValue(BUILD_CONFIG.repo) || 'mlotov/screen_share';
+  const repo = cleanBuildValue(BUILD_CONFIG.repo) || 'mlotov/kadr';
   if (!/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(repo)) return;
   updateBusy = true;
   el.btnCheckUpdate.disabled = true;
