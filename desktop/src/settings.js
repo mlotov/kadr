@@ -23,6 +23,7 @@ export function defaultSettings(buildConfig) {
     micEnabled: true,
     micDeviceId: '',
     systemAudio: true,
+    viewerMicEnabled: true,
     sourceId: '',
   };
 }
@@ -48,6 +49,7 @@ export function loadSettings(buildConfig) {
   if (typeof raw.micEnabled === 'boolean') out.micEnabled = raw.micEnabled;
   if (typeof raw.micDeviceId === 'string') out.micDeviceId = raw.micDeviceId.slice(0, 200);
   if (typeof raw.systemAudio === 'boolean') out.systemAudio = raw.systemAudio;
+  if (typeof raw.viewerMicEnabled === 'boolean') out.viewerMicEnabled = raw.viewerMicEnabled;
   if (typeof raw.sourceId === 'string') out.sourceId = raw.sourceId.slice(0, 200);
   return out;
 }
@@ -64,6 +66,7 @@ export function saveSettings(settings) {
       micEnabled: !!settings.micEnabled,
       micDeviceId: settings.micDeviceId || '',
       systemAudio: !!settings.systemAudio,
+      viewerMicEnabled: settings.viewerMicEnabled !== false,
       sourceId: settings.sourceId || '',
     }));
     return true;

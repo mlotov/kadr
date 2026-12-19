@@ -1,6 +1,6 @@
 [package]
 name = "screen-share"
-version = "3.0.5"
+version = "3.0.6"
 description = "Кадр — демонстрация экрана с передачей видео и звука по WebRTC P2P"
 authors = ["Кадр"]
 license = "MIT"

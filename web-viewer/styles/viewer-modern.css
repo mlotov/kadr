@@ -1,0 +1,42 @@
+/* Optional visual layer for the mobile web viewer. Load after viewer.css. */
+:root {
+  --bg: #101114;
+  --bg-2: #15171b;
+  --panel: rgba(22, 25, 30, .9);
+  --panel-solid: #191c21;
+  --border: rgba(210, 220, 230, .13);
+  --text: #f2f4f6;
+  --muted: #929aa5;
+  --accent: #c4f36b;
+  --accent-2: #c4f36b;
+  --ok: #83d6a5;
+  --work: #e8c477;
+  --error: #f28a8a;
+}
+body { background: var(--bg); }
+body::before { content: none; }
+.brand-mark { border: 1.5px solid var(--accent); background: transparent; box-shadow: none; }
+.brand-mark::after { border-color: var(--accent); }
+.screen { animation: fade-in .18s ease; }
+.btn { border-color: var(--border); border-radius: 12px; background: rgba(255,255,255,.055); box-shadow: none; }
+.btn.primary { border-color: var(--accent); background: var(--accent); color: #171d0c; box-shadow: none; }
+.btn.primary:active { background: #d3ff7e; }
+.btn.big { border-radius: 13px; }
+.msg-icon { border-color: var(--border); background: rgba(255,255,255,.045); color: var(--accent); }
+.stage { background: #050607; }
+.placeholder { background: rgba(10,12,15,.72); }
+.topbar { background: linear-gradient(to bottom, rgba(0,0,0,.74), transparent); }
+.status { background: rgba(19,22,26,.88); border-color: var(--border); }
+.status[data-kind="ok"] .status-dot { box-shadow: none; }
+.stats-bar { background: linear-gradient(to top, rgba(0,0,0,.72), transparent); }
+.stat { border-color: rgba(255,255,255,.11); border-radius: 9px; background: rgba(18,21,25,.76); backdrop-filter: blur(10px); }
+.ctl { border-color: rgba(255,255,255,.13); border-radius: 12px; background: rgba(28,32,38,.9); backdrop-filter: blur(12px); }
+.ctl.danger { border-color: rgba(242,138,138,.32); color: #ffb6b6; }
+.ctl.active { border-color: var(--accent); background: var(--accent); color: #171d0c; }
+.unmute-overlay { border: 1px solid var(--accent); background: var(--accent); color: #171d0c; box-shadow: 0 8px 22px rgba(0,0,0,.32); }
+.more { border-color: var(--border); background: var(--bg-2); }
+.toast { border-color: var(--border); border-radius: 12px; background: #242930; box-shadow: 0 12px 34px rgba(0,0,0,.34); }
+.rotate-hint { border-color: var(--border); background: rgba(20,23,27,.92); }
+@media (orientation: landscape) {
+  .more { background: #15171b; }
+}

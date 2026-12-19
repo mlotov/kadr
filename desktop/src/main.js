@@ -47,6 +47,7 @@ const el = {
   micDevice: $('micDevice'),
   btnRefreshDevices: $('btnRefreshDevices'),
   systemAudio: $('systemAudio'),
+  viewerMicEnabled: $('viewerMicEnabled'),
 
   watchLinkInput: $('watchLinkInput'),
   btnWatchJoin: $('btnWatchJoin'),
@@ -179,7 +180,7 @@ function fillSelect(select, options) {
 function initSelects() {
   fillSelect(el.quality, QUALITIES.map((q) => [
     q.height,
-    `${q.label} — ${q.height}p, до ${(q.bitrate / 1e6).toLocaleString('ru-RU')} Мбит/с`,
+    `${q.label} — ${Math.round((q.height * 16) / 9)}×${q.height}, до ${(q.bitrate / 1e6).toLocaleString('ru-RU')} Мбит/с`,
   ]));
   fillSelect(el.fpsCap, [
     [60, '60 к/с'],
@@ -202,6 +203,7 @@ function applySettingsToControls() {
   el.maxViewers.value = String(Math.max(1, Math.min(4, settings.maxViewers || 2)));
   el.micEnabled.checked = !!settings.micEnabled;
   el.systemAudio.checked = !!settings.systemAudio;
+  el.viewerMicEnabled.checked = settings.viewerMicEnabled !== false;
   syncMicControls();
 }
 
@@ -395,6 +397,7 @@ function renderViewers(list, maxViewers) {
       parts.push(`${Number(v.stats.bitrateMbps).toFixed(1)} Мбит/с`);
       if (v.stats.path) parts.push(v.stats.path);
     }
+    if (v.mic) parts.push('микрофон вкл');
     if (v.iceRestarts > 0) parts.push(`ICE-рестартов: ${v.iceRestarts}`);
     if (v.state !== 'connected' && (v.iceSent || v.iceRecv)) {
       parts.push(`ICE отпр.: ${v.iceSent || '—'} / получ.: ${v.iceRecv || '—'}${v.iceErrors ? ` (ошибок STUN: ${v.iceErrors})` : ''}`);
@@ -430,6 +433,8 @@ function renderHost() {
   el.maxViewers.disabled = running;
   el.micEnabled.disabled = running;
   el.systemAudio.disabled = running;
+  // «Слышать микрофон зрителей» можно переключать и во время трансляции.
+  el.viewerMicEnabled.disabled = false;
   el.btnRefreshDevices.disabled = running;
   el.btnRefreshSources.disabled = running;
   el.quality.disabled = !active && host.starting;
@@ -1206,6 +1211,11 @@ function bind() {
   el.systemAudio.addEventListener('change', () => {
     settings.systemAudio = el.systemAudio.checked;
     persist();
+  });
+  el.viewerMicEnabled.addEventListener('change', () => {
+    settings.viewerMicEnabled = el.viewerMicEnabled.checked;
+    persist();
+    if (host.active) host.setViewerMicEnabled(settings.viewerMicEnabled);
   });
 
   // Приглашение.

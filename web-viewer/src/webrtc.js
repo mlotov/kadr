@@ -22,6 +22,62 @@ export function pcState(pc) {
   return 'new';
 }
 
+/* Выбор видеокодека на стороне зрителя (перед createAnswer).
+   Safari/iOS оставляем H.264 (так надёжнее на iPhone/iPad). Остальным
+   браузерам (Chrome, Яндекс Браузер, Edge, Firefox) ставим VP8 первым:
+   он лучше поддерживается в разных сборках Chromium и легче декодируется. */
+export function preferViewerVideoCodecs(pc) {
+  try {
+    if (!pc || typeof pc.getTransceivers !== 'function') return;
+    const ua = typeof navigator !== 'undefined' && navigator.userAgent ? navigator.userAgent : '';
+    const isIOS = /iPad|iPhone|iPod/.test(ua) ||
+      (/Macintosh/.test(ua) && typeof navigator !== 'undefined' && navigator.maxTouchPoints > 1);
+    const isSafari = /Safari/i.test(ua) && !/Chrome|Chromium|YaBrowser|Edg|OPR|Firefox/i.test(ua);
+    if (isIOS || isSafari) return;
+    const getCaps = (typeof RTCRtpReceiver !== 'undefined' && RTCRtpReceiver.getCapabilities)
+      ? RTCRtpReceiver.getCapabilities.bind(RTCRtpReceiver)
+      : (typeof RTCRtpSender !== 'undefined' && RTCRtpSender.getCapabilities
+        ? RTCRtpSender.getCapabilities.bind(RTCRtpSender) : null);
+    if (!getCaps) return;
+    const all = (getCaps('video') || {}).codecs || [];
+    if (!all.length) return;
+    const mime = (c) => (c.mimeType || '').toLowerCase();
+    const vp8 = all.filter((c) => mime(c) === 'video/vp8');
+    if (!vp8.length) return;
+    const h264 = all.filter((c) => mime(c) === 'video/h264');
+    const vp9 = all.filter((c) => mime(c) === 'video/vp9');
+    const av1 = all.filter((c) => mime(c) === 'video/av1');
+    const rtx = all.filter((c) => mime(c) === 'video/rtx');
+    const red = all.filter((c) => mime(c) === 'video/red');
+    const ulpfec = all.filter((c) => mime(c) === 'video/ulpfec');
+    const chosen = [...vp8, ...h264, ...vp9, ...av1, ...rtx, ...red, ...ulpfec];
+    for (const tr of pc.getTransceivers()) {
+      if (!tr || !tr.receiver || !tr.receiver.track || tr.receiver.track.kind !== 'video') continue;
+      if (tr.direction !== 'recvonly' && tr.direction !== 'sendrecv') continue;
+      if (typeof tr.setCodecPreferences !== 'function') continue;
+      try { tr.setCodecPreferences(chosen); } catch { /* останется выбор браузера */ }
+    }
+  } catch { /* необязательная настройка */ }
+}
+
+/* mid аудио-раздела в SDP, который отправитель пометил как recvonly:
+   именно в него зритель может отправить свой микрофон. */
+export function findAudioRecvMid(sdp) {
+  let cur = null;
+  for (const raw of String(sdp || '').split(/\r?\n/)) {
+    const line = raw.trim();
+    if (line.startsWith('m=')) {
+      if (cur && cur.audio && cur.dir === 'recvonly' && cur.mid) return cur.mid;
+      cur = { audio: line.startsWith('m=audio '), mid: '', dir: 'sendrecv' };
+    } else if (cur) {
+      if (line.startsWith('a=mid:')) cur.mid = line.slice(6).trim();
+      else if (line === 'a=sendonly' || line === 'a=recvonly' || line === 'a=sendrecv' || line === 'a=inactive') cur.dir = line.slice(2);
+    }
+  }
+  if (cur && cur.audio && cur.dir === 'recvonly' && cur.mid) return cur.mid;
+  return '';
+}
+
 export class ViewerPeer {
   /* opts: { iceServers, onTrack(track, stream), onState(state),
              sendAnswer(sdp), sendIce(candidate), onControl(msg) } */
@@ -154,6 +210,8 @@ export class ViewerPeer {
     try {
       await pc.setRemoteDescription({ type: 'offer', sdp });
       this.recordRemoteSdp(sdp);
+      this.prepareMicTransceiver();
+      preferViewerVideoCodecs(pc);
       const answer = await pc.createAnswer();
       await pc.setLocalDescription(answer);
       this.sendAnswer(pc.localDescription.sdp);
@@ -176,10 +234,67 @@ export class ViewerPeer {
     const pc = this.ensurePc();
     await pc.setRemoteDescription({ type: 'offer', sdp });
     this.recordRemoteSdp(sdp);
+    this.prepareMicTransceiver();
+    preferViewerVideoCodecs(pc);
     const answer = await pc.createAnswer();
     await pc.setLocalDescription(answer);
     this.sendAnswer(pc.localDescription.sdp);
     await this.flushIce();
+  }
+
+  /* Трансивер, в который зритель может отправить свой микрофон.
+     Отправитель добавляет в offer отдельный аудио-раздел «recvonly»;
+     на стороне зрителя он виден как аудио-трансивер с направлением
+     sendonly. */
+  micTransceiver() {
+    const pc = this.pc;
+    if (!pc || typeof pc.getTransceivers !== 'function') return null;
+    try {
+      const trs = pc.getTransceivers();
+      const sdp = pc.remoteDescription ? pc.remoteDescription.sdp : '';
+      const mid = findAudioRecvMid(sdp);
+      if (mid) {
+        const byMid = trs.find((t) => t && String(t.mid) === String(mid));
+        if (byMid) return byMid;
+      }
+      return trs.find((t) => t && t.receiver && t.receiver.track &&
+        t.receiver.track.kind === 'audio' && t.direction === 'sendonly') || null;
+    } catch {
+      return null;
+    }
+  }
+
+  prepareMicTransceiver() {
+    const tr = this.micTransceiver();
+    if (!tr) return null;
+    if (tr.direction !== 'sendonly') {
+      try { tr.direction = 'sendonly'; } catch { /* необязательно */ }
+    }
+    return tr;
+  }
+
+  hasMicTransceiver() {
+    return !!this.micTransceiver();
+  }
+
+  /* Включение микрофона зрителя без повторной сигнализации:
+     подменяем дорожку у уже согласованного аудио-отправителя. */
+  async enableMic(track) {
+    if (this.closed || !track) return false;
+    const tr = this.micTransceiver();
+    if (!tr || !tr.sender || typeof tr.sender.replaceTrack !== 'function') return false;
+    try {
+      await tr.sender.replaceTrack(track);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  async disableMic() {
+    const tr = this.micTransceiver();
+    if (!tr || !tr.sender || typeof tr.sender.replaceTrack !== 'function') return;
+    try { await tr.sender.replaceTrack(null); } catch { /* уже */ }
   }
 
   async handleIce(candidate) {
@@ -345,10 +460,11 @@ export function computeDeviceMaxHeight({ saveData = false, effectiveType = '', c
   if (saveData || /^(slow-2g|2g)$/.test(effectiveType)) return 360;
   if (effectiveType === '3g') return 480;
   if (mobile) {
-    if (cores && cores <= 4) return 480;
-    const physicalLong = longSideCss * Math.min(dpr || 1, 2);
-    if (physicalLong >= 1600 && longSideCss >= 800) return 1080;
-    return 720;
+    // Телефонам по умолчанию даём Full HD: современные экраны и декодеры
+    // его тянут. При плохой сети качество снизит адаптация.
+    if (cores && cores <= 2) return 480;
+    void longSideCss; void dpr;
+    return 1080;
   }
   return 1440;
 }

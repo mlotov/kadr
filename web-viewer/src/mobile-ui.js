@@ -45,6 +45,7 @@ export class ViewerUI {
       statRoomState: $('statRoomState'),
       controls: $('controls'),
       btnMute: $('btnMute'),
+      btnMic: $('btnMic'),
       volume: $('volume'),
       btnFullscreen: $('btnFullscreen'),
       btnRotate: $('btnRotate'),
@@ -153,6 +154,21 @@ export class ViewerUI {
     this._setText(this.el.btnMute, muted ? '🔇' : '🔊');
     this.el.btnMute.setAttribute('aria-label', muted ? 'Включить звук' : 'Выключить звук');
     this.el.btnMute.setAttribute('title', muted ? 'Включить звук' : 'Выключить звук');
+  }
+
+  /* state: 'hidden' | 'off' | 'busy' | 'on' */
+  setMicState(state) {
+    const b = this.el.btnMic;
+    if (!b) return;
+    this._setHidden(b, state === 'hidden' || !state);
+    const on = state === 'on';
+    b.classList.toggle('active', on);
+    b.dataset.mic = state || 'off';
+    b.textContent = state === 'busy' ? '⏳' : (on ? '🎙' : '🎤');
+    const label = on ? 'Выключить микрофон' : 'Включить микрофон';
+    b.setAttribute('aria-label', label);
+    b.title = label;
+    b.disabled = state === 'busy';
   }
 
   setVolume(value) {

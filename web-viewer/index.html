@@ -10,6 +10,7 @@
   <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%236c8cff'/%3E%3Crect x='12' y='16' width='40' height='26' rx='4' fill='none' stroke='%23fff' stroke-width='4'/%3E%3Cpath d='M24 50h16M32 42v8' stroke='%23fff' stroke-width='4' stroke-linecap='round'/%3E%3C/svg%3E">
   <link rel="manifest" href="/manifest.webmanifest">
   <link rel="stylesheet" href="/styles/viewer.css">
+  <link rel="stylesheet" href="/styles/viewer-modern.css">
 </head>
 <body>
 <div id="app" class="app" data-screen="loading" data-state="idle">
@@ -82,6 +83,7 @@
 
       <div class="controls" id="controls">
         <button id="btnMute" class="ctl" type="button" data-muted="0" aria-label="Выключить звук" title="Выключить звук">🔊</button>
+        <button id="btnMic" class="ctl" type="button" aria-label="Включить микрофон" title="Включить микрофон" hidden>🎤</button>
         <label class="vol" title="Громкость">
           <span class="sr-only">Громкость</span>
           <input id="volume" type="range" min="0" max="1" step="0.05" value="1" aria-label="Громкость">

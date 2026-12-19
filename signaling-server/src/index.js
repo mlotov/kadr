@@ -224,7 +224,7 @@ export default {
       return withCors(errorResponse(404, 'not-found', 'Не найдено'), cors);
     } catch (err) {
       return withCors(errorResponse(500, ERROR_CODES.INTERNAL,
-        'Внутренняя ошибка сервера: ' + (err && err.message ? err.message : String(err))), cors);
+        ERROR_MESSAGES.internal), cors);
     }
   },
 };

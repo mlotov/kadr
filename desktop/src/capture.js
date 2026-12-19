@@ -84,10 +84,12 @@ export async function acquireDisplay({ source, fps = 60, qualityHeight = 1080, s
     err.name = 'NotSupportedError';
     throw err;
   }
-  const idealHeight = Math.min(2160, Math.max(720, Math.round((qualityHeight * 16) / 9 / 2) * 2));
-  const idealWidth = Math.min(3840, Math.round((idealHeight * 16) / 9));
+  // Захватываем в собственном разрешении источника (монитора или окна).
+  // Качество выбирает кодировщик отдельно для каждого зрителя, поэтому его
+  // можно менять на ходу и захват не ограничен выбранным пресетом.
+  void qualityHeight;
   const fpsConstraint = { ideal: fps, max: fps };
-  const baseVideo = { width: { ideal: idealWidth }, height: { ideal: idealHeight }, frameRate: fpsConstraint };
+  const baseVideo = { frameRate: fpsConstraint };
   const hint = source && (source.kind === 'monitor' || source.kind === 'window') ? source.kind : '';
   const videoWithHint = hint ? { ...baseVideo, displaySurface: hint } : baseVideo;
 

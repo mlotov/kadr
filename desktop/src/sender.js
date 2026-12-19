@@ -99,6 +99,7 @@ export class HostSession {
     this.inviteUrl = '';
     this.qualityHeight = 1080;
     this.fpsCap = 60;
+    this.viewerMicEnabled = true;
 
     this.captureStream = null;
     this.videoTrack = null;
@@ -149,6 +150,7 @@ export class HostSession {
     this.reconnectAttempt = 0;
     this.qualityHeight = qualityByHeight(settings.qualityHeight) ? settings.qualityHeight : 1080;
     this.fpsCap = [15, 24, 30, 60].includes(settings.fpsCap) ? settings.fpsCap : 60;
+    this.viewerMicEnabled = settings.viewerMicEnabled !== false;
     this.sigBase = normalizeSignalingBase(settings.signalingBaseUrl);
     this.viewerBase = normalizeBaseUrl(settings.viewerBaseUrl);
     this.emit('state');
@@ -304,6 +306,18 @@ export class HostSession {
     return true;
   }
 
+  /* Включить или выключить звук микрофонов зрителей у отправителя. */
+  setViewerMicEnabled(enabled) {
+    this.viewerMicEnabled = enabled !== false;
+    for (const entry of this.peers.values()) {
+      if (entry.remoteAudio) {
+        try { entry.remoteAudio.muted = !this.viewerMicEnabled; } catch { /* уже */ }
+      }
+    }
+    this.emit('state');
+    return true;
+  }
+
   kickViewer(viewerId) {
     if (!this.active || !this.room || !viewerId) return false;
     if (!this.sendSignal(buildKick(viewerId))) return false;
@@ -348,6 +362,7 @@ export class HostSession {
         iceSent: e ? formatCandidateCounts(e.sentIce) : '',
         iceRecv: e ? formatCandidateCounts(e.recvIce) : '',
         iceErrors: e ? e.iceErrors : 0,
+        mic: !!(e && e.micLive),
       });
     }
     const order = { connected: 0, connecting: 1, new: 2 };
@@ -643,6 +658,7 @@ export class HostSession {
       lastStats: null, prevStats: null, lastError: '',
       iceRestarts: 0, restartAttempts: 0, iceTimer: 0, disconnectTimer: 0, offerTimer: 0,
       videoSender: null, micSender: null, screenAudioSender: null,
+      viewerMicTr: null, remoteMicTrack: null, remoteAudio: null, remoteMicCleanup: null, micLive: false,
       sentIce: {}, recvIce: {}, recvIceSeen: new Set(), iceErrors: 0,
     };
     this.peers.set(viewerId, entry);
@@ -682,6 +698,11 @@ export class HostSession {
         entry.screenAudioSender = pc.addTrack(this.screenAudioTrack, this.captureStream);
         tuneAudioSender(entry.screenAudioSender, SCREEN_AUDIO_MAX_BITRATE);
       }
+      // Отдельная аудиодорожка «только приём»: в неё зритель может
+      // отправить свой микрофон (включается на стороне зрителя).
+      entry.viewerMicTr = pc.addTransceiver('audio', { direction: 'recvonly' });
+      const remoteMic = entry.viewerMicTr.receiver ? entry.viewerMicTr.receiver.track : null;
+      if (remoteMic) this.attachRemoteMic(entry, remoteMic);
       preferH264(pc);
       preferOpus(pc);
     } catch (err) {
@@ -695,6 +716,43 @@ export class HostSession {
     // зритель сам пришлёт желаемый профиль, как только откроется DataChannel).
     this.applyPeerQuality(entry, this.qualityHeight, { notify: false, initial: true });
     this.sendOffer(entry, false);
+  }
+
+  /* Воспроизведение микрофона зрителя на компьютере отправителя. */
+  attachRemoteMic(entry, track) {
+    if (!entry || entry.closed || !track || entry.remoteMicTrack === track) return;
+    entry.remoteMicTrack = track;
+    let audio = null;
+    try {
+      audio = new Audio();
+      audio.autoplay = true;
+      audio.playsInline = true;
+      audio.muted = !this.viewerMicEnabled;
+      audio.srcObject = new MediaStream([track]);
+      audio.play().catch(() => { /* повторим, когда появятся данные */ });
+    } catch {
+      audio = null;
+    }
+    entry.remoteAudio = audio;
+    const update = () => {
+      if (entry.closed) return;
+      const live = !!(track.readyState === 'live' && !track.muted);
+      if (entry.micLive !== live) {
+        entry.micLive = live;
+        this.emit('state');
+      }
+    };
+    track.addEventListener('unmute', update);
+    track.addEventListener('mute', update);
+    track.addEventListener('ended', update);
+    entry.remoteMicCleanup = () => {
+      try {
+        track.removeEventListener('unmute', update);
+        track.removeEventListener('mute', update);
+        track.removeEventListener('ended', update);
+      } catch { /* уже */ }
+    };
+    update();
   }
 
   async sendOffer(entry, iceRestart) {
@@ -881,6 +939,13 @@ export class HostSession {
     if (entry.offerTimer) clearTimeout(entry.offerTimer);
     entry.iceTimer = entry.disconnectTimer = entry.offerTimer = 0;
     try { if (entry.dc) { entry.dc.onopen = entry.dc.onclose = entry.dc.onmessage = null; entry.dc.close(); } } catch { /* уже */ }
+    try { if (entry.remoteMicCleanup) entry.remoteMicCleanup(); } catch { /* уже */ }
+    try {
+      if (entry.remoteAudio) { entry.remoteAudio.pause(); entry.remoteAudio.srcObject = null; }
+    } catch { /* уже */ }
+    entry.remoteAudio = null;
+    entry.remoteMicTrack = null;
+    entry.micLive = false;
     try {
       entry.pc.onicecandidate = entry.pc.onconnectionstatechange = entry.pc.oniceconnectionstatechange = null;
       entry.pc.close();

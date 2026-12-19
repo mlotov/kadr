@@ -31,6 +31,10 @@ let freshTimer = 0;
 let freshAttempts = 0;
 let wakeLock = null;
 let hiddenAt = 0;
+let micStream = null;
+let micTrack = null;
+let micOn = false;
+let micBusy = false;
 
 const store = {
   key(name) { return `${name}:${invite ? invite.roomId : ''}`; },
@@ -65,10 +69,22 @@ function fatal(title, text, { retry = false, kind = 'error' } = {}) {
   ui.showMessage({ kind, title, text, retry, home: false });
 }
 
+function isLocalServerUrl(value) {
+  try {
+    const u = new URL(value);
+    return ['http:', 'https:', 'ws:', 'wss:'].includes(u.protocol) &&
+      (u.hostname === 'localhost' || u.hostname === '127.0.0.1' || u.hostname === '[::1]');
+  } catch {
+    return false;
+  }
+}
+
 function resolveServerBase() {
   const params = new URLSearchParams(location.search);
   const fromQuery = params.get('server');
-  if (fromQuery) {
+  // Адрес из ссылки разрешён только для локальной отладки: так чужой
+  // приглашение-ссылка не перенаправит зрителя на посторонний сервер.
+  if (fromQuery && isLocalServerUrl(fromQuery)) {
     try { sessionStorage.setItem('ss-server', fromQuery); } catch { /* закрыто */ }
     return fromQuery;
   }
@@ -284,6 +300,11 @@ async function handleOffer(sdp) {
   const p = ensurePeer();
   ui.setPlaceholder('Подключаемся к отправителю…', true);
   await p.handleOffer(sdp);
+  if (micOn && micTrack) {
+    const ok = await p.enableMic(micTrack).catch(() => false);
+    if (!ok) stopViewerMicLocal();
+  }
+  syncMicUi();
 }
 
 function handlePeerState(state) {
@@ -296,6 +317,7 @@ function handlePeerState(state) {
     else ui.setPlaceholder('', false);
     startStats();
     acquireWakeLock();
+    syncMicUi();
   } else if (state === 'connecting' || state === 'new') {
     ui.setStatus('Подключение…', 'work');
   } else if (state === 'disconnected') {
@@ -313,6 +335,7 @@ function handleControl(msg) {
     case 'dc-open': {
       // Сообщаем отправителю стартовый профиль под это устройство.
       peer && peer.sendQuality(quality.current.height);
+      syncMicUi();
       break;
     }
     case 'quality-applied': {
@@ -337,6 +360,85 @@ function resetPeer() {
   clearFreshTimer();
   if (peer) { peer.close(); peer = null; }
   stopStats();
+  syncMicUi();
+}
+
+/* ------------------------- Микрофон зрителя ------------------------- */
+
+function stopViewerMicLocal() {
+  micOn = false;
+  if (micTrack) { try { micTrack.stop(); } catch { /* уже */ } }
+  if (micStream) { try { micStream.getTracks().forEach((t) => { try { t.stop(); } catch { /* уже */ } }); } catch { /* уже */ } }
+  micTrack = null;
+  micStream = null;
+  if (peer) peer.disableMic().catch(() => {});
+}
+
+function micSupported() {
+  return !!(navigator.mediaDevices && typeof navigator.mediaDevices.getUserMedia === 'function');
+}
+
+function syncMicUi() {
+  const available = !!(peer && !peer.closed && typeof peer.hasMicTransceiver === 'function' &&
+    peer.hasMicTransceiver() && micSupported());
+  const state = micOn ? 'on' : (micBusy ? 'busy' : (available ? 'off' : 'hidden'));
+  ui.setMicState(state);
+}
+
+async function toggleViewerMic() {
+  if (micBusy) return;
+  if (micOn) {
+    stopViewerMicLocal();
+    syncMicUi();
+    ui.toast('Микрофон выключен');
+    return;
+  }
+  if (!peer || peer.closed || !peer.hasMicTransceiver()) {
+    ui.toast('Микрофон пока недоступен — дождитесь подключения');
+    return;
+  }
+  if (!micSupported()) {
+    ui.toast('Браузер не поддерживает микрофон');
+    return;
+  }
+  micBusy = true;
+  syncMicUi();
+  try {
+    const stream = await navigator.mediaDevices.getUserMedia({
+      audio: {
+        echoCancellation: true,
+        noiseSuppression: true,
+        autoGainControl: true,
+        channelCount: { ideal: 1 },
+      },
+      video: false,
+    });
+    const track = stream.getAudioTracks()[0];
+    if (!track) {
+      stream.getTracks().forEach((t) => { try { t.stop(); } catch { /* уже */ } });
+      throw Object.assign(new Error('Нет аудиодорожки'), { name: 'NotFoundError' });
+    }
+    const ok = await peer.enableMic(track);
+    if (!ok) {
+      stream.getTracks().forEach((t) => { try { t.stop(); } catch { /* уже */ } });
+      ui.toast('Не удалось включить микрофон');
+    } else {
+      micStream = stream;
+      micTrack = track;
+      micOn = true;
+      ui.toast('Микрофон включён — вас слышит отправитель');
+    }
+  } catch (e) {
+    const name = e && e.name ? e.name : '';
+    ui.toast(name === 'NotAllowedError' || name === 'SecurityError'
+      ? 'Доступ к микрофону запрещён'
+      : name === 'NotFoundError'
+        ? 'Микрофон не найден'
+        : 'Не удалось включить микрофон');
+  } finally {
+    micBusy = false;
+    syncMicUi();
+  }
 }
 
 /* Полное переподключение: заново поднимаем соединение через
@@ -389,6 +491,7 @@ async function pollStats() {
     const lvl = qualityLevelFromStats(s);
     const roomLine = room ? `открыта до ${new Date(room.expiresAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}` : '—';
     ui.setStats(s, lvl, roomLine);
+    if (started) syncMicUi();
     if (started && quality && s.width > 0) {
       quality.noteSample({
         lossPct: s.lossPct,
@@ -440,6 +543,7 @@ async function startWatch() {
   // Показываем плеер и запускаем статистику/адаптацию.
   startStats();
   acquireWakeLock();
+  syncMicUi();
   if (peer && peer.dc && peer.dc.readyState === 'open') peer.sendQuality(quality.current.height);
 }
 
@@ -475,6 +579,8 @@ function endSessionCleanup() {
   clearFreshTimer();
   stopStats();
   releaseWakeLock();
+  stopViewerMicLocal();
+  syncMicUi();
   if (peer) { peer.close(); peer = null; }
   if (player) { player.pause(); player.reset(); }
   if (signaling) { signaling.closedByUser = true; signaling.disconnect(); }
@@ -489,6 +595,9 @@ function bindUi() {
     const v = ui.el.video;
     player.setMuted(!v.muted);
   });
+  if (ui.el.btnMic) {
+    ui.el.btnMic.addEventListener('click', () => { toggleViewerMic(); });
+  }
   ui.el.volume.addEventListener('input', () => {
     player.setVolume(Number(ui.el.volume.value));
   });
