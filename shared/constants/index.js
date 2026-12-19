@@ -38,7 +38,10 @@ export const BITRATE_BY_HEIGHT = Object.freeze({
 export const MIN_BITRATE = 200_000;
 export const MAX_BITRATE = 30_000_000;
 
-export const CONTENT_HINTS = Object.freeze(['detail', 'motion']);
+/* Режимы контента: detail — документы и текст, balanced — универсальный,
+   motion — видео и игры. В contentHint уходят detail/motion; balanced
+   оставляет подсказку detail, но с деградацией maintain-framerate. */
+export const CONTENT_HINTS = Object.freeze(['detail', 'balanced', 'motion']);
 export const QUALITY_MODES = Object.freeze(['fixed', 'auto']);
 
 export function fpsBitrateFactor(fps) {
@@ -79,7 +82,8 @@ export function normalizeProfile(input) {
   let bitrate = Number(input.bitrate);
   if (!Number.isFinite(bitrate) || bitrate <= 0) bitrate = bitrateFor(height, fps);
   bitrate = Math.max(MIN_BITRATE, Math.min(MAX_BITRATE, Math.round(bitrate)));
-  const contentHint = input.contentHint === 'motion' ? 'motion' : 'detail';
+  const contentHint = input.contentHint === 'motion' ? 'motion'
+    : (input.contentHint === 'balanced' ? 'balanced' : 'detail');
   return { height, fps, bitrate, contentHint };
 }
 

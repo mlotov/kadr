@@ -64,6 +64,7 @@ export function createRoomRecord({ roomId, name = '', maxViewers, hostToken, inv
     viewers: {},
     closed: false,
     closeReason: '',
+    locked: false,        // закрыта для новых зрителей
   };
 }
 
@@ -135,6 +136,7 @@ export function admitViewer(room, { name = '', clientId = '', inviteToken = '', 
   if (!inviteOk.ok) return inviteOk;
 
   // Тот же клиент (обновление страницы, переподключение) занимает своё место.
+  // Проверяем ДО блокировки комнаты: уже подключённый зритель может вернуться.
   if (clientId) {
     const same = Object.values(viewers).find((v) => v.clientId && v.clientId === clientId);
     if (same) {
@@ -146,6 +148,9 @@ export function admitViewer(room, { name = '', clientId = '', inviteToken = '', 
       return { ok: true, viewer: same, rejoin: true };
     }
   }
+
+  // Комната закрыта для новых зрителей: новых не пускаем.
+  if (room.locked) return { ok: false, code: ERROR_CODES.ROOM_CLOSED };
 
   // Лимит зрителей.
   if (Object.keys(viewers).length >= room.maxViewers) {
@@ -184,6 +189,7 @@ export function publicRoomInfo(room) {
     expiresAt: room.expiresAt,
     maxViewers: room.maxViewers,
     viewerCount: Object.keys(room.viewers || {}).length,
+    locked: room.locked === true,
   };
 }
 

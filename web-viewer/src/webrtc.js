@@ -1,4 +1,4 @@
-﻿/* WebRTC-приёмник Web Viewer: RTCPeerConnection, входящие дорожки,
+/* WebRTC-приёмник Web Viewer: RTCPeerConnection, входящие дорожки,
    ответ на offer отправителя, ICE-кандидаты, DataChannel и сбор
    статистики через getStats(). Видео и звук идут напрямую (P2P). */
 
@@ -50,6 +50,7 @@ export class ViewerPeer {
     this.iceServers = Array.isArray(opts.iceServers) && opts.iceServers.length
       ? opts.iceServers
       : [...DEFAULT_STUN];
+    this.iceTransportPolicy = opts.iceTransportPolicy === 'relay' ? 'relay' : 'all';
     this.onTrack = opts.onTrack || (() => {});
     this.onState = opts.onState || (() => {});
     this.sendAnswer = opts.sendAnswer || (() => {});
@@ -104,6 +105,7 @@ export class ViewerPeer {
     if (this.pc && this.pc.connectionState !== 'closed' && this.pc.signalingState !== 'closed') return this.pc;
     const pc = new RTCPeerConnection({
       iceServers: this.iceServers,
+      iceTransportPolicy: this.iceTransportPolicy,
       bundlePolicy: 'max-bundle',
       rtcpMuxPolicy: 'require',
     });

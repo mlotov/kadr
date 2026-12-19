@@ -103,8 +103,12 @@ export function buildQualityFailed(profile, reason = 'rejected', label = '') {
 }
 
 /* Режим управления качеством: ведущий сообщает зрителям, фиксированное
-   качество или автоматическое, и разрешено ли зрителю менять профиль. */
-export function buildModeMessage({ mode = 'auto', allowViewerQuality = true, allowViewerMic = false, profile = null } = {}) {
+   качество или автоматическое, разрешено ли зрителю менять профиль и
+   каковы возможности источника (максимальные разрешение и FPS). */
+export function buildModeMessage({
+  mode = 'auto', allowViewerQuality = true, allowViewerMic = false, profile = null,
+  sourceMaxHeight = 0, sourceMaxFps = 0,
+} = {}) {
   const msg = {
     type: CONTROL_TYPES.MODE,
     mode: mode === 'fixed' ? 'fixed' : 'auto',
@@ -118,6 +122,10 @@ export function buildModeMessage({ mode = 'auto', allowViewerQuality = true, all
     msg.bitrate = p.bitrate;
     msg.contentHint = p.contentHint;
   }
+  const srcH = Number(sourceMaxHeight);
+  if (Number.isFinite(srcH) && srcH > 0) msg.sourceMaxHeight = Math.round(srcH);
+  const srcF = Number(sourceMaxFps);
+  if (Number.isFinite(srcF) && srcF > 0) msg.sourceMaxFps = Math.round(srcF);
   return msg;
 }
 
@@ -177,6 +185,10 @@ export function parseControlMessage(data) {
       };
       const profile = profileOf(msg);
       if (profile) out.profile = profile;
+      const srcH = Number(msg.sourceMaxHeight);
+      if (Number.isFinite(srcH) && srcH > 0) out.sourceMaxHeight = Math.round(srcH);
+      const srcF = Number(msg.sourceMaxFps);
+      if (Number.isFinite(srcF) && srcF > 0) out.sourceMaxFps = Math.round(srcF);
       return out;
     }
     case CONTROL_TYPES.STREAM_ENDED:

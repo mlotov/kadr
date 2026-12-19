@@ -1,4 +1,4 @@
-﻿/* Точка входа Web Viewer: разбор ссылки-приглашения, подключение к
+/* Точка входа Web Viewer: разбор ссылки-приглашения, подключение к
    сигнализации, приём потока WebRTC, адаптация качества, мобильный UI. */
 
 import { CONFIG } from './config.js';
@@ -25,6 +25,7 @@ let hostMode = 'auto';
 let viewerQualityAllowed = true;
 let hostProfile = null;
 let iceServers = [...DEFAULT_STUN];
+let relayOnly = false;
 let room = null;
 let sessionActive = false;
 let started = false;
@@ -107,6 +108,8 @@ function init() {
     return;
   }
 
+  // Диагностический режим: только через TURN (если он настроен на сервере).
+  try { relayOnly = new URLSearchParams(location.search).get('relay') === '1'; } catch { relayOnly = false; }
   const parsed = parseInviteLocation(location);
   if (!parsed || !isValidRoomId(parsed.roomId)) {
     fatal('Ссылка не подходит', 'Проверьте, что ссылка-приглашение скопирована целиком: в ней должен быть короткий код комнаты после /j/.', { kind: 'error' });
@@ -295,6 +298,7 @@ function ensurePeer() {
   if (peer && !peer.closed) return peer;
   peer = new ViewerPeer({
     iceServers,
+    iceTransportPolicy: relayOnly ? 'relay' : 'all',
     onTrack: (track) => {
       if (!started) ui.setPlaceholder('Видео получено. Нажмите «Начать просмотр».', true);
       else if (track.kind === 'video') ui.setPlaceholder('', false);
@@ -357,6 +361,11 @@ function handleControl(msg) {
       hostMode = msg.mode === 'fixed' ? 'fixed' : 'auto';
       viewerQualityAllowed = msg.allowViewerQuality !== false;
       if (msg.profile) hostProfile = msg.profile;
+      // Возможности источника: выше них автоматика не поднимается.
+      quality.setSourceLimits({
+        maxHeight: msg.sourceMaxHeight || (msg.profile ? msg.profile.height : 0),
+        maxFps: msg.sourceMaxFps || (msg.profile ? msg.profile.fps : 0),
+      });
       // Микрофон зрителя разрешён только если ведущий явно включил его.
       if (peer && typeof peer.setMicAllowed === 'function') peer.setMicAllowed(!!msg.allowViewerMic);
       if (hostMode === 'fixed') {
@@ -681,6 +690,15 @@ function bindUi() {
       ui.toast(`Запрошено ${quality.current.label}, ${fps} к/с`);
     });
   }
+  if (ui.el.btnAutoQuality) {
+    ui.el.btnAutoQuality.addEventListener('click', () => {
+      if (hostMode === 'fixed') { ui.toast('Ведущий зафиксировал качество'); return; }
+      quality.enableAuto();
+      if (peer) peer.sendQuality(quality.current);
+      syncQualityPicker();
+      ui.toast('Качество снова подбирается автоматически');
+    });
+  }
   ui.el.volume.addEventListener('input', () => {
     player.setVolume(Number(ui.el.volume.value));
   });
@@ -714,6 +732,8 @@ function bindUi() {
     }
     handleVisibleReturn();
   });
+  // pagehide/pageshow: вкладка выгружается/возвращается из bfcache.
+  window.addEventListener('pagehide', () => { stopStats(); });
   window.addEventListener('pageshow', (ev) => { if (ev.persisted) handleVisibleReturn(); });
   window.addEventListener('online', () => {
     if (sessionActive && signaling && !signaling.authed) signaling.reconnectNow();
@@ -723,6 +743,8 @@ function bindUi() {
   });
 }
 
+let visibleReturnTimer = 0;
+
 async function handleVisibleReturn() {
   if (!sessionActive) return;
   // После сворачивания браузер мог приостановить видео и/или соединение.
@@ -731,9 +753,24 @@ async function handleVisibleReturn() {
   if (st === 'connected') {
     ui.setStatus('Подключено', 'ok');
     startStats();
-  } else if (st === 'failed' || st === 'disconnected' || st === 'closed') {
+  } else if (st === 'failed' || st === 'closed') {
     if (signaling && signaling.state === 'open') scheduleFreshConnection(800);
     else if (signaling) signaling.reconnectNow();
+  } else if (st === 'disconnected') {
+    // Не пересоздаём соединение сразу: после возврата из фона оно часто
+    // восстанавливается само. Даём ему шанс и проверяем через пару секунд.
+    if (!visibleReturnTimer) {
+      visibleReturnTimer = setTimeout(() => {
+        visibleReturnTimer = 0;
+        if (!sessionActive) return;
+        const cur = peer ? peer.state() : 'closed';
+        if (cur === 'connected') { ui.setStatus('Подключено', 'ok'); startStats(); return; }
+        if (cur === 'disconnected' || cur === 'failed' || cur === 'closed') {
+          if (signaling && signaling.state === 'open') scheduleFreshConnection(800);
+          else if (signaling) signaling.reconnectNow();
+        }
+      }, 2500);
+    }
   } else if (signaling && signaling.state !== 'open' && signaling.state !== 'reconnecting' && signaling.state !== 'fatal') {
     signaling.reconnectNow();
   } else {

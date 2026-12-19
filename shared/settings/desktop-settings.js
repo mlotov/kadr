@@ -61,7 +61,7 @@ export function serializeSettings(settings) {
     fpsCap: settings.fpsCap,
     qualityMode: settings.qualityMode === 'fixed' ? 'fixed' : 'auto',
     allowViewerQuality: settings.allowViewerQuality !== false,
-    contentHint: settings.contentHint === 'motion' ? 'motion' : 'detail',
+    contentHint: CONTENT_HINTS.includes(settings.contentHint) ? settings.contentHint : 'detail',
     maxBitrate: Number(settings.maxBitrate) || 0,
     maxViewers: settings.maxViewers,
     micEnabled: !!settings.micEnabled,

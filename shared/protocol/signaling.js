@@ -117,7 +117,10 @@ export function parseClientMessage(raw) {
         if (!Number.isFinite(n)) return fail(ERROR_CODES.BAD_REQUEST);
         out.maxViewers = Math.max(1, Math.min(LIMITS.hardMaxViewers, Math.floor(n)));
       }
-      if (out.name === undefined && out.maxViewers === undefined) return fail(ERROR_CODES.BAD_REQUEST);
+      if (typeof data.locked === 'boolean') out.locked = data.locked;
+      if (out.name === undefined && out.maxViewers === undefined && out.locked === undefined) {
+        return fail(ERROR_CODES.BAD_REQUEST);
+      }
       return { ok: true, msg: out };
     }
     case 'end':
@@ -141,6 +144,7 @@ function cleanRoomInfo(r) {
     expiresAt: Number(r.expiresAt) || 0,
     maxViewers: Math.max(1, Math.min(LIMITS.hardMaxViewers, Number(r.maxViewers) || LIMITS.defaultMaxViewers)),
     viewerCount: Math.max(0, Number(r.viewerCount) || 0),
+    locked: r.locked === true,
   };
 }
 
@@ -179,6 +183,24 @@ export function parseServerMessage(raw) {
           .filter((v) => isPlainObject(v) && isValidViewerId(v.id))
           .slice(0, LIMITS.hardMaxViewers)
           .map((v) => ({ id: v.id, name: cleanName(v.name), connected: !!v.connected }));
+      }
+      // ICE-серверы (STUN + необязательный TURN) для обеих ролей.
+      if (Array.isArray(data.iceServers)) {
+        msg.iceServers = data.iceServers
+          .filter((x) => isPlainObject(x) && (typeof x.urls === 'string' || Array.isArray(x.urls)))
+          .slice(0, 8)
+          .map((x) => {
+            const urls = Array.isArray(x.urls)
+              ? x.urls.filter((u) => typeof u === 'string' && /^(stun|stuns|turn|turns):/i.test(u)).slice(0, 8)
+              : (/^(stun|stuns|turn|turns):/i.test(x.urls) ? x.urls : '');
+            if (!urls || (Array.isArray(urls) && urls.length === 0)) return null;
+            return {
+              urls,
+              ...(typeof x.username === 'string' ? { username: x.username } : {}),
+              ...(typeof x.credential === 'string' ? { credential: x.credential } : {}),
+            };
+          })
+          .filter(Boolean);
       }
       return msg;
     }
@@ -279,10 +301,11 @@ export function buildLeave() {
 }
 
 /* Изменение названия комнаты и лимита зрителей на ходу (только хост). */
-export function buildRoomSettings({ name, maxViewers } = {}) {
+export function buildRoomSettings({ name, maxViewers, locked } = {}) {
   const msg = { v: PROTOCOL_VERSION, type: 'room-settings' };
   if (typeof name === 'string') msg.name = name;
   if (maxViewers !== undefined && Number.isFinite(Number(maxViewers))) msg.maxViewers = Number(maxViewers);
+  if (typeof locked === 'boolean') msg.locked = locked;
   return msg;
 }
 

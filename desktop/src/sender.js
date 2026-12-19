@@ -1,4 +1,4 @@
-﻿/* Отправитель (хост) Screen Share Desktop.
+/* Отправитель (хост) Screen Share Desktop.
    Одна комната, один захваченный поток и отдельное RTCPeerConnection на
    каждого зрителя (чистый P2P: видео и звук идут напрямую, сервер
    сигнализации передаёт только SDP/ICE и управляющие сообщения).
@@ -9,7 +9,7 @@ import {
   DEFAULT_STUN, LIMITS, PROTOCOL_VERSION,
   labelForHeight, ERROR_MESSAGES,
   VOICE_BITRATE, SCREEN_AUDIO_MAX_BITRATE,
-  RESOLUTIONS, FPS_OPTIONS, bitrateFor, normalizeProfile, resolutionLabel,
+  RESOLUTIONS, FPS_OPTIONS, bitrateFor, normalizeProfile, resolutionLabel, CONTENT_HINTS,
   MIN_BITRATE, MAX_BITRATE,
 } from '../shared/constants/index.js';
 import {
@@ -27,6 +27,8 @@ import {
 } from '../shared/webrtc/ice.js';
 import { validateSettings } from './settings.js';
 import { acquireDisplay, acquireMic, setContentHint, readMicProcessing, micProcessingMatches } from './capture.js';
+import { computeOutboundBudget, scaleBitrates } from '../shared/webrtc/outbound-budget.js';
+import { degradationFor } from '../shared/webrtc/mic-processing.js';
 import {
   pcState, preferH264, preferOpus, setSenderParams, tuneAudioSender, stopStream, explainCaptureError,
 } from './rtc-utils.js';
@@ -108,8 +110,13 @@ export class HostSession {
     this.maxBitrate = 0;
     this.viewerMicEnabled = false;
     this.micProcessing = { noiseSuppression: true, echoCancellation: true, autoGainControl: true };
+    this.micActual = null;
+    this.micNote = '';
     this.availableOutgoingBps = null;
+    this.iceServers = DEFAULT_STUN.map((x) => ({ urls: x.urls }));
+    this.relayOnly = false;
     this.budgetNote = '';
+    this.budgetState = 'unknown';
 
     this.captureStream = null;
     this.videoTrack = null;
@@ -162,7 +169,7 @@ export class HostSession {
     this.fpsCap = FPS_OPTIONS.includes(settings.fpsCap) ? settings.fpsCap : 30;
     this.qualityMode = settings.qualityMode === 'fixed' ? 'fixed' : 'auto';
     this.allowViewerQuality = settings.allowViewerQuality !== false;
-    this.contentHint = settings.contentHint === 'motion' ? 'motion' : 'detail';
+    this.contentHint = CONTENT_HINTS.includes(settings.contentHint) ? settings.contentHint : 'detail';
     this.maxBitrate = Number.isFinite(Number(settings.maxBitrate)) ? Math.max(0, Number(settings.maxBitrate)) : 0;
     this.viewerMicEnabled = settings.viewerMicEnabled === true;
     this.micProcessing = {
@@ -219,7 +226,9 @@ export class HostSession {
       if (mic.stream) {
         this.micStream = mic.stream;
         this.micTrack = mic.stream.getAudioTracks()[0];
+        this.micActual = readMicProcessing(this.micTrack);
         micNote = 'Микрофон: ' + (this.micTrack.label || 'включён');
+        if (mic.note) { micNote += ' ' + mic.note; this.micNote = mic.note; }
       } else {
         micNote = mic.error
           ? 'Микрофон недоступен: ' + (mic.error.name === 'NotAllowedError' ? 'доступ запрещён' : (mic.error.message || mic.error.name)) + '.'
@@ -338,17 +347,50 @@ export class HostSession {
     return true;
   }
 
-  /* Частота кадров ведущего: независима от разрешения. */
-  setFpsCap(fps) {
+  /* Частота кадров ведущего: независима от разрешения.
+     Применяем к захвату и ПРОВЕРЯЕМ фактический результат через
+     track.getSettings(). Если браузер не дал выбранный предел — честно
+     сообщаем и запоминаем фактическое значение. */
+  async setFpsCap(fps) {
     const f = FPS_OPTIONS.includes(Number(fps)) ? Number(fps) : this.fpsCap;
     this.fpsCap = f;
-    if (!this.active) return true;
+    if (!this.active) { this.emit('state'); return { ok: true, fps: f }; }
+    let actual = f;
+    let applied = true;
     if (this.videoTrack) {
-      try { this.videoTrack.applyConstraints({ frameRate: { ideal: f, max: f } }).catch(() => {}); } catch { /* необязательно */ }
+      try {
+        await this.videoTrack.applyConstraints({ frameRate: { ideal: f, max: f } });
+        const s = typeof this.videoTrack.getSettings === 'function' ? this.videoTrack.getSettings() : {};
+        const got = Number(s.frameRate);
+        if (Number.isFinite(got) && got > 0) {
+          actual = Math.round(got);
+          applied = actual >= f - 1;
+        } else {
+          // Браузер не сообщил фактический FPS — не считаем это подтверждением.
+          applied = false;
+          actual = 0;
+        }
+      } catch {
+        applied = false;
+        actual = 0;
+      }
     }
+    if (!applied) {
+      const note = actual > 0
+        ? `Захват отдаёт ${actual} к/с вместо ${f} к/с — браузер ограничил частоту.`
+        : `Не удалось применить предел ${f} к/с к захвату.`;
+      this.fpsNote = note;
+      this.lastError = note;
+      this.emit('toast', { text: note, kind: 'error' });
+    } else {
+      this.fpsNote = '';
+    }
+    if (this.captureInfo) this.captureInfo.fps = actual || this.baseFps;
+    this.baseFps = actual || this.baseFps;
     this.applyHostProfileToPeers();
+    this.broadcastMode();
     this.emit('state');
-    return true;
+    return { ok: applied, fps: actual || f, requested: f };
   }
 
   setQualityMode(mode) {
@@ -369,7 +411,7 @@ export class HostSession {
   }
 
   setContentHint(hint) {
-    this.contentHint = hint === 'motion' ? 'motion' : 'detail';
+    this.contentHint = CONTENT_HINTS.includes(hint) ? hint : 'detail';
     if (this.videoTrack) setContentHint(this.videoTrack, this.contentHint);
     if (this.active) this.applyHostProfileToPeers();
     this.emit('state');
@@ -401,12 +443,21 @@ export class HostSession {
     }
   }
 
+  /* Возможности источника: что физически отдаёт экран и захват. */
+  sourceLimits() {
+    return {
+      sourceMaxHeight: Math.max(2, Math.round(this.baseHeight || 1080)),
+      sourceMaxFps: FPS_OPTIONS.includes(this.fpsCap) ? this.fpsCap : 30,
+    };
+  }
+
   broadcastMode() {
     const msg = buildModeMessage({
       mode: this.qualityMode,
       allowViewerQuality: this.allowViewerQuality,
       allowViewerMic: this.viewerMicEnabled,
       profile: this.hostProfile(),
+      ...this.sourceLimits(),
     });
     for (const entry of this.peers.values()) {
       if (!entry.closed) this.sendControl(entry, msg);
@@ -429,6 +480,16 @@ export class HostSession {
     if (this.active) this.sendSignal(buildRoomSettings({ maxViewers: m }));
     this.emit('state');
     return m;
+  }
+
+  /* Закрыть комнату для новых зрителей (или снова открыть). Уже
+     подключённые продолжают смотреть. */
+  setRoomLocked(locked) {
+    const want = !!locked;
+    if (this.room) this.room.locked = want;
+    if (this.active) this.sendSignal(buildRoomSettings({ locked: want }));
+    this.emit('state');
+    return want;
   }
 
   /* Сменить экран/окно во время трансляции: новый поток сразу встаёт
@@ -590,11 +651,18 @@ export class HostSession {
     };
     // 1. Пробуем применить к текущей дорожке без пересоздания.
     let applied = false;
+    let match = { ok: false, unknown: [], mismatched: [] };
     try {
       await this.micTrack.applyConstraints(want);
-      applied = micProcessingMatches(readMicProcessing(this.micTrack), want);
+      match = micProcessingMatches(readMicProcessing(this.micTrack), want);
+      applied = match.ok;
     } catch { applied = false; }
-    if (applied) { this.emit('state'); return { ok: true, recreated: false }; }
+    if (applied) {
+      this.micActual = readMicProcessing(this.micTrack);
+      this.micNote = '';
+      this.emit('state');
+      return { ok: true, recreated: false };
+    }
     // 2. Пересоздаём поток и подменяем дорожку.
     const settings = this.getSettings() || {};
     const mic = await acquireMic(settings.micDeviceId, next);
@@ -609,8 +677,12 @@ export class HostSession {
       try { await entry.micSender.replaceTrack(track); tuneAudioSender(entry.micSender, VOICE_BITRATE); } catch { /* попробуем дальше */ }
     }
     if (old && old !== mic.stream) stopStream(old);
+    this.micActual = readMicProcessing(track);
+    const actualMatch = micProcessingMatches(this.micActual, want);
+    this.micNote = mic.note || (actualMatch.ok ? '' : 'Браузер не подтвердил запрошенные настройки обработки микрофона.');
+    if (this.micNote) this.emit('toast', { text: this.micNote, kind: 'info' });
     this.emit('state');
-    return { ok: true, recreated: true };
+    return { ok: actualMatch.ok, recreated: true, note: this.micNote };
   }
 
   /* Включить или выключить звук микрофонов зрителей у отправителя.
@@ -625,7 +697,8 @@ export class HostSession {
       }
       // Отправляем зрителю разрешение на микрофон.
       this.sendControl(entry, buildModeMessage({
-        mode: this.qualityMode, allowViewerQuality: this.allowViewerQuality, allowViewerMic: this.viewerMicEnabled, profile: this.hostProfile(),
+        mode: this.qualityMode, allowViewerQuality: this.allowViewerQuality, allowViewerMic: this.viewerMicEnabled,
+        profile: this.hostProfile(), ...this.sourceLimits(),
       }));
     }
     this.emit('state');
@@ -671,6 +744,7 @@ export class HostSession {
         state: e ? e.state : 'ожидает',
         stateLabel: peerStateLabel(e ? e.state : 'waiting'),
         qualityLabel: e && e.qualityLabel ? e.qualityLabel : '',
+        qualityState: e && e.qualityState ? e.qualityState : '',
         appliedProfile: e && e.appliedProfile ? e.appliedProfile : null,
         limitReason: e && e.limitReason ? e.limitReason : '',
         stats: e && e.lastStats ? e.lastStats : null,
@@ -712,6 +786,8 @@ export class HostSession {
       lossPct: s ? s.lossPct : null,
       qualityLimitationReason: s && s.qualityLimitationReason ? s.qualityLimitationReason : '',
       budgetNote: this.budgetNote || '',
+      budgetState: this.budgetState || 'unknown',
+      totalOutgoingMbps: peers.reduce((sum, e) => sum + (e.lastStats && Number.isFinite(e.lastStats.bitrateMbps) ? e.lastStats.bitrateMbps : 0), 0),
       qualityMode: this.qualityMode,
       path: s && s.path ? s.path : '',
       localType: s ? s.localType : '',
@@ -829,6 +905,9 @@ export class HostSession {
         this.reconnectAttempt = 0;
         this.signalState = 'open';
         this.lastError = '';
+        if (Array.isArray(msg.iceServers) && msg.iceServers.length) {
+          this.iceServers = msg.iceServers;
+        }
         if (this.room) {
           this.room.maxViewers = msg.room.maxViewers || this.room.maxViewers;
           this.room.expiresAt = msg.room.expiresAt || this.room.expiresAt;
@@ -960,7 +1039,8 @@ export class HostSession {
     let pc;
     try {
       pc = new RTCPeerConnection({
-        iceServers: DEFAULT_STUN.map((x) => ({ urls: x.urls })),
+        iceServers: this.iceServers,
+      iceTransportPolicy: this.relayOnly ? 'relay' : 'all',
         bundlePolicy: 'max-bundle',
         rtcpMuxPolicy: 'require',
       });
@@ -976,6 +1056,7 @@ export class HostSession {
       requestedProfile: null, lockedProfile: null, qualityChosen: false,
       qualityBusy: false, qualityPending: null, pendingNotifyQuality: null,
       appliedProfile: null, appliedAt: 0, measuredOk: false, limitReason: '',
+      qualityState: 'requested', qualityGoodStreak: 0, qualityBadStreak: 0,
       lastStats: null, prevStats: null, lastError: '',
       iceRestarts: 0, restartAttempts: 0, iceTimer: 0, disconnectTimer: 0, offerTimer: 0,
       videoSender: null, micSender: null, screenAudioSender: null,
@@ -1004,6 +1085,7 @@ export class HostSession {
         allowViewerQuality: this.allowViewerQuality,
         allowViewerMic: this.viewerMicEnabled,
         profile: this.hostProfile(),
+        ...this.sourceLimits(),
       }));
       if (entry.pendingNotifyQuality !== null) {
         const p = entry.pendingNotifyQuality;
@@ -1352,7 +1434,9 @@ export class HostSession {
     let bitrate = profile.bitrate;
     if (this.maxBitrate > 0) bitrate = Math.min(bitrate, this.maxBitrate);
     const budget = this.videoBudgetFor(entry);
-    if (budget && budget < bitrate) bitrate = Math.max(MIN_BITRATE, Math.round(budget));
+    if (budget.state !== 'unknown' && budget.perViewer != null && budget.perViewer < bitrate) {
+      bitrate = Math.max(MIN_BITRATE, Math.round(budget.perViewer));
+    }
 
     const fail = (reason) => {
       entry.lastError = 'Не удалось применить качество ' + label + ': ' + (QUALITY_FAIL_TEXT[reason] || reason);
@@ -1368,7 +1452,7 @@ export class HostSession {
         bitrate,
         fps: effFps,
         scale,
-        degradation: this.contentHint === 'motion' ? 'maintain-framerate' : 'maintain-resolution',
+        degradation: degradationFor(this.contentHint),
       });
     } catch {
       fail('rejected');
@@ -1389,6 +1473,9 @@ export class HostSession {
     entry.appliedProfile = { height: effHeight, fps: effFps, bitrate, contentHint: profile.contentHint };
     entry.appliedAt = Date.now();
     entry.measuredOk = false;
+    entry.qualityState = 'accepted';
+    entry.qualityGoodStreak = 0;
+    entry.qualityBadStreak = 0;
     entry.limitReason = '';
     entry.lastError = '';
     if (notify) {
@@ -1400,71 +1487,120 @@ export class HostSession {
   }
 
   /* Проверка фактического качества по статистике кодировщика.
-     Вызывается из pollStats после сбора статистики. */
+
+     Состояния (entry.qualityState):
+       'requested'   — профиль запрошен;
+       'accepted'    — параметры кодировщика приняты браузером;
+       'confirmed'   — фактическое качество подтверждено статистикой;
+       'limited-hw'  — ограничено оборудованием (CPU/кодировщик);
+       'limited-net' — ограничено сетью;
+       'unknown'     — результат неизвестен (нет статистики).
+
+     Измеряем за несколько интервалов подряд, чтобы кратковременная
+     просадка не превращалась в ложный вердикт. */
   verifyPeerQuality(entry) {
-    if (!entry || entry.closed || !entry.appliedProfile || entry.measuredOk) return;
+    if (!entry || entry.closed || !entry.appliedProfile) return;
+    if (entry.qualityState === 'confirmed' || entry.qualityState === 'limited-hw' || entry.qualityState === 'limited-net') return;
     const s = entry.lastStats;
     if (!s || !s.width) return;
     if (Date.now() - entry.appliedAt < 2200) return; // даём кодировщику устояться
+
     const target = entry.appliedProfile;
     const hOk = s.height <= target.height + 2 && s.height >= Math.max(2, target.height - 2);
-    // Если статистика FPS недоступна — не считаем её ни хорошей, ни плохой.
     const fpsKnown = Number.isFinite(s.fps) && s.fps > 0;
-    const fpsOk = !fpsKnown || s.fps >= target.fps * 0.6;
+    // Без данных о FPS качество НЕ считаем достигнутым.
+    const fpsOk = fpsKnown && s.fps >= target.fps * 0.85;
+
     if (hOk && fpsOk) {
-      entry.measuredOk = true;
-      this.sendControl(entry, buildQualityApplied(target, {
-        stage: 'measured',
-        label: resolutionLabel(target.height),
-        actual: { width: s.width, height: s.height, fps: s.fps, bitrate: s.bitrateMbps * 1e6 },
-      }));
+      entry.qualityGoodStreak = (entry.qualityGoodStreak || 0) + 1;
+      entry.qualityBadStreak = 0;
+      if (entry.qualityGoodStreak >= 2) {
+        entry.qualityState = 'confirmed';
+        entry.measuredOk = true;
+        entry.limitReason = '';
+        entry.lastError = '';
+        this.sendControl(entry, buildQualityApplied(target, {
+          stage: 'measured',
+          label: resolutionLabel(target.height),
+          actual: { width: s.width, height: s.height, fps: s.fps, bitrate: s.bitrateMbps * 1e6 },
+        }));
+        this.emit('state');
+      }
       return;
     }
-    // Не достигли: сообщаем причину, но не считаем профиль применённым.
-    const reason = !hOk ? 'resolution' : 'fps';
+
+    entry.qualityBadStreak = (entry.qualityBadStreak || 0) + 1;
+    entry.qualityGoodStreak = 0;
+    if (entry.qualityBadStreak < 3) return; // ждём несколько интервалов
+
+    // Причина: оборудование или сеть.
+    const lim = s.qualityLimitationReason || '';
+    const netLimited = lim === 'bandwidth' || (Number.isFinite(s.lossPct) && s.lossPct > 5);
+    const hwLimited = lim === 'cpu' || lim === 'other' || !netLimited;
+    entry.qualityState = netLimited ? 'limited-net' : (hwLimited ? 'limited-hw' : 'unknown');
+    entry.measuredOk = true;
+    const reason = !hOk ? 'resolution' : (netLimited ? 'bitrate' : 'fps');
     entry.limitReason = reason;
     entry.lastError = 'Качество ' + resolutionLabel(target.height) + ' не достигнуто: ' + (QUALITY_FAIL_TEXT[reason] || reason);
     this.sendControl(entry, buildQualityFailed(target, reason, resolutionLabel(target.height)));
-    entry.measuredOk = true; // не спамим повторно
     this.emit('state');
   }
 
-  /* Бюджет исходящей скорости на видео для одного зрителя с учётом
-     суммарной нагрузки всех соединений. Возвращает null, если оценка
-     недоступна (тогда ограничений не вводим). */
+  /* Бюджет исходящей скорости.
+
+     Возвращает объект с явным состоянием:
+       { state: 'unknown' }      — оценка недоступна (ограничений не вводим);
+       { state: 'sufficient', perViewer, total } — хватает;
+       { state: 'insufficient', perViewer, total } — не хватает, есть сколько;
+       { state: 'zero', perViewer: 0, total: 0 } — доступного бюджета нет.
+
+     availableOutgoingBitrate одного PeerConnection — это оценка WebRTC для
+     конкретного соединения, а не точная пропускная способность интерфейса.
+     Поэтому берём минимум по соединениям и дополняем фактической
+     исходящей статистикой. */
   videoBudgetFor(entry) {
-    if (!this.availableOutgoingBps) return null;
+    void entry;
     const peers = [...this.peers.values()].filter((e) => !e.closed && e.state === 'connected');
-    const count = Math.max(1, peers.length);
-    // Оставляем запас на аудио, служебный трафик и повторные передачи.
-    const reserve = count * (VOICE_BITRATE + SCREEN_AUDIO_MAX_BITRATE) + 200_000;
-    const usable = Math.max(0, this.availableOutgoingBps * 0.85 - reserve);
-    if (usable <= 0) return null;
-    return Math.floor(usable / count);
+    return computeOutboundBudget(peers.map((e) => ({
+      availableOutgoingBitrate: e.lastStats ? e.lastStats.availableOutgoingBitrate : null,
+      bitrateMbps: e.lastStats ? e.lastStats.bitrateMbps : 0,
+      appliedBitrate: e.appliedProfile ? e.appliedProfile.bitrate : 0,
+    })), {
+      voiceBitrate: VOICE_BITRATE,
+      screenAudioBitrate: SCREEN_AUDIO_MAX_BITRATE,
+    });
   }
 
   /* Пересчёт бюджета по статистике: если суммарные запросы зрителей
      превышают исходящую скорость — в авторежиме снижаем битрейт, в
-     фиксированном предупреждаем ведущего. */
+     фиксированном предупреждаем ведущего. Предупреждение НЕ очищается,
+     пока скорость действительно недостаточна. */
   rebalanceBudget() {
     const peers = [...this.peers.values()].filter((e) => !e.closed && e.state === 'connected' && e.appliedProfile);
-    if (peers.length === 0) return;
-    const budget = this.videoBudgetFor(peers[0]);
-    if (!budget) { this.budgetNote = ''; return; }
-    const total = peers.reduce((sum, e) => sum + (e.appliedProfile.bitrate || 0), 0);
-    const cap = budget * peers.length;
-    if (total <= cap) { this.budgetNote = ''; return; }
+    if (peers.length === 0) { this.budgetNote = ''; this.budgetState = 'unknown'; return; }
+    const b = this.videoBudgetFor(peers[0]);
+    this.budgetState = b.state;
+    if (b.state === 'unknown') { this.budgetNote = ''; return; }
+    if (b.state === 'sufficient') { this.budgetNote = ''; return; }
+    if (b.state === 'zero') {
+      this.budgetNote = 'Нет доступной исходящей скорости для видео (' + peers.length + ' зрителей).';
+      return;
+    }
+    // insufficient
     if (this.qualityMode === 'fixed') {
       this.budgetNote = 'Выбранное качество превышает исходящую скорость для ' + peers.length + ' зрителей.';
       return;
     }
     this.budgetNote = 'Битрейт снижен под исходящую скорость (' + peers.length + ' зрителей).';
-    for (const entry of peers) {
-      const scaled = Math.max(MIN_BITRATE, Math.round((entry.appliedProfile.bitrate || 0) * (cap / total)));
-      if (scaled < (entry.appliedProfile.bitrate || 0) * 0.95) {
-        this.applyPeerQuality(entry, { ...entry.appliedProfile, bitrate: scaled }, { notify: false });
+    const profiles = peers.map((e) => ({ ...e.appliedProfile }));
+    const scaled = scaleBitrates(profiles, b.total, MIN_BITRATE);
+    peers.forEach((entry, i) => {
+      const before = entry.appliedProfile.bitrate || 0;
+      const after = scaled[i].bitrate;
+      if (after < before * 0.95) {
+        this.applyPeerQuality(entry, { ...entry.appliedProfile, bitrate: after }, { notify: false });
       }
-    }
+    });
   }
 
   /* ------------------------- Статистика (getStats) ------------------------- */

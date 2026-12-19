@@ -48,6 +48,7 @@ export class ViewerUI {
       pickResolution: $('pickResolution'),
       pickFps: $('pickFps'),
       btnApplyQuality: $('btnApplyQuality'),
+      btnAutoQuality: $('btnAutoQuality'),
       controls: $('controls'),
       btnMute: $('btnMute'),
       btnMic: $('btnMic'),

@@ -36,18 +36,44 @@ function clientIp(request) {
     'unknown';
 }
 
+/* Локальный резервный ограничитель на случай недоступности Control DO.
+   Не полагаемся только на счётчики в памяти: при сбое защиты не даём
+   бесконтрольно создавать комнаты. */
+const localRate = new Map();
+
+function localRateHit(key, { limit, windowMs, lockMs }, now) {
+  const e = localRate.get(key) || { windowStart: now, count: 0, lockedUntil: 0 };
+  if (e.lockedUntil > now) return { allowed: false, retryAfterSeconds: Math.ceil((e.lockedUntil - now) / 1000) };
+  if (now - e.windowStart > windowMs) { e.windowStart = now; e.count = 0; }
+  e.count++;
+  if (e.count > limit) {
+    e.lockedUntil = now + lockMs;
+    e.count = 0;
+    e.windowStart = now;
+    localRate.set(key, e);
+    return { allowed: false, retryAfterSeconds: Math.ceil(lockMs / 1000) };
+  }
+  localRate.set(key, e);
+  if (localRate.size > 1000) {
+    for (const [k, v] of localRate) { if (v.lockedUntil <= now && now - v.windowStart > windowMs * 2) localRate.delete(k); }
+  }
+  return { allowed: true };
+}
+
 async function rateHit(env, key, { limit, windowMs, lockMs }) {
+  const now = Date.now();
   try {
     const stub = env.CONTROL.get(env.CONTROL.idFromName('rate:' + key));
     const res = await stub.fetch('https://control/rate-hit', {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ limit, windowMs, lockMs, now: Date.now() }),
+      body: JSON.stringify({ limit, windowMs, lockMs, now }),
     });
-    if (!res.ok) return { allowed: true };
+    if (!res.ok) return localRateHit(key, { limit, windowMs, lockMs }, now);
     return await res.json();
   } catch {
-    return { allowed: true };
+    // Control DO недоступен: ограничиваем локально, а не пропускаем всё.
+    return localRateHit(key, { limit, windowMs, lockMs }, now);
   }
 }
 

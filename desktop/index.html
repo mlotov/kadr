@@ -101,8 +101,9 @@
           <label class="field">
             <span>Тип контента</span>
             <select id="contentHint">
-              <option value="detail">Рабочий стол / текст</option>
-              <option value="motion">Игры / динамичное изображение</option>
+              <option value="detail">Чёткость — документы и текст</option>
+              <option value="balanced">Сбалансированный — универсальный</option>
+              <option value="motion">Движение — видео и игры</option>
             </select>
           </label>
           <label class="field">
@@ -214,10 +215,12 @@
               </div>
               <div class="btn-row">
                 <button id="btnRotateInvite" class="btn ghost" type="button">↻ Обновить приглашение</button>
+                <button id="btnLockRoom" class="btn ghost" type="button">Закрыть для новых зрителей</button>
               </div>
               <p class="hint">
                 Секрет приглашения — после <code>#</code>. Он не уходит на сервер в открытом виде.
                 Обновление приглашения делает старые ссылки и QR-коды недействительными.
+                «Закрыть для новых зрителей» не пускает новых, но уже подключённые продолжают смотреть.
               </p>
             </div>
           </div>
@@ -253,6 +256,11 @@
           (брандмауэр Windows, строгий файрвол, CGNAT, запрет UDP), P2P не поднимется —
           приложение сообщит об этом, платный TURN-ретранслятор не используется.
         </p>
+        <div class="btn-row">
+          <button id="btnRunDiagnostics" class="btn ghost small" type="button">Диагностика Kadr</button>
+          <button id="btnSaveDiagnostics" class="btn ghost small" type="button" hidden>Сохранить отчёт</button>
+        </div>
+        <pre id="diagReport" class="diag-report" hidden></pre>
       </div>
     </section>
   </main>

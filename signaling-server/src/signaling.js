@@ -53,7 +53,20 @@ export class RoomDurableObject extends DurableObject {
     });
     ctx.blockConcurrencyWhile(async () => {
       this.room = (await ctx.storage.get('room')) || null;
+      // Счётчики неудачных попыток переживают перезапуск Durable Object:
+      // иначе подбор приглашения сбрасывался бы при каждом холодном старте.
+      const saved = await ctx.storage.get('failedJoins');
+      if (saved && Array.isArray(saved.entries)) {
+        this.failedJoins.restore(saved.entries);
+      }
     });
+  }
+
+  /* Сохранить счётчики попыток в хранилище DO. */
+  async persistFailedJoins() {
+    try {
+      await this.ctx.storage.put('failedJoins', { entries: this.failedJoins.serialize(), at: Date.now() });
+    } catch { /* необязательно */ }
   }
 
   /* ------------------------- HTTP внутри DO ------------------------- */
@@ -157,6 +170,7 @@ export class RoomDurableObject extends DurableObject {
       this.sendError(ws, parsed.code);
       if (!att.authed && parsed.code !== ERROR_CODES.TOO_FAST) {
         this.failedJoins.fail(att.ipHash || 'unknown', now);
+        await this.persistFailedJoins();
       }
       return;
     }
@@ -190,6 +204,7 @@ export class RoomDurableObject extends DurableObject {
     if (msg.role === 'host') {
       if (!verifyHostToken(this.room, msg.token)) {
         const res = this.failedJoins.fail('host', now);
+        await this.persistFailedJoins();
         this.sendError(ws, ERROR_CODES.UNAUTHORIZED);
         this.closeSocket(ws, 4003, res.lockedFor ? 'locked' : 'unauthorized');
         return;
@@ -206,6 +221,10 @@ export class RoomDurableObject extends DurableObject {
         role: 'host',
         room: publicRoomInfo(this.room),
         viewers: hostViewerList(this.room),
+        iceServers: buildIceServers({
+          stun: DEFAULT_STUN,
+          ...turnFromEnv(this.env),
+        }),
       });
       return;
     }
@@ -228,11 +247,13 @@ export class RoomDurableObject extends DurableObject {
     });
     if (!admitted.ok) {
       const res = this.failedJoins.fail(att.ipHash || 'unknown', now);
+      await this.persistFailedJoins();
       this.sendError(ws, admitted.code);
       this.closeSocket(ws, 4003, res.lockedFor ? 'locked' : admitted.code);
       return;
     }
     this.failedJoins.clear(att.ipHash || 'unknown');
+    await this.persistFailedJoins();
     const viewer = admitted.viewer;
     att.authed = true; att.role = 'viewer'; att.viewerId = viewer.id;
     ws.serializeAttachment(att);
@@ -254,7 +275,10 @@ export class RoomDurableObject extends DurableObject {
       accessToken: viewer.accessToken,
       accessTokenExpiresAt: viewer.accessTokenExpiresAt,
       room: publicRoomInfo(this.room),
-      iceServers: DEFAULT_STUN,
+      iceServers: buildIceServers({
+        stun: DEFAULT_STUN,
+        ...turnFromEnv(this.env),
+      }),
     });
     const host = await this.findHostSocket();
     if (host) {
@@ -299,6 +323,9 @@ export class RoomDurableObject extends DurableObject {
       }
       if (Number.isFinite(msg.maxViewers)) {
         this.room.maxViewers = Math.max(1, Math.min(this.limits.hardMaxViewers, Math.floor(msg.maxViewers)));
+      }
+      if (typeof msg.locked === 'boolean') {
+        this.room.locked = msg.locked;
       }
       await this.persist();
       const info = publicRoomInfo(this.room);

@@ -46,15 +46,26 @@ export async function listAudioDevices() {
 }
 
 /* Микрофон отправителя (голос). Возвращает поток или null, если доступа
-   нет — трансляция экрана всё равно продолжится. */
+   нет — трансляция экрана всё равно продолжится.
+
+   Важно: если пользователь просил ВЫКЛЮЧИТЬ обработку (шумоподавление и
+   т.п.), мы не откатываемся молча на audio:true — это вернуло бы
+   настройки браузера по умолчанию (обработку включённой). Вместо этого
+   сообщаем, что запрошенные параметры не применены. */
 export async function acquireMic(deviceId, options = {}) {
-  if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) return { stream: null, error: null };
+  if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) return { stream: null, error: null, note: '' };
   const opts = { ...options, deviceId: deviceId || options.deviceId || '' };
+  const wantsOff = opts.noiseSuppression === false || opts.echoCancellation === false || opts.autoGainControl === false;
   const attempts = [];
-  if (opts.deviceId) attempts.push({ audio: buildMicConstraints(opts), video: false });
+  // 1. Точный запрос с нужными параметрами обработки.
   attempts.push({ audio: buildMicConstraints(opts), video: false });
+  // 2. Без привязки к устройству (устройство могло исчезнуть).
+  if (opts.deviceId) attempts.push({ audio: buildMicConstraints({ ...opts, deviceId: '' }), video: false });
+  // 3. Упрощённый запрос с явными флагами обработки.
   attempts.push({ audio: { echoCancellation: opts.echoCancellation !== false, noiseSuppression: opts.noiseSuppression !== false, autoGainControl: opts.autoGainControl !== false }, video: false });
-  attempts.push({ audio: true, video: false });
+  // 4. audio:true — только если пользователь НЕ просил выключать обработку.
+  if (!wantsOff) attempts.push({ audio: true, video: false });
+
   let lastErr = null;
   for (const constraints of attempts) {
     try {
@@ -62,7 +73,20 @@ export async function acquireMic(deviceId, options = {}) {
       const track = stream.getAudioTracks()[0];
       if (!track) { try { stream.getTracks().forEach((t) => t.stop()); } catch { /* уже */ } continue; }
       try { track.contentHint = 'speech'; } catch { /* необязательно */ }
-      return { stream, error: null };
+      const actual = readMicProcessing(track);
+      const match = micProcessingMatches(actual, opts);
+      let note = '';
+      if (!match.ok) {
+        const names = { noiseSuppression: 'шумоподавление', echoCancellation: 'эхоподавление', autoGainControl: 'АРУ' };
+        if (match.mismatched.length) {
+          note = 'Браузер применил другие настройки обработки: ' +
+            match.mismatched.map((k) => `${names[k]} ${actual[k] ? 'вкл' : 'выкл'}`).join(', ') + '.';
+        } else if (match.unknown.length) {
+          note = 'Браузер не подтвердил настройки обработки: ' +
+            match.unknown.map((k) => names[k]).join(', ') + '.';
+        }
+      }
+      return { stream, error: null, note, actual };
     } catch (err) {
       lastErr = err;
       const name = err && err.name ? err.name : '';
@@ -70,7 +94,7 @@ export async function acquireMic(deviceId, options = {}) {
       if (name === 'NotAllowedError' || name === 'SecurityError' || name === 'NotFoundError') break;
     }
   }
-  return { stream: null, error: lastErr };
+  return { stream: null, error: lastErr, note: '' };
 }
 
 /* Захват экрана/окна. source: { kind: 'monitor'|'window'|'', title } —

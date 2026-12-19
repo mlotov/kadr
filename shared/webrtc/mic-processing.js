@@ -50,17 +50,56 @@ export function readMicProcessing(track) {
   return out;
 }
 
+/* Три состояния каждой функции обработки:
+     'on'        — подтверждена включённой;
+     'off'       — подтверждена выключенной;
+     'unknown'   — браузер не сообщил / не поддерживается.
+   Неизвестное НЕ считается подтверждением ни включения, ни выключения. */
+export function micProcessingState(actual, key) {
+  const a = actual || {};
+  const v = a[key];
+  if (v === true) return 'on';
+  if (v === false) return 'off';
+  return 'unknown';
+}
+
+export function micProcessingStates(actual) {
+  return {
+    noiseSuppression: micProcessingState(actual, 'noiseSuppression'),
+    echoCancellation: micProcessingState(actual, 'echoCancellation'),
+    autoGainControl: micProcessingState(actual, 'autoGainControl'),
+  };
+}
+
 /* Совпадают ли фактические настройки дорожки с желаемыми.
-   Неизвестное (null) считаем совпавшим: браузер не сообщил — не спорим. */
+   Неизвестное (null) НЕ считаем совпавшим: браузер не подтвердил —
+   значит, результат не подтверждён. Возвращает { ok, unknown, mismatched }. */
 export function micProcessingMatches(actual, wanted) {
   const a = actual || {};
   const w = wanted || {};
-  const ok = (key) => a[key] === null || a[key] === undefined || a[key] === w[key];
-  return ok('noiseSuppression') && ok('echoCancellation') && ok('autoGainControl');
+  const keys = ['noiseSuppression', 'echoCancellation', 'autoGainControl'];
+  const unknown = [];
+  const mismatched = [];
+  for (const k of keys) {
+    if (w[k] === undefined) continue;
+    const v = a[k];
+    if (v === null || v === undefined) { unknown.push(k); continue; }
+    if (v !== w[k]) mismatched.push(k);
+  }
+  return { ok: mismatched.length === 0 && unknown.length === 0, unknown, mismatched };
+}
+
+/* Применённые значения по дорожке: то, что реально подтвердил браузер. */
+export function micProcessingSummary(actual) {
+  const st = micProcessingStates(actual);
+  const text = (v) => (v === 'on' ? 'вкл' : v === 'off' ? 'выкл' : 'неизвестно');
+  return `шумоподавление: ${text(st.noiseSuppression)}, эхоподавление: ${text(st.echoCancellation)}, АРУ: ${text(st.autoGainControl)}`;
 }
 
 /* Подсказка кодировщику о типе контента. Это именно подсказка: браузер
-   может её проигнорировать — не считаем её гарантией качества. */
+   может её проигнорировать — не считаем её гарантией качества.
+   balanced → detail в contentHint (чёткость текста), но деградация
+   maintain-framerate (см. sender.js). */
 export function setContentHint(track, hint) {
   if (!track) return false;
   const value = hint === 'motion' ? 'motion' : 'detail';
@@ -71,4 +110,11 @@ export function setContentHint(track, hint) {
   } catch {
     return false;
   }
+}
+
+/* Политика деградации для режима контента. */
+export function degradationFor(hint) {
+  if (hint === 'motion') return 'maintain-framerate';
+  if (hint === 'balanced') return 'balanced';
+  return 'maintain-resolution';
 }

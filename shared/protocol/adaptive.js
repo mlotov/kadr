@@ -4,7 +4,13 @@
    Разрешение и частота кадров выбираются независимо. Контроллер держит
    пару { height, fps } и двигает её по «лестнице» вниз или вверх.
 
-   Важное отличие от прежней версии:
+   Потолки качества разделены:
+     sourceMaxHeight / sourceMaxFps — что отдаёт ведущий (его экран и fpsCap);
+     deviceMaxHeight / deviceMaxFps — что тянет устройство зрителя.
+   Фактический потолок — минимум из двух. Это не даёт алгоритму бесконечно
+   просить 1440p у источника, который физически 1080p.
+
+   Важное:
    - FPS сравнивается с выбранной целью (30 или 60), а не с жёстким
      потолком 30;
    - неизвестные показатели (нет статистики) НЕ считаются хорошими:
@@ -52,10 +58,17 @@ export class AdaptiveQualityController {
     void qualities;
     this.onRequest = onRequest || (() => {});
     this.now = now;
+
+    // Возможности устройства зрителя.
     this.deviceMaxHeight = maxHeight;
-    this.maxFps = FPS_OPTIONS.includes(fps) ? fps : 30;
+    this.deviceMaxFps = FPS_OPTIONS.includes(fps) ? fps : 30;
+    // Возможности источника (ведущего). Пока не известны — не ограничиваем
+    // сверх возможностей устройства.
+    this.sourceMaxHeight = 0;
+    this.sourceMaxFps = 0;
+
     this.height = this._clampHeight(maxHeight);
-    this.fps = this.maxFps;
+    this.fps = this.deviceMaxFps;
     this.manual = false;
     this.locked = false;
     this.badStreak = 0;
@@ -73,6 +86,21 @@ export class AdaptiveQualityController {
     return RESOLUTIONS[0].height;
   }
 
+  /* Фактический потолок: минимум из возможностей источника и устройства. */
+  get maxHeight() {
+    const src = this.sourceMaxHeight > 0 ? this.sourceMaxHeight : Infinity;
+    return Math.min(this.deviceMaxHeight, src);
+  }
+
+  get maxFps() {
+    const src = this.sourceMaxFps > 0 ? this.sourceMaxFps : Infinity;
+    const dev = this.deviceMaxFps;
+    // Ближайшее допустимое значение из лестницы, не выше потолка.
+    const cap = Math.min(dev, src);
+    const allowed = FPS_LADDER.filter((f) => f <= cap);
+    return allowed.length ? allowed[0] : FPS_LADDER[FPS_LADDER.length - 1];
+  }
+
   get current() {
     const height = this.height;
     const fps = this.fps;
@@ -88,11 +116,36 @@ export class AdaptiveQualityController {
     const limit = Number(maxHeight) || 0;
     if (limit <= 0) return;
     this.deviceMaxHeight = limit;
-    const cap = this._clampHeight(limit);
-    if (cap < this.height && !this.manual) {
-      this.height = cap;
+    this._applyCeilings('device');
+  }
+
+  setDeviceMaxFps(fps) {
+    const f = Number(fps);
+    if (!FPS_OPTIONS.includes(f)) return;
+    this.deviceMaxFps = f;
+    this._applyCeilings('device');
+  }
+
+  /* Возможности источника от ведущего (из сообщения mode). */
+  setSourceLimits({ maxHeight, maxFps } = {}) {
+    const h = Number(maxHeight);
+    const f = Number(maxFps);
+    if (Number.isFinite(h) && h > 0) this.sourceMaxHeight = h;
+    if (FPS_OPTIONS.includes(f)) this.sourceMaxFps = f;
+    this._applyCeilings('source');
+  }
+
+  /* Если текущий профиль выше потолка — опускаем его. */
+  _applyCeilings(reason) {
+    if (this.manual || this.locked) return;
+    const capH = this._clampHeight(this.maxHeight);
+    const capF = this.maxFps;
+    let changed = false;
+    if (this.height > capH) { this.height = capH; changed = true; }
+    if (this.fps > capF) { this.fps = capF; changed = true; }
+    if (changed) {
       this.lastSwitchAt = this.now();
-      this.onRequest(this.current, 'device');
+      this.onRequest(this.current, reason);
     }
   }
 
@@ -137,11 +190,12 @@ export class AdaptiveQualityController {
     this.badStreak = 0;
   }
 
-  /* Вернуть автоматику (например, после переподключения). */
+  /* Вернуть автоматику (например, после переподключения или ручного выбора). */
   enableAuto() {
     this.manual = false;
     this.badStreak = 0;
     this.goodStreak = 0;
+    this._applyCeilings('auto');
   }
 
   /* Один замер статистики (обычно раз в секунду).
@@ -252,16 +306,22 @@ export class AdaptiveQualityController {
     return null;
   }
 
+  /* Шаг вверх: сначала разрешение до потолка источника, затем FPS.
+     Потолок — минимум возможностей источника и устройства. */
   _stepUp() {
-    // Сначала возвращаем разрешение (в пределах потолка устройства),
-    // затем частоту кадров.
-    const higherH = nextHigher(RESOLUTION_LADDER, this.height);
-    if (higherH !== this.height && higherH <= this.deviceMaxHeight) {
-      return { height: higherH, fps: this.fps, reason: 'auto-up' };
+    const capH = this._clampHeight(this.maxHeight);
+    const capF = this.maxFps;
+    if (this.height < capH) {
+      const higherH = nextHigher(RESOLUTION_LADDER, this.height);
+      if (higherH !== this.height && higherH <= capH) {
+        return { height: higherH, fps: this.fps, reason: 'auto-up' };
+      }
     }
-    const higherFps = nextHigher(FPS_LADDER, this.fps);
-    if (higherFps !== this.fps && higherFps <= this.maxFps) {
-      return { height: this.height, fps: higherFps, reason: 'auto-up' };
+    if (this.fps < capF) {
+      const higherFps = nextHigher(FPS_LADDER, this.fps);
+      if (higherFps !== this.fps && higherFps <= capF) {
+        return { height: this.height, fps: higherFps, reason: 'auto-up' };
+      }
     }
     return null;
   }

@@ -362,3 +362,17 @@ input[type="checkbox"] { width: 16px; height: 16px; flex: none; margin: 0; accen
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { scroll-behavior: auto !important; animation-duration: .01ms !important; animation-iteration-count: 1 !important; transition-duration: .01ms !important; }
 }
+
+.diag-report {
+  margin-top: 8px;
+  padding: 10px 12px;
+  background: rgba(18, 26, 48, 0.6);
+  border: 1px solid var(--border, #2a3550);
+  border-radius: 8px;
+  font-size: 12px;
+  line-height: 1.5;
+  white-space: pre-wrap;
+  word-break: break-word;
+  max-height: 320px;
+  overflow: auto;
+}

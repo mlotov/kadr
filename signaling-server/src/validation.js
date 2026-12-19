@@ -88,6 +88,29 @@ export class AttemptLimiter {
   clear(key) {
     this.entries.delete(key);
   }
+
+  /* Сериализация для Durable Object Storage: счётчики должны переживать
+     перезапуск экземпляра. */
+  serialize() {
+    const out = [];
+    for (const [key, e] of this.entries) {
+      out.push({ key, count: e.count, windowStart: e.windowStart, lockedUntil: e.lockedUntil });
+    }
+    return out;
+  }
+
+  restore(list) {
+    if (!Array.isArray(list)) return;
+    this.entries.clear();
+    for (const item of list) {
+      if (!item || typeof item.key !== 'string') continue;
+      this.entries.set(item.key, {
+        count: Math.max(0, Number(item.count) || 0),
+        windowStart: Number(item.windowStart) || 0,
+        lockedUntil: Number(item.lockedUntil) || 0,
+      });
+    }
+  }
 }
 
 /* Читает числовую настройку из env с ограничениями. */
@@ -117,6 +140,19 @@ export function limitsFromEnv(env) {
     accessTokenTtlSeconds: num('ACCESS_TOKEN_TTL_SECONDS', LIMITS.accessTokenTtlSeconds, 60, 3600),
     maxFailedJoinsPerMinute: num('MAX_FAILED_JOINS_PER_MINUTE', LIMITS.maxFailedJoinsPerMinute, 3, 1000),
     maxSignalingMessagesPerMinute: num('MAX_SIGNALING_MESSAGES_PER_MINUTE', LIMITS.maxSignalingMessagesPerMinute, 30, 10000),
+  };
+}
+
+/* Необязательный TURN из окружения Worker. Если не задан — только STUN. */
+export function turnFromEnv(env) {
+  const e = env || {};
+  const raw = String(e.TURN_URLS || '').trim();
+  if (!raw) return { turnUrls: [], username: '', credential: '' };
+  const turnUrls = raw.split(',').map((s) => s.trim()).filter((s) => /^turns?:/i.test(s)).slice(0, 8);
+  return {
+    turnUrls,
+    username: String(e.TURN_USERNAME || '').slice(0, 128),
+    credential: String(e.TURN_CREDENTIAL || '').slice(0, 256),
   };
 }
 

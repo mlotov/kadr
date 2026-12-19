@@ -14,6 +14,7 @@ import {
 import { runCloudflareSetup, validateSetupInput } from '../shared/setup/app-setup.js';
 import { renderQr } from './qr.js';
 import { isCaptureSupported, getSources, listAudioDevices } from './capture.js';
+import { runDiagnostics } from './diagnostics.js';
 
 const $ = (id) => document.getElementById(id);
 
@@ -72,6 +73,10 @@ const el = {
   btnCopyInvite: $('btnCopyInvite'),
   btnOpenInvite: $('btnOpenInvite'),
   btnRotateInvite: $('btnRotateInvite'),
+  btnLockRoom: $('btnLockRoom'),
+  btnRunDiagnostics: $('btnRunDiagnostics'),
+  btnSaveDiagnostics: $('btnSaveDiagnostics'),
+  diagReport: $('diagReport'),
   viewerCount: $('viewerCount'),
   viewerList: $('viewerList'),
 
@@ -207,7 +212,7 @@ function applySettingsToControls() {
   el.qualityMode.value = settings.qualityMode === 'fixed' ? 'fixed' : 'auto';
   el.quality.value = String(settings.qualityHeight);
   el.fpsCap.value = String(settings.fpsCap);
-  el.contentHint.value = settings.contentHint === 'motion' ? 'motion' : 'detail';
+  el.contentHint.value = ['detail', 'balanced', 'motion'].includes(settings.contentHint) ? settings.contentHint : 'detail';
   el.maxBitrate.value = String(Number(settings.maxBitrate) || 0);
   el.allowViewerQuality.checked = settings.allowViewerQuality !== false;
   el.maxViewers.value = String(Math.max(1, Math.min(4, settings.maxViewers || 2)));
@@ -354,7 +359,14 @@ function formatDiag(d) {
     diagLimit: s.qualityLimitationReason
       ? ({ cpu: 'процессор', bandwidth: 'сеть', other: 'другое', none: 'нет' }[s.qualityLimitationReason] || s.qualityLimitationReason)
       : '—',
-    diagBudget: s.budgetNote || '—',
+    diagBudget: (() => {
+      const parts = [];
+      if (s.totalOutgoingMbps != null) parts.push(`исходящий: ${Number(s.totalOutgoingMbps).toFixed(1)} Мбит/с`);
+      if (s.budgetState === 'insufficient') parts.push('не хватает скорости');
+      else if (s.budgetState === 'zero') parts.push('нет доступной скорости');
+      if (s.budgetNote) parts.push(s.budgetNote);
+      return parts.join(' · ') || '—';
+    })(),
     diagIce: (s.iceSent || s.iceRecv || s.iceErrors)
       ? `отпр.: ${s.iceSent || '—'} · получ.: ${s.iceRecv || '—'}${s.iceErrors ? ` · ошибок STUN: ${s.iceErrors}` : ''}`
       : '—',
@@ -408,6 +420,13 @@ function renderViewers(list, maxViewers) {
     sub.className = 'viewer-sub';
     const parts = [v.stateLabel || stateLabel(v.state)];
     if (v.qualityLabel) parts.push(`качество ${v.qualityLabel}`);
+    // Состояние фактического качества: подтверждено / ограничено / неизвестно.
+    const qs = v.qualityState || '';
+    if (qs === 'confirmed') parts.push('подтверждено');
+    else if (qs === 'limited-hw') parts.push('ограничено оборудованием');
+    else if (qs === 'limited-net') parts.push('ограничено сетью');
+    else if (qs === 'accepted') parts.push('параметры приняты');
+    else if (qs === 'requested') parts.push('запрошено');
     if (v.stats && v.stats.width) {
       parts.push(v.stats.resolution);
       parts.push(`${Math.round(v.stats.fps)} к/с`);
@@ -485,6 +504,7 @@ function renderHost() {
 
     el.inviteLink.value = host.inviteUrl || '';
     el.btnRotateInvite.disabled = !host.inviteUrl;
+    el.btnLockRoom.textContent = room.locked ? 'Открыть для новых зрителей' : 'Закрыть для новых зрителей';
     el.btnOpenInvite.disabled = !host.inviteUrl;
 
     const key = `${room.roomId}|${room.inviteToken}|${host.inviteUrl}`;
@@ -1228,15 +1248,23 @@ function bind() {
     persist();
     if (host.active) host.setQuality(h);
   });
-  el.fpsCap.addEventListener('change', () => {
+  el.fpsCap.addEventListener('change', async () => {
     const f = Number(el.fpsCap.value);
     if (!FPS_OPTIONS.includes(f)) return;
     settings.fpsCap = f;
     persist();
-    if (host.active) host.setFpsCap(f);
+    if (host.active) {
+      const res = await host.setFpsCap(f);
+      // Браузер не дал выбранный предел — показываем фактическое значение.
+      if (res && res.ok === false && res.fps) {
+        el.fpsCap.value = String(res.fps);
+        settings.fpsCap = res.fps;
+        persist();
+      }
+    }
   });
   el.contentHint.addEventListener('change', () => {
-    settings.contentHint = el.contentHint.value === 'motion' ? 'motion' : 'detail';
+    settings.contentHint = ['detail', 'balanced', 'motion'].includes(el.contentHint.value) ? el.contentHint.value : 'detail';
     persist();
     if (host.active) host.setContentHint(settings.contentHint);
   });
@@ -1328,6 +1356,41 @@ function bind() {
     if (!ok) showToast('Не удалось открыть браузер. Скопируйте ссылку и откройте её вручную.', 'error', 5000);
   });
   el.btnRotateInvite.addEventListener('click', () => { host.rotateInvite(); });
+  el.btnRunDiagnostics.addEventListener('click', async () => {
+    el.btnRunDiagnostics.disabled = true;
+    el.btnRunDiagnostics.textContent = 'Проверяем…';
+    try {
+      const res = await runDiagnostics({
+        signalingBaseUrl: normalizeSignalingBase(settings.signalingBaseUrl),
+        viewerBaseUrl: settings.viewerBaseUrl,
+        appVersion: currentVersion,
+        host,
+      });
+      el.diagReport.hidden = false;
+      el.diagReport.textContent = res.text;
+      el.btnSaveDiagnostics.hidden = false;
+      el.btnSaveDiagnostics.onclick = () => {
+        try {
+          const blob = new Blob([res.text], { type: 'text/plain;charset=utf-8' });
+          const a = document.createElement('a');
+          a.href = URL.createObjectURL(blob);
+          a.download = 'kadr-diagnostics.txt';
+          a.click();
+          setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+        } catch { showToast('Не удалось сохранить отчёт', 'error'); }
+      };
+      showToast('Диагностика завершена', 'ok', 2500);
+    } catch (e) {
+      showToast('Диагностика не удалась: ' + (e && e.message ? e.message : String(e)), 'error');
+    } finally {
+      el.btnRunDiagnostics.disabled = false;
+      el.btnRunDiagnostics.textContent = 'Диагностика Kadr';
+    }
+  });
+  el.btnLockRoom.addEventListener('click', () => {
+    const locked = host.setRoomLocked(!(host.room && host.room.locked));
+    showToast(locked ? 'Комната закрыта для новых зрителей.' : 'Комната снова открыта для новых зрителей.', 'info');
+  });
 
   // Список зрителей: делегирование для кнопок «Отключить».
   el.viewerList.addEventListener('click', (e) => {

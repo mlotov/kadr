@@ -1,4 +1,4 @@
-﻿import test from 'node:test';
+import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import {
@@ -10,7 +10,10 @@ import {
 } from '../shared/webrtc/audio-routing.js';
 import {
   buildMicConstraints, readMicProcessing, setContentHint, micProcessingMatches,
+  micProcessingStates, micProcessingState,
 } from '../shared/webrtc/mic-processing.js';
+import { AdaptiveQualityController as AQC } from '../shared/protocol/adaptive.js';
+import { computeOutboundBudget, scaleBitrates } from '../shared/webrtc/outbound-budget.js';
 
 /* ---------------------- Кодеки ---------------------- */
 
@@ -242,4 +245,231 @@ test('настройки: мусор отбрасывается', () => {
   assert.equal(s.maxBitrate, 0);
   assert.equal(s.noiseSuppression, true);
   assert.equal(s.viewerMicEnabled, false);
+});
+
+/* ---------------------- Адаптивные потолки ---------------------- */
+
+
+test('адаптация: потолок источника ограничивает рост, даже если устройство тянет больше', () => {
+  let t = 0;
+  const req = [];
+  const ctl = new AQC({ maxHeight: 1440, fps: 60, now: () => t, onRequest: (q, r) => req.push([q.height, q.fps, r]) });
+  ctl.setSourceLimits({ maxHeight: 1080, maxFps: 30 });
+  assert.equal(ctl.maxHeight, 1080);
+  assert.equal(ctl.maxFps, 30);
+  // Текущий профиль опускается до потолка источника.
+  assert.equal(ctl.current.height, 1080);
+  assert.equal(ctl.current.fps, 30);
+  // Хорошие замеры не поднимают выше 1080p.
+  const good = { lossPct: 0.2, rttMs: 40, jitterMs: 5, fps: 30 };
+  t = 100000;
+  for (let i = 0; i < 30; i++) ctl.noteSample(good);
+  assert.equal(ctl.current.height, 1080);
+  assert.equal(ctl.current.fps, 30);
+});
+
+test('адаптация: после потолка разрешения растёт FPS до 60', () => {
+  let t = 0;
+  const ctl = new AQC({ maxHeight: 1440, fps: 60, now: () => t });
+  ctl.setSourceLimits({ maxHeight: 1080, maxFps: 60 });
+  ctl.confirmApplied(1080, 30);
+  const good = { lossPct: 0.2, rttMs: 40, jitterMs: 5, fps: 30 };
+  t = 100000;
+  for (let i = 0; i < 8; i++) ctl.noteSample(good);
+  // Разрешение уже на потолке источника — поднимаем FPS.
+  assert.equal(ctl.current.height, 1080);
+  assert.equal(ctl.current.fps, 60);
+});
+
+test('адаптация: потолок устройства не даёт запросить больше', () => {
+  let t = 0;
+  const ctl = new AQC({ maxHeight: 720, fps: 30, now: () => t });
+  ctl.setSourceLimits({ maxHeight: 2160, maxFps: 60 });
+  assert.equal(ctl.maxHeight, 720);
+  assert.equal(ctl.maxFps, 30);
+  assert.equal(ctl.current.height, 720);
+});
+
+test('адаптация: enableAuto возвращает автоматику и применяет потолки', () => {
+  let t = 0;
+  const ctl = new AQC({ maxHeight: 1440, fps: 60, now: () => t });
+  ctl.requestManual(1440, 60);
+  assert.equal(ctl.manual, true);
+  ctl.setSourceLimits({ maxHeight: 1080, maxFps: 30 });
+  // В ручном режиме потолок не применяется.
+  assert.equal(ctl.current.height, 1440);
+  ctl.enableAuto();
+  assert.equal(ctl.manual, false);
+  assert.equal(ctl.current.height, 1080);
+  assert.equal(ctl.current.fps, 30);
+});
+
+/* ---------------------- Бюджет исходящей скорости ---------------------- */
+
+test('бюджет: неизвестная оценка — состояние unknown', () => {
+  const b = computeOutboundBudget([{ availableOutgoingBitrate: null, bitrateMbps: 2, appliedBitrate: 3_000_000 }]);
+  assert.equal(b.state, 'unknown');
+});
+
+test('бюджет: достаточный, недостаточный и нулевой', () => {
+  const one = (est, applied) => computeOutboundBudget([{ availableOutgoingBitrate: est, bitrateMbps: 1, appliedBitrate: applied }]);
+  assert.equal(one(20_000_000, 3_000_000).state, 'sufficient');
+  assert.equal(one(1_000_000, 3_000_000).state, 'insufficient');
+  const zero = one(100_000, 3_000_000);
+  assert.equal(zero.state, 'zero');
+  assert.equal(zero.perViewer, 0);
+});
+
+test('бюджет: несколько зрителей делят скорость, резерв на аудио', () => {
+  const peers = [
+    { availableOutgoingBitrate: 10_000_000, bitrateMbps: 2, appliedBitrate: 3_000_000 },
+    { availableOutgoingBitrate: 8_000_000, bitrateMbps: 2, appliedBitrate: 3_000_000 },
+  ];
+  const b = computeOutboundBudget(peers);
+  // Берём минимум оценки (8 Мбит/с), минус резерв (2*(64k+128k)+200k), минус 15%.
+  assert.equal(b.estimate, 8_000_000);
+  assert.ok(b.total < 8_000_000);
+  assert.ok(b.perViewer <= Math.floor(b.total / 2));
+  assert.ok(b.state === 'sufficient' || b.state === 'insufficient');
+});
+
+test('бюджет: scaleBitrates пропорционально снижает, не ниже минимума', () => {
+  const out = scaleBitrates([{ bitrate: 6_000_000 }, { bitrate: 6_000_000 }], 6_000_000, 200_000);
+  assert.equal(out[0].bitrate, 3_000_000);
+  assert.equal(out[1].bitrate, 3_000_000);
+  const low = scaleBitrates([{ bitrate: 1_000_000 }], 100_000, 200_000);
+  assert.equal(low[0].bitrate, 200_000);
+});
+
+/* ---------------------- Микрофон: три состояния ---------------------- */
+
+test('микрофон: неизвестное не считается подтверждением', () => {
+  assert.equal(micProcessingState({ noiseSuppression: true }, 'noiseSuppression'), 'on');
+  assert.equal(micProcessingState({ noiseSuppression: false }, 'noiseSuppression'), 'off');
+  assert.equal(micProcessingState({}, 'noiseSuppression'), 'unknown');
+  assert.equal(micProcessingState({ noiseSuppression: null }, 'noiseSuppression'), 'unknown');
+  const st = micProcessingStates({ noiseSuppression: true, echoCancellation: null });
+  assert.equal(st.noiseSuppression, 'on');
+  assert.equal(st.echoCancellation, 'unknown');
+  assert.equal(st.autoGainControl, 'unknown');
+});
+
+test('микрофон: micProcessingMatches не подтверждает неизвестное', () => {
+  const want = { noiseSuppression: false, echoCancellation: true, autoGainControl: true };
+  // Браузер не сообщил — не подтверждено.
+  const m1 = micProcessingMatches({ noiseSuppression: null, echoCancellation: true, autoGainControl: true }, want);
+  assert.equal(m1.ok, false);
+  assert.deepEqual(m1.unknown, ['noiseSuppression']);
+  // Всё подтверждено.
+  const m2 = micProcessingMatches({ noiseSuppression: false, echoCancellation: true, autoGainControl: true }, want);
+  assert.equal(m2.ok, true);
+  // Значение не совпало.
+  const m3 = micProcessingMatches({ noiseSuppression: true, echoCancellation: true, autoGainControl: true }, want);
+  assert.equal(m3.ok, false);
+  assert.deepEqual(m3.mismatched, ['noiseSuppression']);
+});
+
+/* ---------------------- Безопасность комнат ---------------------- */
+
+import { createRoomRecord, admitViewer, verifyInvite, publicRoomInfo } from '../signaling-server/src/rooms.js';
+import { AttemptLimiter } from '../signaling-server/src/validation.js';
+import { buildIceServers, hasTurn, parseTurnUrls, iceTransportPolicy } from '../shared/webrtc/ice-config.js';
+import { redactSecrets, buildReport, summarizeChecks, formatReportText, formatReportJson } from '../shared/diagnostics/report.js';
+
+const TOKEN2 = 'ZzYyXxWwVvUuTtSsRrQqPpOo';
+
+test('комната: закрыта для новых зрителей, существующие переподключаются', () => {
+  const now = 1_000_000;
+  const room = createRoomRecord({ roomId: '7K4P9M', name: 'Тест', maxViewers: 2, hostToken: TOKEN2, inviteToken: TOKEN2, now });
+  const first = admitViewer(room, { inviteToken: TOKEN2, clientId: 'c_12345678', name: 'A', now });
+  assert.equal(first.ok, true);
+  room.locked = true;
+  // Новый зритель не пускается.
+  const second = admitViewer(room, { inviteToken: TOKEN2, clientId: 'c_87654321', name: 'B', now });
+  assert.equal(second.ok, false);
+  // Существующий переподключается по clientId.
+  const again = admitViewer(room, { inviteToken: TOKEN2, clientId: 'c_12345678', name: 'A', now });
+  assert.equal(again.ok, true);
+  assert.equal(again.rejoin, true);
+  assert.equal(publicRoomInfo(room).locked, true);
+});
+
+test('комната: отозванное приглашение не работает', () => {
+  const now = 1_000_000;
+  const room = createRoomRecord({ roomId: '7K4P9M', name: 'Тест', maxViewers: 2, hostToken: TOKEN2, inviteToken: TOKEN2, now });
+  const old = room.inviteToken;
+  room.revokedInvites = [old];
+  room.inviteToken = 'AaBbCcDdEeFfGgHhIiJjKkLl';
+  const res = verifyInvite(room, old, now);
+  assert.equal(res.ok, false);
+  assert.equal(res.code, 'invite-revoked');
+});
+
+test('ограничитель попыток: сериализация переживает перезапуск', () => {
+  const lim = new AttemptLimiter({ limit: 3, windowMs: 60_000, lockMs: 60_000 });
+  lim.fail('ip1', 1000);
+  lim.fail('ip1', 1000);
+  const data = lim.serialize();
+  const lim2 = new AttemptLimiter({ limit: 3, windowMs: 60_000, lockMs: 60_000 });
+  lim2.restore(data);
+  assert.equal(lim2.retryAfter('ip1', 1000), 0);
+  lim2.fail('ip1', 1000);
+  // Третья неудача — блокировка.
+  assert.ok(lim2.retryAfter('ip1', 1000) > 0);
+});
+
+/* ---------------------- TURN (необязательный) ---------------------- */
+
+test('TURN: без настройки остаётся только STUN', () => {
+  const servers = buildIceServers({ stun: [{ urls: 'stun:stun.cloudflare.com:3478' }] });
+  assert.equal(servers.length, 1);
+  assert.equal(hasTurn(servers), false);
+  assert.equal(iceTransportPolicy(false), 'all');
+  assert.equal(iceTransportPolicy(true), 'relay');
+});
+
+test('TURN: добавляется к STUN с учётными данными', () => {
+  const servers = buildIceServers({
+    stun: [{ urls: 'stun:stun.cloudflare.com:3478' }],
+    turnUrls: ['turn:turn.example.com:3478?transport=udp', 'turns:turn.example.com:5349'],
+    username: 'u', credential: 'c',
+  });
+  assert.equal(servers.length, 2);
+  assert.equal(hasTurn(servers), true);
+  assert.equal(servers[1].username, 'u');
+  assert.equal(servers[1].urls.length, 2);
+});
+
+test('TURN: parseTurnUrls отбрасывает не-TURN адреса', () => {
+  assert.deepEqual(parseTurnUrls('turn:a:3478, stun:b:3478, turns:c:5349'), ['turn:a:3478', 'turns:c:5349']);
+  assert.deepEqual(parseTurnUrls(''), []);
+});
+
+/* ---------------------- Диагностика ---------------------- */
+
+test('диагностика: секреты вырезаются из отчёта', () => {
+  const s = redactSecrets('Ссылка https://x.dev/j/7K4P9M#AbCdEfGhIjKlMnOpQrStUvWx и ?token=secret123');
+  assert.equal(s.includes('AbCdEfGhIjKlMnOpQrStUvWx'), false);
+  assert.equal(s.includes('secret123'), false);
+  assert.ok(s.includes('/j/7K4P9M#***'));
+});
+
+test('диагностика: итог и форматы отчёта', () => {
+  const report = buildReport({
+    checks: [
+      { id: 'a', title: 'A', status: 'ok', detail: 'fine' },
+      { id: 'b', title: 'B', status: 'fail', detail: 'token=abc' },
+    ],
+    platform: 'win', appVersion: '3.0.9', time: '2026-01-01T00:00:00Z',
+  });
+  assert.equal(report.summary.verdict, 'fail');
+  assert.equal(report.summary.ok, 1);
+  assert.equal(report.summary.fail, 1);
+  const txt = formatReportText(report);
+  assert.ok(txt.includes('[FAIL] B'));
+  assert.equal(txt.includes('abc'), false);
+  const json = JSON.parse(formatReportJson(report));
+  assert.equal(json.checks.length, 2);
+  assert.equal(json.summary.verdict, 'fail');
+  assert.equal(summarizeChecks(report.checks).total, 2);
 });
