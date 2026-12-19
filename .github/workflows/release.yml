@@ -1,6 +1,6 @@
 name: Release Desktop (Windows NSIS)
 
-# Сборка установщика Screen Share Desktop и публикация в GitHub Releases.
+# Сборка установщика Кадр и публикация в GitHub Releases.
 # Запуск: push тега vX.Y.Z (совпадает с версией в desktop/package.json)
 # или ручной запуск с указанием тега.
 # Нужны переменные репозитория SS_SIGNALING_URL и SS_VIEWER_URL — они
@@ -71,11 +71,11 @@ jobs:
           SS_REPO: ${{ github.repository }}
         with:
           tagName: ${{ steps.version.outputs.tag }}
-          releaseName: Screen Share ${{ steps.version.outputs.version }}
+          releaseName: Кадр ${{ steps.version.outputs.version }}
           releaseBody: |
-            **Screen Share Desktop ${{ steps.version.outputs.version }}** для Windows 10/11 (x64).
+            **Кадр ${{ steps.version.outputs.version }}** для Windows 10/11 (x64).
 
-            Установщик: `Screen Share_${{ steps.version.outputs.version }}_x64-setup.exe` (NSIS, установка для текущего пользователя).
+            Установщик: `Кадр_${{ steps.version.outputs.version }}_x64-setup.exe` (NSIS, установка для текущего пользователя).
             Нужен установленный WebView2 Runtime (в Windows 11 он уже есть; в Windows 10 установщик может скачать его автоматически).
 
             Что нового — см. список изменений ниже.

@@ -17,9 +17,9 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-const RULE_PREFIX: &str = "Screen Share WebRTC";
-const RULE_UDP: &str = "Screen Share WebRTC (UDP)";
-const RULE_TCP: &str = "Screen Share WebRTC (TCP)";
+const RULE_PREFIX: &str = "Кадр WebRTC";
+const RULE_UDP: &str = "Кадр WebRTC (UDP)";
+const RULE_TCP: &str = "Кадр WebRTC (TCP)";
 const STATUS_TIMEOUT: Duration = Duration::from_secs(25);
 const ELEVATE_TIMEOUT: Duration = Duration::from_secs(240);
 
@@ -371,8 +371,8 @@ $ProgressPreference = 'SilentlyContinue'
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
 $exe = '__EXE__'
 Get-NetFirewallRule -DisplayName '__PREFIX__*' -ErrorAction SilentlyContinue | Remove-NetFirewallRule -ErrorAction SilentlyContinue
-New-NetFirewallRule -DisplayName '__UDP__' -Direction Inbound -Action Allow -Program $exe -Protocol UDP -Profile Private,Public -Enabled True -Description 'Screen Share: входящие WebRTC-подключения зрителей (UDP)' | Out-Null
-New-NetFirewallRule -DisplayName '__TCP__' -Direction Inbound -Action Allow -Program $exe -Protocol TCP -Profile Private,Public -Enabled True -Description 'Screen Share: входящие WebRTC-подключения зрителей (TCP)' | Out-Null
+New-NetFirewallRule -DisplayName '__UDP__' -Direction Inbound -Action Allow -Program $exe -Protocol UDP -Profile Private,Public -Enabled True -Description 'Кадр: входящие WebRTC-подключения зрителей (UDP)' | Out-Null
+New-NetFirewallRule -DisplayName '__TCP__' -Direction Inbound -Action Allow -Program $exe -Protocol TCP -Profile Private,Public -Enabled True -Description 'Кадр: входящие WebRTC-подключения зрителей (TCP)' | Out-Null
 Write-Output 'OK'
 exit 0
 "#;

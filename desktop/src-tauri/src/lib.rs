@@ -262,5 +262,5 @@ pub fn run() {
             firewall::firewall_allow
         ])
         .run(tauri::generate_context!())
-        .expect("Не удалось запустить Screen Share Desktop");
+        .expect("Не удалось запустить Кадр");
 }

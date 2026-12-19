@@ -3,7 +3,7 @@
   "version": "3.0.5",
   "private": true,
   "type": "module",
-  "description": "Screen Share: Desktop (Tauri 2 + WebView2) и Mobile Web Viewer с WebRTC P2P и сервером сигнализации на Cloudflare Workers",
+  "description": "Кадр: Desktop (Tauri 2 + WebView2) и Mobile Web Viewer с WebRTC P2P и сервером сигнализации на Cloudflare Workers",
   "scripts": {
     "test": "node --test \"tests/*.test.mjs\"",
     "build:web": "node scripts/build-web.mjs",

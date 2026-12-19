@@ -573,8 +573,8 @@ async function waitForViewer(baseUrl, ui, timeoutMs = 60000) {
       const res = await fetchWithTimeout(url, { redirect: 'follow' });
       if (res.ok) {
         const html = await res.text().catch(() => '');
-        if (/Screen Share/i.test(html) || /viewer/i.test(html)) return true;
-        last = 'страница открылась, но не похожа на Screen Share';
+        if (/Кадр|Kadr|Screen Share/i.test(html) || /viewer/i.test(html)) return true;
+        last = 'страница открылась, но не похожа на Кадр';
       } else {
         last = `HTTP ${res.status}`;
       }
@@ -604,7 +604,7 @@ function appVersion() {
 }
 
 function printHelp() {
-  process.stdout.write(`Настройка Screen Share в Cloudflare и GitHub
+  process.stdout.write(`Настройка Кадр в Cloudflare и GitHub
 
 Запуск:
   npm run setup:cloudflare
@@ -663,7 +663,7 @@ async function main() {
   const totalSteps = 7;
 
   try {
-    ui.say('Screen Share — настройка Cloudflare и GitHub');
+    ui.say('Кадр — настройка Cloudflare и GitHub');
 
     const repo = resolveRepo(opts, ui);
     const admin = runGh(['api', `repos/${repo}`, '--jq', '.permissions.admin']);

@@ -95,7 +95,7 @@ export async function runCloudflareSetup(options) {
   const cf = opts.cf;
   const gh = opts.gh;
   if (typeof cf !== 'function' || typeof gh !== 'function') {
-    throw new SetupError('Автоматическая настройка доступна только в приложении Screen Share Desktop.');
+    throw new SetupError('Автоматическая настройка доступна только в приложении Кадр.');
   }
   const token = String(opts.token || '').trim();
   const accountInput = String(opts.accountId || '').trim().toLowerCase();

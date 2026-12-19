@@ -3,7 +3,7 @@
   "version": "3.0.0",
   "private": true,
   "type": "module",
-  "description": "Cloudflare Worker + Durable Objects: сервер сигнализации Screen Share (WebSocket, комнаты, приглашения).",
+  "description": "Cloudflare Worker + Durable Objects: сервер сигнализации Кадр (WebSocket, комнаты, приглашения).",
   "scripts": {
     "dev": "wrangler dev",
     "deploy": "wrangler deploy",

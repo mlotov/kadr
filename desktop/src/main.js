@@ -759,7 +759,7 @@ async function checkSignalingUrl(url) {
     if (data && data.ok === true && data.service === 'screen-share-signaling') {
       return { ok: true, text: 'Сервер сигнализации отвечает ✓' };
     }
-    return { ok: false, text: 'Сервер сигнализации: по адресу отвечает не Screen Share' };
+    return { ok: false, text: 'Сервер сигнализации: по адресу отвечает не Кадр' };
   } catch (e) {
     return {
       ok: false,
@@ -773,10 +773,10 @@ async function checkViewerUrl(url) {
     const res = await probeWithTimeout(url + '/', { redirect: 'follow' });
     if (!res.ok) return { ok: false, text: `Сайт просмотра: HTTP ${res.status}` };
     const html = await res.text().catch(() => '');
-    if (/Screen Share/i.test(html) || /viewer/i.test(html)) {
+    if (/Кадр|Kadr|Screen Share/i.test(html) || /viewer/i.test(html)) {
       return { ok: true, text: 'Сайт просмотра доступен ✓' };
     }
-    return { ok: false, text: 'Сайт просмотра: страница не похожа на Screen Share' };
+    return { ok: false, text: 'Сайт просмотра: страница не похожа на Кадр' };
   } catch (e) {
     // Cloudflare Pages не обязан отдавать CORS-заголовки для статики:
     // проверяем хотя бы сетевую доступность домена.
@@ -883,7 +883,7 @@ async function runAppSetup() {
   el.settingsError.hidden = true;
   el.settingsError.textContent = '';
   if (!isTauri()) {
-    el.settingsError.textContent = 'Автоматическая настройка работает только в приложении Screen Share Desktop (не в браузере).';
+    el.settingsError.textContent = 'Автоматическая настройка работает только в приложении Кадр (не в браузере).';
     el.settingsError.hidden = false;
     return;
   }

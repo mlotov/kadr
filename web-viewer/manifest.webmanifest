@@ -1,6 +1,6 @@
 {
-  "name": "Screen Share — просмотр трансляции",
-  "short_name": "Screen Share",
+  "name": "Кадр — просмотр трансляции",
+  "short_name": "Кадр",
   "description": "Просмотр трансляции экрана с компьютера без установки приложения.",
   "start_url": "./",
   "display": "standalone",
