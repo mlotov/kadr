@@ -1,19 +1,19 @@
 /* Адаптивное качество с гистерезисом — общая логика для зрителя
    (Web Viewer) и отправителя (Desktop).
 
-   Зритель оценивает входящий поток и ограничения устройства, решает,
-   какой профиль запросить, и шлёт его отправителю. Ручной выбор
-   отключает автоматику до конца сессии (или до явного сброса).
+   Разрешение и частота кадров выбираются независимо. Контроллер держит
+   пару { height, fps } и двигает её по «лестнице» вниз или вверх.
 
-   Пороги:
-   - ухудшение: 3 плохих замера подряд, не чаще раза в 8 секунд;
-   - улучшение: 8 хороших замеров подряд, не чаще раза в 16 секунд;
-   - «плохо»: потери > 5%, RTT > 500 мс, джиттер > 100 мс или реальный
-     FPS < 45% от целевого (при уже собранных кадрах);
-   - «хорошо»: потери < 1.5%, RTT < 250 мс, джиттер < 40 мс и
-     FPS >= 85% от целевого. */
+   Важное отличие от прежней версии:
+   - FPS сравнивается с выбранной целью (30 или 60), а не с жёстким
+     потолком 30;
+   - неизвестные показатели (нет статистики) НЕ считаются хорошими:
+     соответствующая проверка просто пропускается;
+   - причина снижения качества (qualityLimitationReason) учитывается:
+     при перегрузке процессора сначала снижается частота кадров, а не
+     разрешение. */
 
-import { QUALITIES, qualityByHeight, qualityForMaxHeight } from '../constants/index.js';
+import { RESOLUTIONS, FPS_OPTIONS, bitrateFor, normalizeProfile, resolutionLabel } from '../constants/index.js';
 
 export const ADAPTIVE_DEFAULTS = Object.freeze({
   downLossPct: 5,
@@ -30,23 +30,57 @@ export const ADAPTIVE_DEFAULTS = Object.freeze({
   minUpIntervalMs: 16000,
 });
 
+/* Лестницы от лучшего к худшему. */
+export const RESOLUTION_LADDER = Object.freeze(RESOLUTIONS.slice().reverse().map((r) => r.height));
+export const FPS_LADDER = Object.freeze(FPS_OPTIONS.slice().sort((a, b) => b - a));
+
+function nextLower(list, value) {
+  const i = list.indexOf(value);
+  if (i < 0) return list[list.length - 1];
+  return list[Math.min(list.length - 1, i + 1)];
+}
+
+function nextHigher(list, value) {
+  const i = list.indexOf(value);
+  if (i < 0) return list[0];
+  return list[Math.max(0, i - 1)];
+}
+
 export class AdaptiveQualityController {
-  constructor({ maxHeight = 1440, qualities = QUALITIES, onRequest, now = () => Date.now() } = {}) {
-    this.qualities = qualities;
+  constructor({ maxHeight = 1440, fps = 30, qualities = null, onRequest, now = () => Date.now() } = {}) {
+    // qualities оставлен для совместимости со старыми вызовами.
+    void qualities;
     this.onRequest = onRequest || (() => {});
     this.now = now;
     this.deviceMaxHeight = maxHeight;
-    this.currentIndex = this.qualities.indexOf(qualityForMaxHeight(maxHeight));
-    if (this.currentIndex < 0) this.currentIndex = this.qualities.length - 1;
+    this.maxFps = FPS_OPTIONS.includes(fps) ? fps : 30;
+    this.height = this._clampHeight(maxHeight);
+    this.fps = this.maxFps;
     this.manual = false;
+    this.locked = false;
     this.badStreak = 0;
     this.goodStreak = 0;
     this.lastSwitchAt = 0;
     this.autoDowngrades = 0;
+    this.lastReason = '';
+  }
+
+  _clampHeight(h) {
+    const n = Number(h) || 0;
+    for (let i = RESOLUTIONS.length - 1; i >= 0; i--) {
+      if (RESOLUTIONS[i].height <= n) return RESOLUTIONS[i].height;
+    }
+    return RESOLUTIONS[0].height;
   }
 
   get current() {
-    return this.qualities[this.currentIndex];
+    const height = this.height;
+    const fps = this.fps;
+    return { height, fps, bitrate: bitrateFor(height, fps), label: resolutionLabel(height) };
+  }
+
+  get profile() {
+    return normalizeProfile(this.current);
   }
 
   /* Потолок качества по экрану/устройству (например, телефон 720p). */
@@ -54,26 +88,53 @@ export class AdaptiveQualityController {
     const limit = Number(maxHeight) || 0;
     if (limit <= 0) return;
     this.deviceMaxHeight = limit;
-    const capIdx = this.qualities.indexOf(qualityForMaxHeight(limit));
-    if (capIdx > this.currentIndex && !this.manual) {
-      this.currentIndex = capIdx;
+    const cap = this._clampHeight(limit);
+    if (cap < this.height && !this.manual) {
+      this.height = cap;
       this.lastSwitchAt = this.now();
       this.onRequest(this.current, 'device');
     }
   }
 
   /* Ручной выбор зрителя: отключает автоматику. */
-  requestManual(height) {
-    const q = qualityByHeight(height);
-    if (!q) return false;
+  requestManual(height, fps) {
+    const h = Number(height);
+    if (!RESOLUTIONS.some((r) => r.height === h)) return false;
+    const f = FPS_OPTIONS.includes(Number(fps)) ? Number(fps) : this.fps;
     this.manual = true;
-    const idx = this.qualities.indexOf(q);
-    if (idx !== this.currentIndex) {
-      this.currentIndex = idx;
+    if (h !== this.height || f !== this.fps) {
+      this.height = h;
+      this.fps = f;
       this.lastSwitchAt = this.now();
-      this.onRequest(q, 'manual');
+      this.onRequest(this.current, 'manual');
     }
     return true;
+  }
+
+  /* Ведущий зафиксировал профиль: автоматика молчит. */
+  setLocked(locked) {
+    this.locked = !!locked;
+    if (this.locked) { this.badStreak = 0; this.goodStreak = 0; }
+  }
+
+  /* Применить подтверждённый отправителем профиль. */
+  confirmApplied(height, fps) {
+    const h = Number(height);
+    if (!RESOLUTIONS.some((r) => r.height === h)) return;
+    const f = FPS_OPTIONS.includes(Number(fps)) ? Number(fps) : this.fps;
+    if (h !== this.height || f !== this.fps) {
+      this.lastSwitchAt = this.now();
+      this.height = h;
+      this.fps = f;
+    }
+    this.badStreak = 0;
+    this.goodStreak = 0;
+  }
+
+  /* Сообщить, что запрошенный профиль не применён. */
+  requestFailed() {
+    this.goodStreak = 0;
+    this.badStreak = 0;
   }
 
   /* Вернуть автоматику (например, после переподключения). */
@@ -83,65 +144,64 @@ export class AdaptiveQualityController {
     this.goodStreak = 0;
   }
 
-  /* Применить подтверждённый отправителем профиль (quality-applied). */
-  confirmApplied(height) {
-    const q = qualityByHeight(height);
-    if (!q) return;
-    const idx = this.qualities.indexOf(q);
-    if (idx >= 0) {
-      if (idx !== this.currentIndex) {
-        // Новый профиль: даём потоку время устояться, чтобы не
-        // снижать качество сразу после переключения.
-        this.lastSwitchAt = this.now();
-      }
-      this.currentIndex = idx;
-      this.badStreak = 0;
-      this.goodStreak = 0;
-    }
-  }
-
-  /* Сообщить, что запрошенный профиль не применён. */
-  requestFailed() {
-    this.goodStreak = 0;
-    this.badStreak = 0;
-  }
-
   /* Один замер статистики (обычно раз в секунду).
-     sample: { lossPct, rttMs, jitterMs, fps, framesDecoded? }.
+     sample: {
+       lossPct, rttMs, jitterMs,            // null/undefined = неизвестно
+       fps,                                  // фактический FPS декодирования
+       framesDecoded, framesDropped,
+       qualityLimitationReason,              // 'none'|'cpu'|'bandwidth'|'other'
+       availableOutgoingBitrate
+     }
      Возвращает запрошенный профиль или null. */
   noteSample(sample) {
-    if (this.manual) return null;
+    if (this.manual || this.locked) return null;
     const s = sample || {};
-    const q = this.current;
-    const loss = Number(s.lossPct) || 0;
-    const rtt = Number.isFinite(s.rttMs) ? s.rttMs : 0;
-    const jitter = Number.isFinite(s.jitterMs) ? s.jitterMs : 0;
-    // Телефон (iPhone/Safari) часто декодирует 25–30 к/с даже при цели 60.
-    // Это не сбой связи, поэтому порог FPS считаем от 30 к/с, а не от 60.
-    const fpsTarget = Math.min(q.fps, 30);
-    const fpsKnown = Number.isFinite(s.fps) && s.fps > 0;
     const now = this.now();
     const since = now - this.lastSwitchAt;
 
-    const bad = loss > ADAPTIVE_DEFAULTS.downLossPct ||
-      rtt > ADAPTIVE_DEFAULTS.downRttMs ||
-      jitter > ADAPTIVE_DEFAULTS.downJitterMs ||
-      (fpsKnown && s.fps < fpsTarget * ADAPTIVE_DEFAULTS.downFpsRatio);
-    const good = loss < ADAPTIVE_DEFAULTS.upLossPct &&
-      rtt < ADAPTIVE_DEFAULTS.upRttMs &&
-      jitter < ADAPTIVE_DEFAULTS.upJitterMs &&
-      fpsKnown && s.fps >= fpsTarget * ADAPTIVE_DEFAULTS.upFpsRatio;
+    const lossKnown = Number.isFinite(s.lossPct);
+    const rttKnown = Number.isFinite(s.rttMs);
+    const jitterKnown = Number.isFinite(s.jitterMs);
+    const fpsKnown = Number.isFinite(s.fps) && s.fps > 0;
+    const limitation = typeof s.qualityLimitationReason === 'string' ? s.qualityLimitationReason : '';
+
+    const loss = lossKnown ? s.lossPct : 0;
+    const rtt = rttKnown ? s.rttMs : 0;
+    const jitter = jitterKnown ? s.jitterMs : 0;
+
+    // Цель по FPS — выбранная, а не «не выше 30».
+    const fpsTarget = this.fps;
+
+    const netBad = (lossKnown && loss > ADAPTIVE_DEFAULTS.downLossPct) ||
+      (rttKnown && rtt > ADAPTIVE_DEFAULTS.downRttMs) ||
+      (jitterKnown && jitter > ADAPTIVE_DEFAULTS.downJitterMs);
+    const fpsBad = fpsKnown && s.fps < fpsTarget * ADAPTIVE_DEFAULTS.downFpsRatio;
+    const cpuBad = limitation === 'cpu' || limitation === 'other';
+
+    const netGood = (!lossKnown || loss < ADAPTIVE_DEFAULTS.upLossPct) &&
+      (!rttKnown || rtt < ADAPTIVE_DEFAULTS.upRttMs) &&
+      (!jitterKnown || jitter < ADAPTIVE_DEFAULTS.upJitterMs);
+    const fpsGood = fpsKnown && s.fps >= fpsTarget * ADAPTIVE_DEFAULTS.upFpsRatio;
+    const limGood = !limitation || limitation === 'none';
+
+    const anyKnown = lossKnown || rttKnown || jitterKnown || fpsKnown || !!limitation;
+    if (!anyKnown) return null;
+
+    const bad = netBad || fpsBad || cpuBad;
+    const good = netGood && fpsGood && limGood;
 
     if (bad) {
       this.badStreak++;
       this.goodStreak = 0;
       if (this.badStreak >= ADAPTIVE_DEFAULTS.downStreak && since >= ADAPTIVE_DEFAULTS.minDownIntervalMs) {
-        const nextIdx = Math.min(this.qualities.length - 1, this.currentIndex + 1);
         this.badStreak = 0;
-        if (nextIdx !== this.currentIndex) {
-          this.currentIndex = nextIdx;
+        const next = this._stepDown({ netBad, fpsBad, cpuBad, limitation });
+        if (next) {
+          this.height = next.height;
+          this.fps = next.fps;
           this.lastSwitchAt = now;
           this.autoDowngrades++;
+          this.lastReason = next.reason;
           this.onRequest(this.current, 'auto-down');
           return this.current;
         }
@@ -153,18 +213,55 @@ export class AdaptiveQualityController {
     if (good) {
       this.goodStreak++;
       if (this.goodStreak >= ADAPTIVE_DEFAULTS.upStreak && since >= ADAPTIVE_DEFAULTS.minUpIntervalMs) {
-        const nextIdx = Math.max(0, this.currentIndex - 1);
         this.goodStreak = 0;
-        if (nextIdx !== this.currentIndex && this.qualities[nextIdx].height <= this.deviceMaxHeight) {
-          this.currentIndex = nextIdx;
+        const next = this._stepUp();
+        if (next) {
+          this.height = next.height;
+          this.fps = next.fps;
           this.lastSwitchAt = now;
           this.autoDowngrades = Math.max(0, this.autoDowngrades - 1);
+          this.lastReason = next.reason;
           this.onRequest(this.current, 'auto-up');
           return this.current;
         }
       }
     } else {
       this.goodStreak = 0;
+    }
+    return null;
+  }
+
+  /* Шаг вниз. При перегрузке процессора сначала снижаем FPS — разрешение
+     при этом не трогаем, пока есть куда снижать частоту. */
+  _stepDown({ netBad, fpsBad, cpuBad, limitation }) {
+    const preferFps = (cpuBad || fpsBad) && !netBad;
+    if (preferFps) {
+      const lowerFps = nextLower(FPS_LADDER, this.fps);
+      if (lowerFps !== this.fps) {
+        return { height: this.height, fps: lowerFps, reason: 'cpu' };
+      }
+      const lowerH = nextLower(RESOLUTION_LADDER, this.height);
+      if (lowerH !== this.height) return { height: lowerH, fps: this.fps, reason: 'cpu' };
+      return null;
+    }
+    // Сеть: снижаем разрешение, а если оно уже минимальное — FPS.
+    const lowerH = nextLower(RESOLUTION_LADDER, this.height);
+    if (lowerH !== this.height) return { height: lowerH, fps: this.fps, reason: limitation || 'bandwidth' };
+    const lowerFps = nextLower(FPS_LADDER, this.fps);
+    if (lowerFps !== this.fps) return { height: this.height, fps: lowerFps, reason: 'bandwidth' };
+    return null;
+  }
+
+  _stepUp() {
+    // Сначала возвращаем разрешение (в пределах потолка устройства),
+    // затем частоту кадров.
+    const higherH = nextHigher(RESOLUTION_LADDER, this.height);
+    if (higherH !== this.height && higherH <= this.deviceMaxHeight) {
+      return { height: higherH, fps: this.fps, reason: 'auto-up' };
+    }
+    const higherFps = nextHigher(FPS_LADDER, this.fps);
+    if (higherFps !== this.fps && higherFps <= this.maxFps) {
+      return { height: this.height, fps: higherFps, reason: 'auto-up' };
     }
     return null;
   }

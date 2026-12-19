@@ -1,10 +1,17 @@
-/* Захват экрана и звука в WebView2 (Chromium) и перечисление устройств.
+﻿/* Захват экрана и звука в WebView2 (Chromium) и перечисление устройств.
    getDisplayMedia показывает системный выбор источника WebView2: можно
    выбрать весь экран, конкретный монитор или отдельное окно. Список
    мониторов и окон из Rust и параметр displaySurface лишь помогают
-   выбрать нужное. */
+   выбрать нужное.
+
+   Обработка микрофона (шумоподавление, эхоподавление, АРУ) настраивается
+   отдельно и НИКОГДА не применяется к системному звуку. */
 
 import { listCaptureSources } from './tauri.js';
+import {
+  micProcessingSupport, buildMicConstraints, readMicProcessing, micProcessingMatches, setContentHint,
+} from '../shared/webrtc/mic-processing.js';
+export { micProcessingSupport, buildMicConstraints, readMicProcessing, micProcessingMatches, setContentHint };
 
 export function isCaptureSupported() {
   return !!(navigator.mediaDevices && typeof navigator.mediaDevices.getDisplayMedia === 'function');
@@ -38,24 +45,15 @@ export async function listAudioDevices() {
   return out;
 }
 
-const MIC_AUDIO = {
-  echoCancellation: true,
-  noiseSuppression: true,
-  autoGainControl: true,
-  channelCount: { ideal: 1 },
-  sampleRate: { ideal: 48000 },
-};
-
 /* Микрофон отправителя (голос). Возвращает поток или null, если доступа
    нет — трансляция экрана всё равно продолжится. */
-export async function acquireMic(deviceId) {
+export async function acquireMic(deviceId, options = {}) {
   if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) return { stream: null, error: null };
+  const opts = { ...options, deviceId: deviceId || options.deviceId || '' };
   const attempts = [];
-  if (deviceId) {
-    attempts.push({ audio: { ...MIC_AUDIO, deviceId: { exact: deviceId } }, video: false });
-  }
-  attempts.push({ audio: MIC_AUDIO, video: false });
-  attempts.push({ audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true }, video: false });
+  if (opts.deviceId) attempts.push({ audio: buildMicConstraints(opts), video: false });
+  attempts.push({ audio: buildMicConstraints(opts), video: false });
+  attempts.push({ audio: { echoCancellation: opts.echoCancellation !== false, noiseSuppression: opts.noiseSuppression !== false, autoGainControl: opts.autoGainControl !== false }, video: false });
   attempts.push({ audio: true, video: false });
   let lastErr = null;
   for (const constraints of attempts) {
@@ -76,9 +74,10 @@ export async function acquireMic(deviceId) {
 }
 
 /* Захват экрана/окна. source: { kind: 'monitor'|'window'|'', title } —
-   подсказка для системного выбора. Возвращает { stream, videoTrack,
-   screenAudioTrack, settings }. Ошибку пользователя (отмена) пробрасываем. */
-export async function acquireDisplay({ source, fps = 60, qualityHeight = 1080, systemAudio = true } = {}) {
+   подсказка для системного выбора. contentHint: 'detail' (рабочий стол,
+   документы, таблицы) или 'motion' (игры, видео). Возвращает
+   { stream, videoTrack, screenAudioTrack, settings }. */
+export async function acquireDisplay({ source, fps = 60, qualityHeight = 1080, systemAudio = true, contentHint = 'detail' } = {}) {
   if (!isCaptureSupported()) {
     const err = new Error('getDisplayMedia недоступен в этом WebView2');
     err.name = 'NotSupportedError';
@@ -97,6 +96,8 @@ export async function acquireDisplay({ source, fps = 60, qualityHeight = 1080, s
   // пробуем от подробных к простым. Отмену пользователем не повторяем.
   const attempts = [];
   if (systemAudio) {
+    // Системный звук — без голосовой обработки: музыка и видео должны
+    // идти как есть.
     attempts.push({ video: videoWithHint, audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false } });
     attempts.push({ video: baseVideo, audio: true });
   }
@@ -126,7 +127,7 @@ export async function acquireDisplay({ source, fps = 60, qualityHeight = 1080, s
     err.name = 'NotFoundError';
     throw err;
   }
-  try { videoTrack.contentHint = 'detail'; } catch { try { videoTrack.contentHint = 'motion'; } catch { /* необязательно */ } }
+  setContentHint(videoTrack, contentHint);
   const screenAudioTrack = stream.getAudioTracks()[0] || null;
   if (screenAudioTrack) {
     try { screenAudioTrack.contentHint = 'music'; } catch { /* необязательно */ }
@@ -134,3 +135,4 @@ export async function acquireDisplay({ source, fps = 60, qualityHeight = 1080, s
   const settings = typeof videoTrack.getSettings === 'function' ? videoTrack.getSettings() : {};
   return { stream, videoTrack, screenAudioTrack, settings };
 }
+

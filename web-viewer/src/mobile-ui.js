@@ -42,7 +42,12 @@ export class ViewerUI {
       statPath: $('statPath'),
       statJitter: $('statJitter'),
       statDropped: $('statDropped'),
+      statLatency: $('statLatency'),
       statRoomState: $('statRoomState'),
+      qualityPick: $('qualityPick'),
+      pickResolution: $('pickResolution'),
+      pickFps: $('pickFps'),
+      btnApplyQuality: $('btnApplyQuality'),
       controls: $('controls'),
       btnMute: $('btnMute'),
       btnMic: $('btnMic'),
@@ -133,14 +138,16 @@ export class ViewerUI {
     this._setText(this.el.statQuality, quality.label);
     if (this.el.statQuality.dataset.level !== quality.key) this.el.statQuality.dataset.level = quality.key;
     this._setText(this.el.statResolution, s.resolution || '—');
-    this._setText(this.el.statFps, s.width ? Math.round(s.fps) + ' к/с' : '—');
-    this._setText(this.el.statBitrate, s.bitrateMbps > 0 ? s.bitrateMbps.toFixed(1) + ' Мбит/с' : '—');
-    this._setText(this.el.statRtt, s.rttMs == null ? '—' : s.rttMs + ' мс');
-    this._setText(this.el.statLoss, (Number(s.lossPct) || 0).toFixed(1) + '%');
+    // Неизвестные показатели показываем как «Недоступно», а не как ноль.
+    this._setText(this.el.statFps, s.fps == null ? 'Недоступно' : Math.round(s.fps) + ' к/с');
+    this._setText(this.el.statBitrate, s.bitrateMbps == null ? 'Недоступно' : (s.bitrateMbps > 0 ? s.bitrateMbps.toFixed(1) + ' Мбит/с' : '—'));
+    this._setText(this.el.statRtt, s.rttMs == null ? 'Недоступно' : s.rttMs + ' мс');
+    this._setText(this.el.statLoss, s.lossPct == null ? 'Недоступно' : (Number(s.lossPct) || 0).toFixed(1) + '%');
     this._setText(this.el.statCodec, s.codec || '—');
     this._setText(this.el.statPath, s.path ? (s.path === 'TURN' ? 'TURN (ретранслятор)' : 'P2P (напрямую)') : '—');
-    this._setText(this.el.statJitter, s.jitterMs == null ? '—' : s.jitterMs + ' мс');
-    this._setText(this.el.statDropped, String(s.framesDropped || 0));
+    this._setText(this.el.statJitter, s.jitterMs == null ? 'Недоступно' : s.jitterMs + ' мс');
+    this._setText(this.el.statDropped, s.framesDropped == null ? 'Недоступно' : String(s.framesDropped));
+    this._setText(this.el.statLatency, s.rttMs == null ? 'Недоступно' : s.rttMs + ' мс');
     this._setText(this.el.statRoomState, roomState || '—');
   }
 
@@ -199,6 +206,34 @@ export class ViewerUI {
 
   setPortraitHint(visible) {
     this._setHidden(this.el.rotateHint, !visible);
+  }
+
+  /* Ручной выбор качества: показываем только когда ведущий разрешил. */
+  setQualityPicker(visible, resolutions, fpsOptions, selected) {
+    this._setHidden(this.el.qualityPick, !visible);
+    if (!visible) return;
+    if (this.el.pickResolution.options.length !== resolutions.length) {
+      this.el.pickResolution.textContent = '';
+      for (const r of resolutions) {
+        const opt = document.createElement('option');
+        opt.value = String(r.height);
+        opt.textContent = r.label;
+        this.el.pickResolution.appendChild(opt);
+      }
+    }
+    if (this.el.pickFps.options.length !== fpsOptions.length) {
+      this.el.pickFps.textContent = '';
+      for (const f of fpsOptions) {
+        const opt = document.createElement('option');
+        opt.value = String(f);
+        opt.textContent = `${f} к/с`;
+        this.el.pickFps.appendChild(opt);
+      }
+    }
+    if (selected) {
+      this.el.pickResolution.value = String(selected.height);
+      this.el.pickFps.value = String(selected.fps);
+    }
   }
 
   toast(text, ms = 3200) {

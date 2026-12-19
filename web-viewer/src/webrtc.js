@@ -1,14 +1,17 @@
-/* WebRTC-приёмник Web Viewer: RTCPeerConnection, входящие дорожки,
+﻿/* WebRTC-приёмник Web Viewer: RTCPeerConnection, входящие дорожки,
    ответ на offer отправителя, ICE-кандидаты, DataChannel и сбор
    статистики через getStats(). Видео и звук идут напрямую (P2P). */
 
 import {
   parseControlMessage, buildQualityRequest, buildHello,
 } from '../shared/protocol/control.js';
-import { PROTOCOL_VERSION, DEFAULT_STUN } from '../shared/constants/index.js';
+import { PROTOCOL_VERSION, DEFAULT_STUN, RESOLUTIONS, FPS_OPTIONS, bitrateFor, normalizeProfile, resolutionLabel } from '../shared/constants/index.js';
 import {
   addRemoteIceCandidate, addCandidateToCounts, formatCandidateCounts,
 } from '../shared/webrtc/ice.js';
+import { orderedVideoCodecs, applyVideoCodecPreferences } from '../shared/webrtc/codecs.js';
+import { findAudioRecvMid, viewerMicDirection } from '../shared/webrtc/audio-routing.js';
+export { findAudioRecvMid };
 
 export function pcState(pc) {
   if (!pc) return 'closed';
@@ -23,59 +26,21 @@ export function pcState(pc) {
 }
 
 /* Выбор видеокодека на стороне зрителя (перед createAnswer).
-   Safari/iOS оставляем H.264 (так надёжнее на iPhone/iPad). Остальным
-   браузерам (Chrome, Яндекс Браузер, Edge, Firefox) ставим VP8 первым:
-   он лучше поддерживается в разных сборках Chromium и легче декодируется. */
+   Тот же порядок, что и у отправителя: H.264 Baseline → прочие H.264 →
+   VP8 → VP9 → AV1. Приоритет — по фактическим возможностям браузера
+   (getCapabilities), а не только по User-Agent. */
 export function preferViewerVideoCodecs(pc) {
   try {
     if (!pc || typeof pc.getTransceivers !== 'function') return;
-    const ua = typeof navigator !== 'undefined' && navigator.userAgent ? navigator.userAgent : '';
-    const isIOS = /iPad|iPhone|iPod/.test(ua) ||
-      (/Macintosh/.test(ua) && typeof navigator !== 'undefined' && navigator.maxTouchPoints > 1);
-    const isSafari = /Safari/i.test(ua) && !/Chrome|Chromium|YaBrowser|Edg|OPR|Firefox/i.test(ua);
-    if (isIOS || isSafari) return;
     const getCaps = (typeof RTCRtpReceiver !== 'undefined' && RTCRtpReceiver.getCapabilities)
       ? RTCRtpReceiver.getCapabilities.bind(RTCRtpReceiver)
       : (typeof RTCRtpSender !== 'undefined' && RTCRtpSender.getCapabilities
         ? RTCRtpSender.getCapabilities.bind(RTCRtpSender) : null);
     if (!getCaps) return;
-    const all = (getCaps('video') || {}).codecs || [];
-    if (!all.length) return;
-    const mime = (c) => (c.mimeType || '').toLowerCase();
-    const vp8 = all.filter((c) => mime(c) === 'video/vp8');
-    if (!vp8.length) return;
-    const h264 = all.filter((c) => mime(c) === 'video/h264');
-    const vp9 = all.filter((c) => mime(c) === 'video/vp9');
-    const av1 = all.filter((c) => mime(c) === 'video/av1');
-    const rtx = all.filter((c) => mime(c) === 'video/rtx');
-    const red = all.filter((c) => mime(c) === 'video/red');
-    const ulpfec = all.filter((c) => mime(c) === 'video/ulpfec');
-    const chosen = [...vp8, ...h264, ...vp9, ...av1, ...rtx, ...red, ...ulpfec];
-    for (const tr of pc.getTransceivers()) {
-      if (!tr || !tr.receiver || !tr.receiver.track || tr.receiver.track.kind !== 'video') continue;
-      if (tr.direction !== 'recvonly' && tr.direction !== 'sendrecv') continue;
-      if (typeof tr.setCodecPreferences !== 'function') continue;
-      try { tr.setCodecPreferences(chosen); } catch { /* останется выбор браузера */ }
-    }
+    const ordered = orderedVideoCodecs(getCaps);
+    if (!ordered.length) return;
+    applyVideoCodecPreferences(pc, ordered);
   } catch { /* необязательная настройка */ }
-}
-
-/* mid аудио-раздела в SDP, который отправитель пометил как recvonly:
-   именно в него зритель может отправить свой микрофон. */
-export function findAudioRecvMid(sdp) {
-  let cur = null;
-  for (const raw of String(sdp || '').split(/\r?\n/)) {
-    const line = raw.trim();
-    if (line.startsWith('m=')) {
-      if (cur && cur.audio && cur.dir === 'recvonly' && cur.mid) return cur.mid;
-      cur = { audio: line.startsWith('m=audio '), mid: '', dir: 'sendrecv' };
-    } else if (cur) {
-      if (line.startsWith('a=mid:')) cur.mid = line.slice(6).trim();
-      else if (line === 'a=sendonly' || line === 'a=recvonly' || line === 'a=sendrecv' || line === 'a=inactive') cur.dir = line.slice(2);
-    }
-  }
-  if (cur && cur.audio && cur.dir === 'recvonly' && cur.mid) return cur.mid;
-  return '';
 }
 
 export class ViewerPeer {
@@ -97,6 +62,7 @@ export class ViewerPeer {
     this.lastStats = null;
     this.prev = null;
     this.closed = false;
+    this.micAllowed = false;
     this.ice = { local: {}, remote: {}, remoteSeen: new Set(), errors: [] };
   }
 
@@ -245,7 +211,7 @@ export class ViewerPeer {
   /* Трансивер, в который зритель может отправить свой микрофон.
      Отправитель добавляет в offer отдельный аудио-раздел «recvonly»;
      на стороне зрителя он виден как аудио-трансивер с направлением
-     sendonly. */
+     sendonly. Ищем его строго по mid из SDP. */
   micTransceiver() {
     const pc = this.pc;
     if (!pc || typeof pc.getTransceivers !== 'function') return null;
@@ -253,34 +219,34 @@ export class ViewerPeer {
       const trs = pc.getTransceivers().filter(Boolean);
       const sdp = pc.remoteDescription ? pc.remoteDescription.sdp : '';
       const mid = findAudioRecvMid(sdp);
-      if (mid) {
-        const byMid = trs.find((t) => t.mid != null && String(t.mid) === String(mid));
-        if (byMid) return byMid;
-      }
-      // Safari может не заполнить mid до применения ответа. У зрителя
-      // нет своих аудиодорожек, поэтому подходит любой аудио-трансивер.
-      return trs.find((t) => t.receiver && t.receiver.track && t.receiver.track.kind === 'audio') ||
-        trs.find((t) => t.sender && t.sender.track && t.sender.track.kind === 'audio') || null;
+      if (!mid) return null;
+      const byMid = trs.find((t) => t.mid != null && String(t.mid) === String(mid));
+      return byMid || null;
     } catch {
       return null;
     }
   }
 
+  /* Зритель принимает микрофон и системный звук ведущего и (только если
+     это разрешено) отправляет свой микрофон в один конкретный трансивер.
+     Остальные аудиотрансиверы не трогаем: их направления заданы
+     отправителем (sendonly → у зрителя recvonly). */
   prepareMicTransceiver() {
     const pc = this.pc;
     const tr = this.micTransceiver();
     if (!tr) return null;
-    let list = [tr];
-    try {
-      if (pc && typeof pc.getTransceivers === 'function') list = pc.getTransceivers().filter(Boolean);
-    } catch { list = [tr]; }
-    for (const t of list) {
-      if (!t || !t.receiver || !t.receiver.track || t.receiver.track.kind !== 'audio') continue;
-      if (t.direction !== 'sendonly') {
-        try { t.direction = 'sendonly'; } catch { /* необязательно */ }
-      }
+    // Отправку микрофона включаем только по явному разрешению ведущего.
+    const want = viewerMicDirection(this.micAllowed);
+    if (tr.direction !== want) {
+      try { tr.direction = want; } catch { /* необязательно */ }
     }
     return tr;
+  }
+
+  /* Разрешение ведущего на микрофон зрителя (из сообщения mode). */
+  setMicAllowed(allowed) {
+    this.micAllowed = allowed === true;
+    if (!this.micAllowed) this.disableMic().catch(() => {});
   }
 
   hasMicTransceiver() {
@@ -294,6 +260,7 @@ export class ViewerPeer {
      подменяем дорожку у уже согласованного аудио-отправителя. */
   async enableMic(track) {
     if (this.closed || !track) return false;
+    if (!this.micAllowed) return false;
     const tr = this.micTransceiver();
     if (!tr) return false;
     if (tr.direction !== 'sendonly') {
@@ -338,10 +305,12 @@ export class ViewerPeer {
     for (const c of list) await this.addIce(pc, c);
   }
 
-  sendQuality(height) {
+  /* Запрос профиля (разрешение + FPS). Принимает объект профиля или
+     число (тогда FPS берётся по умолчанию). */
+  sendQuality(profile) {
     if (!this.dc || this.dc.readyState !== 'open') return false;
     try {
-      this.dc.send(JSON.stringify(buildQualityRequest(height)));
+      this.dc.send(JSON.stringify(buildQualityRequest(profile)));
       return true;
     } catch {
       return false;
@@ -376,25 +345,30 @@ export class ViewerPeer {
       ts: now,
       resolution: '',
       width: 0, height: 0,
-      fps: 0,
-      bitrateMbps: 0,
+      fps: null,
+      bitrateMbps: null,
       rttMs: null,
       jitterMs: null,
-      lossPct: 0,
-      framesDropped: 0,
+      lossPct: null,
+      framesDropped: null,
+      framesDecoded: null,
       codec: '',
       path: '',
       availableOutgoingBitrate: null,
+      qualityLimitationReason: '',
     };
 
     if (inbound) {
       out.width = inbound.frameWidth || 0;
       out.height = inbound.frameHeight || 0;
       out.resolution = out.width && out.height ? `${out.width}×${out.height}` : '';
-      out.fps = Number(inbound.framesPerSecond) || 0;
-      out.framesDropped = Number(inbound.framesDropped) || 0;
+      out.fps = Number.isFinite(inbound.framesPerSecond) && inbound.framesPerSecond > 0
+        ? Number(inbound.framesPerSecond) : null;
+      out.framesDropped = Number.isFinite(inbound.framesDropped) ? Number(inbound.framesDropped) : null;
       const framesDecoded = Number(inbound.framesDecoded) || 0;
+      out.framesDecoded = Number.isFinite(inbound.framesDecoded) ? framesDecoded : null;
       out.jitterMs = typeof inbound.jitter === 'number' ? Math.round(inbound.jitter * 1000) : null;
+      if (typeof inbound.qualityLimitationReason === 'string') out.qualityLimitationReason = inbound.qualityLimitationReason;
       if (inbound.codecId) {
         const c = codecs.get('codec:' + inbound.codecId);
         if (c && c.mimeType) out.codec = c.mimeType.replace(/^video\//i, '').toUpperCase();
@@ -409,15 +383,15 @@ export class ViewerPeer {
       }
       // Safari не всегда отдаёт framesPerSecond — считаем FPS сами
       // по приросту декодированных кадров.
-      if (!out.fps && prev && prev.ts && framesDecoded >= (prev.framesDecoded || 0)) {
+      if (out.fps == null && prev && prev.ts && framesDecoded >= (prev.framesDecoded || 0)) {
         const dt = (now - prev.ts) / 1000;
         if (dt > 0.2) {
           const df = framesDecoded - (prev.framesDecoded || 0);
           if (df >= 0) out.fps = df / dt;
         }
       }
-      const lost = Number(inbound.packetsLost) || 0;
-      const received = Number(inbound.packetsReceived) || 0;
+      const lost = Number(inbound.packetsLost);
+      const received = Number(inbound.packetsReceived);
       if (prev && Number.isFinite(lost) && Number.isFinite(received) &&
           lost >= prev.lost && received >= prev.received) {
         const dLost = lost - prev.lost;
@@ -427,8 +401,8 @@ export class ViewerPeer {
       this.prev = {
         ts: now,
         bytesReceived: Number(inbound.bytesReceived) || 0,
-        packetsLost: lost,
-        packetsReceived: received,
+        packetsLost: Number.isFinite(lost) ? lost : 0,
+        packetsReceived: Number.isFinite(received) ? received : 0,
         framesDecoded,
       };
     }
@@ -487,23 +461,23 @@ export class ViewerPeer {
 export function computeDeviceMaxHeight({ saveData = false, effectiveType = '', cores = 8, mobile = false, longSideCss = 900, dpr = 1 } = {}) {
   if (saveData || /^(slow-2g|2g)$/.test(effectiveType)) return 360;
   if (effectiveType === '3g') return 480;
-  if (mobile) {
-    // Телефонам (включая iPhone) по умолчанию даём Full HD 1920×1080:
-    // современные экраны и декодеры его тянут. При плохой сети качество
-    // снизит адаптация, поэтому число ядер здесь не ограничивает.
-    void cores; void longSideCss; void dpr;
-    return 1080;
-  }
+  // Разумный стартовый потолок: телефон получает 1080p, компьютер 1440p.
+  // Это только стартовая точка — дальше адаптация идёт по фактическим
+  // показателям декодирования и сети, а зритель может выбрать выше, если
+  // ведущий разрешил. Модель телефона и размеры экрана не являются
+  // единственным критерием.
+  void cores; void longSideCss; void dpr;
+  if (mobile) return 1080;
   return 1440;
 }
 
 export function qualityLevelFromStats(s) {
   if (!s) return { key: 'unknown', label: '—' };
-  const loss = Number(s.lossPct) || 0;
-  const rtt = s.rttMs == null ? 0 : s.rttMs;
-  const jitter = s.jitterMs == null ? 0 : s.jitterMs;
-  if (loss > 8 || rtt > 700 || jitter > 150) return { key: 'poor', label: 'Плохое' };
-  if (loss > 3 || rtt > 350 || jitter > 70) return { key: 'weak', label: 'Слабое' };
-  if (loss > 1 || rtt > 200 || jitter > 30) return { key: 'fair', label: 'Хорошее' };
+  const loss = Number.isFinite(s.lossPct) ? s.lossPct : null;
+  const rtt = s.rttMs == null ? null : s.rttMs;
+  const jitter = s.jitterMs == null ? null : s.jitterMs;
+  if ((loss != null && loss > 8) || (rtt != null && rtt > 700) || (jitter != null && jitter > 150)) return { key: 'poor', label: 'Плохое' };
+  if ((loss != null && loss > 3) || (rtt != null && rtt > 350) || (jitter != null && jitter > 70)) return { key: 'weak', label: 'Слабое' };
+  if ((loss != null && loss > 1) || (rtt != null && rtt > 200) || (jitter != null && jitter > 30)) return { key: 'fair', label: 'Хорошее' };
   return { key: 'good', label: 'Отличное' };
 }

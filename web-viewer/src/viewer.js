@@ -1,4 +1,4 @@
-/* Точка входа Web Viewer: разбор ссылки-приглашения, подключение к
+﻿/* Точка входа Web Viewer: разбор ссылки-приглашения, подключение к
    сигнализации, приём потока WebRTC, адаптация качества, мобильный UI. */
 
 import { CONFIG } from './config.js';
@@ -7,8 +7,9 @@ import { ViewerPlayer } from './player.js';
 import { ViewerPeer, computeDeviceMaxHeight, qualityLevelFromStats } from './webrtc.js';
 import { ViewerSignaling, buildAnswer, buildIce } from './signaling.js';
 import { AdaptiveQualityController } from '../shared/protocol/adaptive.js';
+import { QUALITY_FAIL_TEXT } from '../shared/protocol/control.js';
 import { parseInviteLocation, isValidRoomId, isValidToken } from '../shared/protocol/invite.js';
-import { DEFAULT_STUN, ERROR_MESSAGES } from '../shared/constants/index.js';
+import { DEFAULT_STUN, ERROR_MESSAGES, RESOLUTIONS, FPS_OPTIONS } from '../shared/constants/index.js';
 
 const ui = new ViewerUI();
 const isMobile = /Android|iPhone|iPad|iPod|Mobile/i.test(navigator.userAgent) ||
@@ -20,6 +21,9 @@ let signaling = null;
 let peer = null;
 let player = null;
 let quality = null;
+let hostMode = 'auto';
+let viewerQualityAllowed = true;
+let hostProfile = null;
 let iceServers = [...DEFAULT_STUN];
 let room = null;
 let sessionActive = false;
@@ -151,8 +155,10 @@ function init() {
   });
   quality = new AdaptiveQualityController({
     maxHeight,
+    fps: 30,
     onRequest: (q) => {
-      if (!peer || !peer.sendQuality(q.height)) return;
+      if (hostMode === 'fixed' || !viewerQualityAllowed) return;
+      if (!peer || !peer.sendQuality(q)) return;
     },
   });
 
@@ -341,16 +347,40 @@ function handleControl(msg) {
   switch (msg.type) {
     case 'dc-open': {
       // Сообщаем отправителю стартовый профиль под это устройство.
-      peer && peer.sendQuality(quality.current.height);
+      // В фиксированном режиме профиль задаёт ведущий — его и запрашиваем.
+      if (hostMode === 'fixed' && hostProfile) peer && peer.sendQuality(hostProfile);
+      else if (viewerQualityAllowed) peer && peer.sendQuality(quality.current);
       syncMicUi();
       break;
     }
+    case 'mode': {
+      hostMode = msg.mode === 'fixed' ? 'fixed' : 'auto';
+      viewerQualityAllowed = msg.allowViewerQuality !== false;
+      if (msg.profile) hostProfile = msg.profile;
+      // Микрофон зрителя разрешён только если ведущий явно включил его.
+      if (peer && typeof peer.setMicAllowed === 'function') peer.setMicAllowed(!!msg.allowViewerMic);
+      if (hostMode === 'fixed') {
+        quality.setLocked(true);
+        if (hostProfile) quality.confirmApplied(hostProfile.height, hostProfile.fps);
+      } else {
+        quality.setLocked(false);
+      }
+      if (hostMode === 'fixed' && hostProfile && peer && peer.dc && peer.dc.readyState === 'open') {
+        peer.sendQuality(hostProfile);
+      }
+      syncMicUi();
+      syncQualityPicker();
+      break;
+    }
     case 'quality-applied': {
-      quality.confirmApplied(msg.height);
+      quality.confirmApplied(msg.height, msg.fps);
+      syncQualityPicker();
       break;
     }
     case 'quality-failed': {
       quality.requestFailed();
+      ui.toast('Качество ' + (msg.label || '') + ' недоступно: ' + (QUALITY_FAIL_TEXT[msg.reason] || 'ограничение устройства'));
+      syncQualityPicker();
       break;
     }
     case 'stream-ended': {
@@ -368,6 +398,7 @@ function resetPeer() {
   if (peer) { peer.close(); peer = null; }
   stopStats();
   syncMicUi();
+  syncQualityPicker();
 }
 
 /* ------------------------- Микрофон зрителя ------------------------- */
@@ -386,11 +417,18 @@ function micSupported() {
 }
 
 function syncMicUi() {
-  // Кнопку показываем всегда, когда есть соединение: на iPhone/Safari
-  // поддержку микрофона проверим при нажатии и скажем, если он недоступен.
-  const available = !!(peer && !peer.closed);
+  // Микрофон зрителя — отдельный режим, включаемый только ведущим.
+  // По умолчанию кнопка скрыта и разрешение на микрофон не запрашивается.
+  const available = !!(peer && !peer.closed) && peer.micAllowed === true;
   const state = micOn ? 'on' : (micBusy ? 'busy' : (available ? 'off' : 'hidden'));
   ui.setMicState(state);
+}
+
+/* Ручной выбор качества доступен, только если ведущий разрешил и режим
+   не фиксированный. */
+function syncQualityPicker() {
+  const visible = !!(peer && !peer.closed) && hostMode !== 'fixed' && viewerQualityAllowed;
+  ui.setQualityPicker(visible, RESOLUTIONS.slice().reverse(), FPS_OPTIONS.slice().reverse(), quality.current);
 }
 
 /* Микрофон: на Safari часть ограничений может не поддержаться —
@@ -421,7 +459,11 @@ async function toggleViewerMic() {
     ui.toast('Микрофон выключен');
     return;
   }
-  if (!peer || peer.closed || typeof peer.hasMicTransceiver !== 'function' || !peer.hasMicTransceiver()) {
+  if (!peer || peer.closed || peer.micAllowed !== true) {
+    ui.toast('Ведущий не разрешил микрофон');
+    return;
+  }
+  if (typeof peer.hasMicTransceiver !== 'function' || !peer.hasMicTransceiver()) {
     ui.toast('Микрофон пока недоступен — дождитесь подключения');
     return;
   }
@@ -513,11 +555,16 @@ async function pollStats() {
     ui.setStats(s, lvl, roomLine);
     if (started) syncMicUi();
     if (started && quality && s.width > 0) {
+      // Неизвестные показатели передаём как null — контроллер пропускает
+      // соответствующую проверку, а не считает нулевые значения идеалом.
       quality.noteSample({
         lossPct: s.lossPct,
-        rttMs: s.rttMs == null ? 0 : s.rttMs,
-        jitterMs: s.jitterMs == null ? 0 : s.jitterMs,
+        rttMs: s.rttMs,
+        jitterMs: s.jitterMs,
         fps: s.fps,
+        framesDecoded: s.framesDecoded,
+        framesDropped: s.framesDropped,
+        qualityLimitationReason: s.qualityLimitationReason || '',
       });
     }
   } catch {
@@ -564,7 +611,10 @@ async function startWatch() {
   startStats();
   acquireWakeLock();
   syncMicUi();
-  if (peer && peer.dc && peer.dc.readyState === 'open') peer.sendQuality(quality.current.height);
+  syncQualityPicker();
+  if (peer && peer.dc && peer.dc.readyState === 'open' && viewerQualityAllowed) {
+    peer.sendQuality(hostMode === 'fixed' && hostProfile ? hostProfile : quality.current);
+  }
 }
 
 function fullReconnect() {
@@ -617,6 +667,19 @@ function bindUi() {
   });
   if (ui.el.btnMic) {
     ui.el.btnMic.addEventListener('click', () => { toggleViewerMic(); });
+  }
+  if (ui.el.btnApplyQuality) {
+    ui.el.btnApplyQuality.addEventListener('click', () => {
+      if (hostMode === 'fixed' || !viewerQualityAllowed) {
+        ui.toast('Ведущий запретил менять качество');
+        return;
+      }
+      const height = Number(ui.el.pickResolution.value);
+      const fps = Number(ui.el.pickFps.value);
+      if (!quality.requestManual(height, fps)) return;
+      if (peer) peer.sendQuality(quality.current);
+      ui.toast(`Запрошено ${quality.current.label}, ${fps} к/с`);
+    });
   }
   ui.el.volume.addEventListener('input', () => {
     player.setVolume(Number(ui.el.volume.value));

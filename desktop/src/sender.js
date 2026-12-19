@@ -1,4 +1,4 @@
-/* Отправитель (хост) Screen Share Desktop.
+﻿/* Отправитель (хост) Screen Share Desktop.
    Одна комната, один захваченный поток и отдельное RTCPeerConnection на
    каждого зрителя (чистый P2P: видео и звук идут напрямую, сервер
    сигнализации передаёт только SDP/ICE и управляющие сообщения).
@@ -6,15 +6,18 @@
    качества по запросу зрителя и сбор статистики. */
 
 import {
-  DEFAULT_STUN, QUALITIES, LIMITS, PROTOCOL_VERSION,
-  qualityByHeight, labelForHeight, ERROR_MESSAGES,
+  DEFAULT_STUN, LIMITS, PROTOCOL_VERSION,
+  labelForHeight, ERROR_MESSAGES,
   VOICE_BITRATE, SCREEN_AUDIO_MAX_BITRATE,
+  RESOLUTIONS, FPS_OPTIONS, bitrateFor, normalizeProfile, resolutionLabel,
+  MIN_BITRATE, MAX_BITRATE,
 } from '../shared/constants/index.js';
 import {
   SignalingSocket, buildAuthHost, buildOffer, buildIce, buildEnd, buildKick, buildApiUrl, buildRoomSettings,
 } from '../shared/protocol/signaling.js';
 import {
   parseControlMessage, buildQualityApplied, buildQualityFailed, buildStreamEnded, buildHello,
+  buildModeMessage, QUALITY_FAIL_TEXT,
 } from '../shared/protocol/control.js';
 import { buildInviteUrl, isValidRoomId, isValidToken } from '../shared/protocol/invite.js';
 import { normalizeSignalingBase } from '../shared/protocol/signaling.js';
@@ -23,7 +26,7 @@ import {
   addRemoteIceCandidate, addCandidateToCounts, formatCandidateCounts,
 } from '../shared/webrtc/ice.js';
 import { validateSettings } from './settings.js';
-import { acquireDisplay, acquireMic } from './capture.js';
+import { acquireDisplay, acquireMic, setContentHint, readMicProcessing, micProcessingMatches } from './capture.js';
 import {
   pcState, preferH264, preferOpus, setSenderParams, tuneAudioSender, stopStream, explainCaptureError,
 } from './rtc-utils.js';
@@ -98,8 +101,15 @@ export class HostSession {
     this.room = null;
     this.inviteUrl = '';
     this.qualityHeight = 1080;
-    this.fpsCap = 60;
-    this.viewerMicEnabled = true;
+    this.fpsCap = 30;
+    this.qualityMode = 'auto';
+    this.allowViewerQuality = true;
+    this.contentHint = 'detail';
+    this.maxBitrate = 0;
+    this.viewerMicEnabled = false;
+    this.micProcessing = { noiseSuppression: true, echoCancellation: true, autoGainControl: true };
+    this.availableOutgoingBps = null;
+    this.budgetNote = '';
 
     this.captureStream = null;
     this.videoTrack = null;
@@ -148,9 +158,18 @@ export class HostSession {
     this.signalFatal = false;
     this.lastError = '';
     this.reconnectAttempt = 0;
-    this.qualityHeight = qualityByHeight(settings.qualityHeight) ? settings.qualityHeight : 1080;
-    this.fpsCap = [15, 24, 30, 60].includes(settings.fpsCap) ? settings.fpsCap : 60;
-    this.viewerMicEnabled = settings.viewerMicEnabled !== false;
+    this.qualityHeight = RESOLUTIONS.some((r) => r.height === settings.qualityHeight) ? settings.qualityHeight : 1080;
+    this.fpsCap = FPS_OPTIONS.includes(settings.fpsCap) ? settings.fpsCap : 30;
+    this.qualityMode = settings.qualityMode === 'fixed' ? 'fixed' : 'auto';
+    this.allowViewerQuality = settings.allowViewerQuality !== false;
+    this.contentHint = settings.contentHint === 'motion' ? 'motion' : 'detail';
+    this.maxBitrate = Number.isFinite(Number(settings.maxBitrate)) ? Math.max(0, Number(settings.maxBitrate)) : 0;
+    this.viewerMicEnabled = settings.viewerMicEnabled === true;
+    this.micProcessing = {
+      noiseSuppression: settings.noiseSuppression !== false,
+      echoCancellation: settings.echoCancellation !== false,
+      autoGainControl: settings.autoGainControl !== false,
+    };
     this.sigBase = normalizeSignalingBase(settings.signalingBaseUrl);
     this.viewerBase = normalizeBaseUrl(settings.viewerBaseUrl);
     this.emit('state');
@@ -165,6 +184,7 @@ export class HostSession {
         fps: this.fpsCap,
         qualityHeight: this.qualityHeight,
         systemAudio: settings.systemAudio !== false,
+        contentHint: this.contentHint,
       });
     } catch (err) {
       this.starting = false;
@@ -195,7 +215,7 @@ export class HostSession {
     // 2. Микрофон (необязателен: без него трансляция всё равно идёт).
     let micNote = 'Микрофон выключен.';
     if (settings.micEnabled) {
-      const mic = await acquireMic(settings.micDeviceId);
+      const mic = await acquireMic(settings.micDeviceId, this.micProcessing);
       if (mic.stream) {
         this.micStream = mic.stream;
         this.micTrack = mic.stream.getAudioTracks()[0];
@@ -295,31 +315,102 @@ export class HostSession {
     }
   }
 
-  /* Ручной выбор качества отправителем: применяется ко всем зрителям и
-     становится качеством по умолчанию для новых. */
+  /* Профиль ведущего: разрешение + FPS + битрейт + тип контента.
+     В фиксированном режиме это единственный профиль для всех зрителей.
+     В автоматическом — стартовый профиль для новых зрителей. */
+  hostProfile() {
+    const height = RESOLUTIONS.some((r) => r.height === this.qualityHeight) ? this.qualityHeight : 1080;
+    const fps = FPS_OPTIONS.includes(this.fpsCap) ? this.fpsCap : 30;
+    let bitrate = bitrateFor(height, fps);
+    if (this.maxBitrate > 0) bitrate = Math.min(bitrate, this.maxBitrate);
+    bitrate = Math.max(MIN_BITRATE, Math.min(MAX_BITRATE, bitrate));
+    return normalizeProfile({ height, fps, bitrate, contentHint: this.contentHint });
+  }
+
+  /* Ручной выбор разрешения ведущим. В фиксированном режиме применяется
+     ко всем зрителям и становится профилем для новых; в автоматическом —
+     только для новых (у каждого зрителя своя адаптация). */
   setQuality(height) {
-    const q = qualityByHeight(height);
-    if (!q) return false;
-    this.qualityHeight = q.height;
-    for (const entry of this.peers.values()) this.applyPeerQuality(entry, q.height, { notify: true });
+    if (!RESOLUTIONS.some((r) => r.height === Number(height))) return false;
+    this.qualityHeight = Number(height);
+    if (this.active) this.applyHostProfileToPeers();
     this.emit('state');
     return true;
   }
 
-  /* Ограничение частоты кадров на ходу: применяется к захвату и всем
-     зрителям без остановки трансляции. */
+  /* Частота кадров ведущего: независима от разрешения. */
   setFpsCap(fps) {
-    const f = [15, 24, 30, 60].includes(Number(fps)) ? Number(fps) : this.fpsCap;
+    const f = FPS_OPTIONS.includes(Number(fps)) ? Number(fps) : this.fpsCap;
     this.fpsCap = f;
     if (!this.active) return true;
     if (this.videoTrack) {
       try { this.videoTrack.applyConstraints({ frameRate: { ideal: f, max: f } }).catch(() => {}); } catch { /* необязательно */ }
     }
-    for (const entry of this.peers.values()) {
-      if (!entry.closed) this.applyPeerQuality(entry, entry.qualityHeight || this.qualityHeight, { notify: false });
+    this.applyHostProfileToPeers();
+    this.emit('state');
+    return true;
+  }
+
+  setQualityMode(mode) {
+    this.qualityMode = mode === 'fixed' ? 'fixed' : 'auto';
+    if (this.active) {
+      this.applyHostProfileToPeers();
+      this.broadcastMode();
     }
     this.emit('state');
     return true;
+  }
+
+  setAllowViewerQuality(allow) {
+    this.allowViewerQuality = allow !== false;
+    if (this.active) this.broadcastMode();
+    this.emit('state');
+    return true;
+  }
+
+  setContentHint(hint) {
+    this.contentHint = hint === 'motion' ? 'motion' : 'detail';
+    if (this.videoTrack) setContentHint(this.videoTrack, this.contentHint);
+    if (this.active) this.applyHostProfileToPeers();
+    this.emit('state');
+    return true;
+  }
+
+  setMaxBitrate(bps) {
+    const n = Number(bps);
+    this.maxBitrate = Number.isFinite(n) && n > 0 ? Math.max(MIN_BITRATE, Math.min(MAX_BITRATE, Math.round(n))) : 0;
+    if (this.active) this.applyHostProfileToPeers();
+    this.emit('state');
+    return true;
+  }
+
+  /* Применить профиль ведущего к зрителям согласно режиму. */
+  applyHostProfileToPeers() {
+    const profile = this.hostProfile();
+    for (const entry of this.peers.values()) {
+      if (entry.closed) continue;
+      if (this.qualityMode === 'fixed') {
+        entry.lockedProfile = profile;
+        this.applyPeerQuality(entry, profile, { notify: true });
+      } else {
+        entry.lockedProfile = null;
+        // В автоматическом режиме профиль ведущего — только потолок для
+        // новых зрителей; уже подключённые сохраняют свой адаптированный.
+        if (!entry.qualityChosen) this.applyPeerQuality(entry, profile, { notify: true });
+      }
+    }
+  }
+
+  broadcastMode() {
+    const msg = buildModeMessage({
+      mode: this.qualityMode,
+      allowViewerQuality: this.allowViewerQuality,
+      allowViewerMic: this.viewerMicEnabled,
+      profile: this.hostProfile(),
+    });
+    for (const entry of this.peers.values()) {
+      if (!entry.closed) this.sendControl(entry, msg);
+    }
   }
 
   /* Название трансляции на ходу: обновляет комнату и сообщает зрителям. */
@@ -354,6 +445,7 @@ export class HostSession {
         fps: this.fpsCap,
         qualityHeight: this.qualityHeight,
         systemAudio: useSystemAudio,
+        contentHint: this.contentHint,
       });
     } catch (err) {
       const name = err && err.name ? err.name : '';
@@ -383,7 +475,7 @@ export class HostSession {
       try { if (entry.videoSender) await entry.videoSender.replaceTrack(newTrack); } catch { /* попробуем дальше */ }
       try { if (entry.screenAudioSender) await entry.screenAudioSender.replaceTrack(this.screenAudioTrack); } catch { /* звук необязателен */ }
       if (this.screenAudioTrack) tuneAudioSender(entry.screenAudioSender, SCREEN_AUDIO_MAX_BITRATE);
-      this.applyPeerQuality(entry, entry.qualityHeight || this.qualityHeight, { notify: false });
+      this.applyPeerQuality(entry, entry.requestedProfile || this.hostProfile(), { notify: false });
     }
 
     if (oldStream && oldStream !== newStream) {
@@ -424,7 +516,7 @@ export class HostSession {
       return { ok: true };
     }
     const settings = this.getSettings() || {};
-    const mic = await acquireMic(settings.micDeviceId);
+    const mic = await acquireMic(settings.micDeviceId, this.micProcessing);
     if (!this.active || this.closing) { stopStream(mic.stream); return { ok: false, error: 'cancelled' }; }
     const track = mic.stream && mic.stream.getAudioTracks ? mic.stream.getAudioTracks()[0] : null;
     if (!track) {
@@ -479,13 +571,62 @@ export class HostSession {
     return await this.switchSource({ systemAudio: true });
   }
 
-  /* Включить или выключить звук микрофонов зрителей у отправителя. */
+  /* Обработка микрофона на ходу: шумоподавление, эхоподавление, АРУ.
+     Меняем ограничения у работающей дорожки; если браузер не даёт —
+     пересоздаём микрофонный поток и подменяем дорожку через replaceTrack
+     во всех соединениях (трансляция и системный звук не прерываются). */
+  async setMicProcessing(patch = {}) {
+    const next = {
+      noiseSuppression: patch.noiseSuppression === undefined ? this.micProcessing.noiseSuppression : !!patch.noiseSuppression,
+      echoCancellation: patch.echoCancellation === undefined ? this.micProcessing.echoCancellation : !!patch.echoCancellation,
+      autoGainControl: patch.autoGainControl === undefined ? this.micProcessing.autoGainControl : !!patch.autoGainControl,
+    };
+    this.micProcessing = next;
+    if (!this.active || !this.micTrack || this.closing) { this.emit('state'); return { ok: true }; }
+    const want = {
+      noiseSuppression: next.noiseSuppression,
+      echoCancellation: next.echoCancellation,
+      autoGainControl: next.autoGainControl,
+    };
+    // 1. Пробуем применить к текущей дорожке без пересоздания.
+    let applied = false;
+    try {
+      await this.micTrack.applyConstraints(want);
+      applied = micProcessingMatches(readMicProcessing(this.micTrack), want);
+    } catch { applied = false; }
+    if (applied) { this.emit('state'); return { ok: true, recreated: false }; }
+    // 2. Пересоздаём поток и подменяем дорожку.
+    const settings = this.getSettings() || {};
+    const mic = await acquireMic(settings.micDeviceId, next);
+    if (!this.active || this.closing) { stopStream(mic.stream); return { ok: false, error: 'cancelled' }; }
+    const track = mic.stream && mic.stream.getAudioTracks ? mic.stream.getAudioTracks()[0] : null;
+    if (!track) { stopStream(mic.stream); return { ok: false, error: 'mic-unavailable' }; }
+    const old = this.micStream;
+    this.micStream = mic.stream;
+    this.micTrack = track;
+    for (const entry of this.peers.values()) {
+      if (entry.closed || !entry.micSender) continue;
+      try { await entry.micSender.replaceTrack(track); tuneAudioSender(entry.micSender, VOICE_BITRATE); } catch { /* попробуем дальше */ }
+    }
+    if (old && old !== mic.stream) stopStream(old);
+    this.emit('state');
+    return { ok: true, recreated: true };
+  }
+
+  /* Включить или выключить звук микрофонов зрителей у отправителя.
+     ВАЖНО: это только локальное воспроизведение на компьютере ведущего.
+     По умолчанию выключено, чтобы голос зрителя не попал обратно в
+     захватываемый системный звук (обратная петля). */
   setViewerMicEnabled(enabled) {
-    this.viewerMicEnabled = enabled !== false;
+    this.viewerMicEnabled = enabled === true;
     for (const entry of this.peers.values()) {
       if (entry.remoteAudio) {
         try { entry.remoteAudio.muted = !this.viewerMicEnabled; } catch { /* уже */ }
       }
+      // Отправляем зрителю разрешение на микрофон.
+      this.sendControl(entry, buildModeMessage({
+        mode: this.qualityMode, allowViewerQuality: this.allowViewerQuality, allowViewerMic: this.viewerMicEnabled, profile: this.hostProfile(),
+      }));
     }
     this.emit('state');
     return true;
@@ -530,6 +671,8 @@ export class HostSession {
         state: e ? e.state : 'ожидает',
         stateLabel: peerStateLabel(e ? e.state : 'waiting'),
         qualityLabel: e && e.qualityLabel ? e.qualityLabel : '',
+        appliedProfile: e && e.appliedProfile ? e.appliedProfile : null,
+        limitReason: e && e.limitReason ? e.limitReason : '',
         stats: e && e.lastStats ? e.lastStats : null,
         iceRestarts: e ? e.iceRestarts : 0,
         iceSent: e ? formatCandidateCounts(e.sentIce) : '',
@@ -567,6 +710,9 @@ export class HostSession {
       rttMs: s ? s.rttMs : null,
       jitterMs: s ? s.jitterMs : null,
       lossPct: s ? s.lossPct : null,
+      qualityLimitationReason: s && s.qualityLimitationReason ? s.qualityLimitationReason : '',
+      budgetNote: this.budgetNote || '',
+      qualityMode: this.qualityMode,
       path: s && s.path ? s.path : '',
       localType: s ? s.localType : '',
       remoteType: s ? s.remoteType : '',
@@ -827,7 +973,9 @@ export class HostSession {
       viewerId, name, pc, dc: null, state: 'new', createdAt: Date.now(),
       closed: false, offerSent: false, dcOpen: false, offerAttempt,
       pendingRemoteIce: [], qualityHeight: this.qualityHeight, qualityLabel: labelForHeight(Math.min(this.qualityHeight, this.baseHeight)),
+      requestedProfile: null, lockedProfile: null, qualityChosen: false,
       qualityBusy: false, qualityPending: null, pendingNotifyQuality: null,
+      appliedProfile: null, appliedAt: 0, measuredOk: false, limitReason: '',
       lastStats: null, prevStats: null, lastError: '',
       iceRestarts: 0, restartAttempts: 0, iceTimer: 0, disconnectTimer: 0, offerTimer: 0,
       videoSender: null, micSender: null, screenAudioSender: null,
@@ -850,10 +998,17 @@ export class HostSession {
     dc.onopen = () => {
       entry.dcOpen = true;
       try { dc.send(JSON.stringify(buildHello('host', PROTOCOL_VERSION))); } catch { /* закрыт */ }
+      // Сообщаем зрителю режим и профиль ведущего.
+      this.sendControl(entry, buildModeMessage({
+        mode: this.qualityMode,
+        allowViewerQuality: this.allowViewerQuality,
+        allowViewerMic: this.viewerMicEnabled,
+        profile: this.hostProfile(),
+      }));
       if (entry.pendingNotifyQuality !== null) {
-        const h = entry.pendingNotifyQuality;
+        const p = entry.pendingNotifyQuality;
         entry.pendingNotifyQuality = null;
-        this.applyPeerQuality(entry, h, { notify: true });
+        this.applyPeerQuality(entry, p, { notify: true });
       }
     };
     dc.onclose = () => { entry.dcOpen = false; };
@@ -878,7 +1033,7 @@ export class HostSession {
         entry.screenAudioSender.replaceTrack(this.screenAudioTrack).then(() => tuneAudioSender(entry.screenAudioSender, SCREEN_AUDIO_MAX_BITRATE)).catch(() => {});
       }
       // Отдельная аудиодорожка «только приём»: в неё зритель может
-      // отправить свой микрофон (включается на стороне зрителя).
+      // отправить свой микрофон (только если ведущий это разрешил).
       entry.viewerMicTr = pc.addTransceiver('audio', { direction: 'recvonly' });
       const remoteMic = entry.viewerMicTr.receiver ? entry.viewerMicTr.receiver.track : null;
       if (remoteMic) this.attachRemoteMic(entry, remoteMic);
@@ -893,11 +1048,13 @@ export class HostSession {
 
     // Начальные параметры кодирования под выбранное качество (без уведомления:
     // зритель сам пришлёт желаемый профиль, как только откроется DataChannel).
-    this.applyPeerQuality(entry, this.qualityHeight, { notify: false, initial: true });
+    this.applyPeerQuality(entry, this.hostProfile(), { notify: false, initial: true });
     this.sendOffer(entry, false);
   }
 
-  /* Воспроизведение микрофона зрителя на компьютере отправителя. */
+  /* Воспроизведение микрофона зрителя на компьютере отправителя.
+     По умолчанию НЕ воспроизводим: голос зрителя не должен попадать в
+     захватываемый системный звук и возвращаться в трансляцию. */
   attachRemoteMic(entry, track) {
     if (!entry || entry.closed || !track || entry.remoteMicTrack === track) return;
     entry.remoteMicTrack = track;
@@ -907,8 +1064,9 @@ export class HostSession {
       audio.autoplay = true;
       audio.playsInline = true;
       audio.muted = !this.viewerMicEnabled;
+      audio.volume = 0;
       audio.srcObject = new MediaStream([track]);
-      audio.play().catch(() => { /* повторим, когда появятся данные */ });
+      if (this.viewerMicEnabled) audio.play().catch(() => { /* повторим, когда появятся данные */ });
     } catch {
       audio = null;
     }
@@ -1136,8 +1294,15 @@ export class HostSession {
   onControlMessage(entry, msg) {
     if (entry.closed) return;
     if (msg.type === 'quality') {
-      const q = qualityByHeight(msg.height);
-      if (q) this.applyPeerQuality(entry, q.height, { notify: true });
+      // В фиксированном режиме или при запрете смены качества зритель не
+      // может менять профиль — честно сообщаем причину.
+      if (this.qualityMode === 'fixed' || !this.allowViewerQuality) {
+        this.sendControl(entry, buildQualityFailed(msg.profile || msg.height, 'disabled'));
+        return;
+      }
+      entry.qualityChosen = true;
+      entry.requestedProfile = msg.profile;
+      this.applyPeerQuality(entry, msg.profile, { notify: true });
     }
     // hello — приветствие зрителя, отдельных действий не требует.
   }
@@ -1148,20 +1313,21 @@ export class HostSession {
     try { dc.send(JSON.stringify(obj)); return true; } catch { return false; }
   }
 
-  async applyPeerQuality(entry, targetHeight, { notify = true, initial = false } = {}) {
+  async applyPeerQuality(entry, targetProfile, { notify = true, initial = false } = {}) {
     if (!entry || entry.closed || !entry.videoSender) return;
+    const profile = normalizeProfile(targetProfile) || this.hostProfile();
     if (entry.qualityBusy) {
       // Пока идёт setParameters, храним только последний запрос.
-      entry.qualityPending = { height: targetHeight, notify: (entry.qualityPending ? entry.qualityPending.notify : false) || notify };
+      entry.qualityPending = { profile, notify: (entry.qualityPending ? entry.qualityPending.notify : false) || notify };
       return;
     }
     entry.qualityBusy = true;
     try {
-      await this.applyPeerQualityNow(entry, targetHeight, notify);
+      await this.applyPeerQualityNow(entry, profile, notify);
       while (entry.qualityPending && !entry.closed) {
         const next = entry.qualityPending;
         entry.qualityPending = null;
-        await this.applyPeerQualityNow(entry, next.height, next.notify);
+        await this.applyPeerQualityNow(entry, next.profile, next.notify);
       }
     } finally {
       entry.qualityBusy = false;
@@ -1169,47 +1335,135 @@ export class HostSession {
     void initial;
   }
 
-  async applyPeerQualityNow(entry, targetHeight, notify) {
-    const q = qualityByHeight(targetHeight) || qualityByHeight(this.qualityHeight) || QUALITIES[0];
+  /* Применить профиль к отправителю конкретного зрителя.
+     Никогда не меняет общую видеодорожку: только RTCRtpSender.setParameters.
+     Разделяет «параметры приняты» и «фактическое качество достигнуто». */
+  async applyPeerQualityNow(entry, profileInput, notify) {
+    const profile = normalizeProfile(profileInput) || this.hostProfile();
     const baseH = this.baseHeight || 1080;
-    const capFps = Math.max(1, Math.min(this.fpsCap || 60, q.fps));
-    const scale = Math.max(1, baseH / Math.min(q.height, baseH));
-    const realHeight = Math.min(q.height, baseH);
-    const label = labelForHeight(realHeight);
+    const baseW = this.baseWidth || 1920;
+    const effHeight = Math.min(profile.height, baseH);
+    const effFps = Math.min(profile.fps, this.fpsCap || 60);
+    const scale = Math.max(1, baseH / effHeight);
+    const label = resolutionLabel(effHeight);
 
-    const report = (ok, failedLabel) => {
-      if (ok) {
-        entry.qualityHeight = q.height;
-        entry.qualityLabel = label;
-        entry.lastError = '';
-        if (notify) this.sendControl(entry, buildQualityApplied(q.height, label));
-      } else {
-        entry.lastError = 'Не удалось применить качество ' + (failedLabel || q.label);
-        if (notify) this.sendControl(entry, buildQualityFailed(q.height, q.label));
-      }
-      if (!notify && entry.dcOpen) entry.pendingNotifyQuality = q.height;
+    // Битрейт: профиль, ограниченный максимумом ведущего и бюджетом
+    // исходящей скорости (если он известен).
+    let bitrate = profile.bitrate;
+    if (this.maxBitrate > 0) bitrate = Math.min(bitrate, this.maxBitrate);
+    const budget = this.videoBudgetFor(entry);
+    if (budget && budget < bitrate) bitrate = Math.max(MIN_BITRATE, Math.round(budget));
+
+    const fail = (reason) => {
+      entry.lastError = 'Не удалось применить качество ' + label + ': ' + (QUALITY_FAIL_TEXT[reason] || reason);
+      entry.limitReason = reason;
+      if (notify) this.sendControl(entry, buildQualityFailed(profile, reason, label));
+      if (!notify && !entry.dcOpen) entry.pendingNotifyQuality = profile;
       this.emit('state');
     };
 
+    let r;
     try {
-      const r = await setSenderParams(entry.videoSender, {
-        bitrate: q.bitrate, fps: capFps, scale, degradation: 'maintain-resolution',
+      r = await setSenderParams(entry.videoSender, {
+        bitrate,
+        fps: effFps,
+        scale,
+        degradation: this.contentHint === 'motion' ? 'maintain-framerate' : 'maintain-resolution',
       });
-      if (r.bitrate && r.scale) { report(true); return; }
-    } catch { /* переходим к запасному пути */ }
-
-    // Запасной путь: ограничить сам захват (общая видеодорожка для всех зрителей).
-    // Используется только если браузер не умеет scaleResolutionDownBy.
-    try {
-      const ratio = Math.min(1, q.height / baseH);
-      await this.videoTrack.applyConstraints({
-        width: { max: Math.max(2, Math.round((this.baseWidth || 1920) * ratio)) },
-        height: { max: q.height },
-        frameRate: { ideal: capFps },
-      });
-      report(true);
     } catch {
-      report(false, q.label);
+      fail('rejected');
+      return;
+    }
+
+    const accepted = r.accepted.bitrate && r.accepted.fps && r.accepted.scale;
+    if (!accepted) {
+      // Индивидуальное масштабирование недоступно — НЕ трогаем общую
+      // видеодорожку, а честно сообщаем об ограничении.
+      const reason = !r.accepted.scale ? 'unsupported' : (!r.accepted.fps ? 'fps' : 'bitrate');
+      fail(reason);
+      return;
+    }
+
+    entry.qualityHeight = profile.height;
+    entry.qualityLabel = label;
+    entry.appliedProfile = { height: effHeight, fps: effFps, bitrate, contentHint: profile.contentHint };
+    entry.appliedAt = Date.now();
+    entry.measuredOk = false;
+    entry.limitReason = '';
+    entry.lastError = '';
+    if (notify) {
+      this.sendControl(entry, buildQualityApplied(profile, { stage: 'params', label }));
+    } else if (!entry.dcOpen) {
+      entry.pendingNotifyQuality = profile;
+    }
+    this.emit('state');
+  }
+
+  /* Проверка фактического качества по статистике кодировщика.
+     Вызывается из pollStats после сбора статистики. */
+  verifyPeerQuality(entry) {
+    if (!entry || entry.closed || !entry.appliedProfile || entry.measuredOk) return;
+    const s = entry.lastStats;
+    if (!s || !s.width) return;
+    if (Date.now() - entry.appliedAt < 2200) return; // даём кодировщику устояться
+    const target = entry.appliedProfile;
+    const hOk = s.height <= target.height + 2 && s.height >= Math.max(2, target.height - 2);
+    // Если статистика FPS недоступна — не считаем её ни хорошей, ни плохой.
+    const fpsKnown = Number.isFinite(s.fps) && s.fps > 0;
+    const fpsOk = !fpsKnown || s.fps >= target.fps * 0.6;
+    if (hOk && fpsOk) {
+      entry.measuredOk = true;
+      this.sendControl(entry, buildQualityApplied(target, {
+        stage: 'measured',
+        label: resolutionLabel(target.height),
+        actual: { width: s.width, height: s.height, fps: s.fps, bitrate: s.bitrateMbps * 1e6 },
+      }));
+      return;
+    }
+    // Не достигли: сообщаем причину, но не считаем профиль применённым.
+    const reason = !hOk ? 'resolution' : 'fps';
+    entry.limitReason = reason;
+    entry.lastError = 'Качество ' + resolutionLabel(target.height) + ' не достигнуто: ' + (QUALITY_FAIL_TEXT[reason] || reason);
+    this.sendControl(entry, buildQualityFailed(target, reason, resolutionLabel(target.height)));
+    entry.measuredOk = true; // не спамим повторно
+    this.emit('state');
+  }
+
+  /* Бюджет исходящей скорости на видео для одного зрителя с учётом
+     суммарной нагрузки всех соединений. Возвращает null, если оценка
+     недоступна (тогда ограничений не вводим). */
+  videoBudgetFor(entry) {
+    if (!this.availableOutgoingBps) return null;
+    const peers = [...this.peers.values()].filter((e) => !e.closed && e.state === 'connected');
+    const count = Math.max(1, peers.length);
+    // Оставляем запас на аудио, служебный трафик и повторные передачи.
+    const reserve = count * (VOICE_BITRATE + SCREEN_AUDIO_MAX_BITRATE) + 200_000;
+    const usable = Math.max(0, this.availableOutgoingBps * 0.85 - reserve);
+    if (usable <= 0) return null;
+    return Math.floor(usable / count);
+  }
+
+  /* Пересчёт бюджета по статистике: если суммарные запросы зрителей
+     превышают исходящую скорость — в авторежиме снижаем битрейт, в
+     фиксированном предупреждаем ведущего. */
+  rebalanceBudget() {
+    const peers = [...this.peers.values()].filter((e) => !e.closed && e.state === 'connected' && e.appliedProfile);
+    if (peers.length === 0) return;
+    const budget = this.videoBudgetFor(peers[0]);
+    if (!budget) { this.budgetNote = ''; return; }
+    const total = peers.reduce((sum, e) => sum + (e.appliedProfile.bitrate || 0), 0);
+    const cap = budget * peers.length;
+    if (total <= cap) { this.budgetNote = ''; return; }
+    if (this.qualityMode === 'fixed') {
+      this.budgetNote = 'Выбранное качество превышает исходящую скорость для ' + peers.length + ' зрителей.';
+      return;
+    }
+    this.budgetNote = 'Битрейт снижен под исходящую скорость (' + peers.length + ' зрителей).';
+    for (const entry of peers) {
+      const scaled = Math.max(MIN_BITRATE, Math.round((entry.appliedProfile.bitrate || 0) * (cap / total)));
+      if (scaled < (entry.appliedProfile.bitrate || 0) * 0.95) {
+        this.applyPeerQuality(entry, { ...entry.appliedProfile, bitrate: scaled }, { notify: false });
+      }
     }
   }
 
@@ -1237,8 +1491,16 @@ export class HostSession {
       for (const entry of active) {
         if (entry.closed) continue;
         const s = await this.collectPeerStats(entry);
-        if (s) { entry.lastStats = s; changed = true; }
+        if (s) { entry.lastStats = s; changed = true; this.verifyPeerQuality(entry); }
       }
+      // Оценка исходящей скорости: берём минимум по соединениям.
+      let minOut = null;
+      for (const entry of active) {
+        const v = entry.lastStats && entry.lastStats.availableOutgoingBitrate;
+        if (Number.isFinite(v) && v > 0) minOut = minOut == null ? v : Math.min(minOut, v);
+      }
+      if (minOut != null) this.availableOutgoingBps = minOut;
+      if (changed) this.rebalanceBudget();
       if (changed && this.active) this.emit('diag', this.getDiagnostics());
     } catch { /* статистика необязательна */ } finally {
       this.statsBusy = false;
@@ -1267,8 +1529,11 @@ export class HostSession {
       ts: now, width: 0, height: 0, resolution: '', fps: 0, bitrateMbps: 0,
       rttMs: null, jitterMs: null, lossPct: 0, framesEncoded: 0, codec: '', path: '',
       localType: '', remoteType: '', availableOutgoingBitrate: null,
+      qualityLimitationReason: '', framesDropped: 0,
     };
     if (outVideo) {
+      if (typeof outVideo.qualityLimitationReason === 'string') out.qualityLimitationReason = outVideo.qualityLimitationReason;
+      out.framesDropped = Number(outVideo.framesDropped) || 0;
       out.width = Number(outVideo.frameWidth) || 0;
       out.height = Number(outVideo.frameHeight) || 0;
       out.resolution = out.width && out.height ? `${out.width}×${out.height}` : '';

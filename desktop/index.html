@@ -84,23 +84,45 @@
             <input id="roomName" type="text" maxlength="48" placeholder="Трансляция экрана" autocomplete="off">
           </label>
           <label class="field">
-            <span>Качество по умолчанию</span>
+            <span>Режим качества</span>
+            <select id="qualityMode">
+              <option value="auto">Автоматический — у каждого зрителя свой профиль</option>
+              <option value="fixed">Фиксированный — один профиль для всех</option>
+            </select>
+          </label>
+          <label class="field">
+            <span>Разрешение</span>
             <select id="quality"></select>
           </label>
           <label class="field">
-            <span>Частота кадров (до)</span>
+            <span>Частота кадров</span>
             <select id="fpsCap"></select>
+          </label>
+          <label class="field">
+            <span>Тип контента</span>
+            <select id="contentHint">
+              <option value="detail">Рабочий стол / текст</option>
+              <option value="motion">Игры / динамичное изображение</option>
+            </select>
+          </label>
+          <label class="field">
+            <span>Максимальный битрейт, Мбит/с (0 — по профилю)</span>
+            <input id="maxBitrate" type="number" min="0" max="30" step="0.5" value="0" autocomplete="off">
           </label>
           <label class="field">
             <span>Зрителей одновременно</span>
             <select id="maxViewers"></select>
           </label>
         </div>
+        <label class="check">
+          <input id="allowViewerQuality" type="checkbox">
+          <span>Разрешить зрителям самим менять качество (в автоматическом режиме)</span>
+        </label>
         <p class="hint">
-          Каждый зритель получает отдельное P2P-соединение. Зритель может запросить
-          качество ниже — отправитель подстроит битрейт и разрешение для него.
-          Все параметры на этой карточке можно менять и во время трансляции — изменения
-          применяются сразу, без остановки показа.
+          Каждый зритель получает отдельное P2P-соединение. В фиксированном режиме
+          все зрители получают один профиль; в автоматическом — каждый подстраивается
+          под своё устройство и сеть. Все параметры на этой карточке можно менять и во
+          время трансляции — изменения применяются сразу, без остановки показа.
         </p>
 
         <h3>Звук</h3>
@@ -116,16 +138,30 @@
           <button id="btnRefreshDevices" class="btn ghost small" type="button" title="Обновить список устройств">↻</button>
         </div>
         <label class="check">
+          <input id="noiseSuppression" type="checkbox">
+          <span>Шумоподавление микрофона</span>
+        </label>
+        <label class="check">
+          <input id="echoCancellation" type="checkbox">
+          <span>Эхоподавление микрофона</span>
+        </label>
+        <label class="check">
+          <input id="autoGainControl" type="checkbox">
+          <span>Автоматическая регулировка усиления</span>
+        </label>
+        <label class="check">
           <input id="systemAudio" type="checkbox">
           <span>Передавать звук системы (если доступен при захвате)</span>
         </label>
         <label class="check">
           <input id="viewerMicEnabled" type="checkbox">
-          <span>Слышать микрофон зрителей (зритель включает его сам в браузере)</span>
+          <span>Разрешить микрофон зрителей (отдельный режим; по умолчанию выключен)</span>
         </label>
         <p class="hint">
           WebView2 передаёт звук системы только вместе с вкладкой или экраном, если
           источник его отдаёт. Микрофон необязателен: без него показ экрана продолжится.
+          Обработка микрофона никогда не применяется к системному звуку. Микрофон
+          зрителя по умолчанию выключен, чтобы его голос не попадал обратно в трансляцию.
         </p>
       </div>
 
@@ -207,6 +243,8 @@
           <dt>Потери</dt><dd id="diagLoss">—</dd>
           <dt>Тип соединения</dt><dd id="diagPath">—</dd>
           <dt>Кодек</dt><dd id="diagCodec">—</dd>
+          <dt>Причина снижения качества</dt><dd id="diagLimit">—</dd>
+          <dt>Исходящая нагрузка</dt><dd id="diagBudget">—</dd>
           <dt>ICE-кандидаты (отпр. / получ.)</dt><dd id="diagIce">—</dd>
           <dt>Последняя ошибка</dt><dd id="diagError" class="diag-error">—</dd>
         </dl>

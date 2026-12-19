@@ -1,0 +1,76 @@
+/* Схема локальных настроек Desktop: значения по умолчанию, нормализация
+   и разбор сохранённого. Чистые функции — без localStorage, чтобы их
+   можно было тестировать вне браузера. */
+
+import { RESOLUTIONS, FPS_OPTIONS, QUALITY_MODES, CONTENT_HINTS } from '../constants/index.js';
+
+export const SETTINGS_KEY = 'ss-desktop-settings-v3';
+
+export function defaultSettings(buildConfig = {}) {
+  return {
+    signalingBaseUrl: buildConfig.signalingBaseUrl || '',
+    viewerBaseUrl: buildConfig.viewerBaseUrl || '',
+    roomName: '',
+    qualityHeight: 1080,
+    fpsCap: 30,
+    qualityMode: 'auto',          // 'fixed' | 'auto'
+    allowViewerQuality: true,
+    contentHint: 'detail',        // 'detail' | 'motion'
+    maxBitrate: 0,                // 0 = по профилю
+    maxViewers: 2,
+    micEnabled: true,
+    micDeviceId: '',
+    noiseSuppression: true,
+    echoCancellation: true,
+    autoGainControl: true,
+    systemAudio: true,
+    viewerMicEnabled: false,      // по умолчанию зритель не отправляет микрофон
+    sourceId: '',
+  };
+}
+
+/* Разбор сохранённого объекта. Всё, что не по схеме, заменяется
+   значением по умолчанию. */
+export function normalizeStoredSettings(raw, base) {
+  const out = { ...base };
+  if (!raw || typeof raw !== 'object') return out;
+  if (typeof raw.roomName === 'string') out.roomName = raw.roomName.replace(/[\u0000-\u001f\u007f]/g, ' ').slice(0, 48);
+  if (RESOLUTIONS.some((q) => q.height === raw.qualityHeight)) out.qualityHeight = raw.qualityHeight;
+  if (FPS_OPTIONS.includes(raw.fpsCap)) out.fpsCap = raw.fpsCap;
+  if (QUALITY_MODES.includes(raw.qualityMode)) out.qualityMode = raw.qualityMode;
+  if (typeof raw.allowViewerQuality === 'boolean') out.allowViewerQuality = raw.allowViewerQuality;
+  if (CONTENT_HINTS.includes(raw.contentHint)) out.contentHint = raw.contentHint;
+  if (Number.isFinite(raw.maxBitrate)) out.maxBitrate = Math.max(0, Math.min(30_000_000, Math.round(raw.maxBitrate)));
+  if (Number.isFinite(raw.maxViewers)) out.maxViewers = Math.max(1, Math.min(4, Math.floor(raw.maxViewers)));
+  if (typeof raw.micEnabled === 'boolean') out.micEnabled = raw.micEnabled;
+  if (typeof raw.micDeviceId === 'string') out.micDeviceId = raw.micDeviceId.slice(0, 200);
+  if (typeof raw.noiseSuppression === 'boolean') out.noiseSuppression = raw.noiseSuppression;
+  if (typeof raw.echoCancellation === 'boolean') out.echoCancellation = raw.echoCancellation;
+  if (typeof raw.autoGainControl === 'boolean') out.autoGainControl = raw.autoGainControl;
+  if (typeof raw.systemAudio === 'boolean') out.systemAudio = raw.systemAudio;
+  if (typeof raw.viewerMicEnabled === 'boolean') out.viewerMicEnabled = raw.viewerMicEnabled;
+  if (typeof raw.sourceId === 'string') out.sourceId = raw.sourceId.slice(0, 200);
+  return out;
+}
+
+/* Объект для записи в localStorage. */
+export function serializeSettings(settings) {
+  return {
+    roomName: settings.roomName || '',
+    qualityHeight: settings.qualityHeight,
+    fpsCap: settings.fpsCap,
+    qualityMode: settings.qualityMode === 'fixed' ? 'fixed' : 'auto',
+    allowViewerQuality: settings.allowViewerQuality !== false,
+    contentHint: settings.contentHint === 'motion' ? 'motion' : 'detail',
+    maxBitrate: Number(settings.maxBitrate) || 0,
+    maxViewers: settings.maxViewers,
+    micEnabled: !!settings.micEnabled,
+    micDeviceId: settings.micDeviceId || '',
+    noiseSuppression: settings.noiseSuppression !== false,
+    echoCancellation: settings.echoCancellation !== false,
+    autoGainControl: settings.autoGainControl !== false,
+    systemAudio: !!settings.systemAudio,
+    viewerMicEnabled: settings.viewerMicEnabled === true,
+    sourceId: settings.sourceId || '',
+  };
+}

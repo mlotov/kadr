@@ -107,7 +107,19 @@
         <span>Путь</span><b id="statPath">—</b>
         <span>Джиттер</span><b id="statJitter">—</b>
         <span>Пропущено кадров</span><b id="statDropped">—</b>
+        <span>Задержка</span><b id="statLatency">—</b>
         <span>Комната</span><b id="statRoomState">—</b>
+      </div>
+      <div class="quality-pick" id="qualityPick" hidden>
+        <label>
+          <span>Разрешение</span>
+          <select id="pickResolution"></select>
+        </label>
+        <label>
+          <span>Кадры в секунду</span>
+          <select id="pickFps"></select>
+        </label>
+        <button id="btnApplyQuality" class="btn small" type="button">Применить</button>
       </div>
       <p class="hint">Видео и звук идут напрямую с компьютера отправителя по WebRTC P2P и не записываются на сервере. Если прямое соединение невозможно (строгий файрвол, CGNAT, блокировка UDP), сайт сообщит об этом. Когда телефон блокируется или браузер выгружает вкладку, мобильная система может приостановить воспроизведение — после возврата оно восстанавливается автоматически, когда это позволяет браузер.</p>
     </details>

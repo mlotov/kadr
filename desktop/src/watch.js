@@ -1,4 +1,4 @@
-/* Просмотр трансляции в Screen Share Desktop (режим «Смотреть»).
+﻿/* Просмотр трансляции в Screen Share Desktop (режим «Смотреть»).
    Использует тот же приёмник WebRTC, что и мобильный Web Viewer
    (web-viewer/src/webrtc.js и signaling.js копируются сборкой в
    viewer-peer/), поэтому поведение и качество одинаковы. */
@@ -10,7 +10,8 @@ import {
   parseInviteLocation, isValidRoomId, isValidToken, normalizeBaseUrl,
 } from '../shared/protocol/invite.js';
 import { normalizeSignalingBase } from '../shared/protocol/signaling.js';
-import { DEFAULT_STUN, ERROR_MESSAGES } from '../shared/constants/index.js';
+import { buildHello } from '../shared/protocol/control.js';
+import { DEFAULT_STUN, ERROR_MESSAGES, PROTOCOL_VERSION } from '../shared/constants/index.js';
 
 /* Разбирает вставленную ссылку-приглашение или строку «КОД#токен». */
 export function parseInviteLink(text) {
@@ -47,6 +48,9 @@ export class WatchSession {
     this.peer = null;
     this.signaling = null;
     this.quality = null;
+    this.hostMode = 'auto';
+    this.viewerQualityAllowed = true;
+    this.hostProfile = null;
     this.iceServers = [...DEFAULT_STUN];
     this.accessToken = '';
     this.accessTokenExpiresAt = 0;
@@ -243,7 +247,7 @@ export class WatchSession {
       });
       this.quality = new AdaptiveQualityController({
         maxHeight,
-        onRequest: (q) => { if (this.peer) this.peer.sendQuality(q.height); },
+        onRequest: (q) => { if (this.peer && this.viewerQualityAllowed) this.peer.sendQuality(q); },
       });
     }
     this.peer = new ViewerPeer({
@@ -340,8 +344,8 @@ export class WatchSession {
       this.lastError = '';
       this.startStats();
       this.tryPlay();
-      if (this.peer && this.peer.dc && this.peer.dc.readyState === 'open' && this.quality) {
-        this.peer.sendQuality(this.quality.current.height);
+      if (this.peer && this.peer.dc && this.peer.dc.readyState === 'open' && this.quality && this.viewerQualityAllowed) {
+        this.peer.sendQuality(this.hostMode === 'fixed' && this.hostProfile ? this.hostProfile : this.quality.current);
       }
     } else if (st === 'connecting' || st === 'new') {
       if (this.state !== 'connected') this.state = 'connecting';
@@ -361,13 +365,30 @@ export class WatchSession {
     switch (msg.type) {
       case 'dc-open': {
         if (this.peer && this.quality) {
-          try { this.peer.dc.send(JSON.stringify({ type: 'hello', role: 'viewer', version: 1 })); } catch { /* уже */ }
-          this.peer.sendQuality(this.quality.current.height);
+          try { this.peer.dc.send(JSON.stringify(buildHello('viewer', PROTOCOL_VERSION))); } catch { /* уже */ }
+          if (this.viewerQualityAllowed) this.peer.sendQuality(this.hostMode === 'fixed' && this.hostProfile ? this.hostProfile : this.quality.current);
+        }
+        break;
+      }
+      case 'mode': {
+        this.hostMode = msg.mode === 'fixed' ? 'fixed' : 'auto';
+        this.viewerQualityAllowed = msg.allowViewerQuality !== false;
+        if (msg.profile) this.hostProfile = msg.profile;
+        if (this.quality) {
+          if (this.hostMode === 'fixed') {
+            this.quality.setLocked(true);
+            if (this.hostProfile) this.quality.confirmApplied(this.hostProfile.height, this.hostProfile.fps);
+          } else {
+            this.quality.setLocked(false);
+          }
+        }
+        if (this.hostMode === 'fixed' && this.hostProfile && this.peer && this.peer.dc && this.peer.dc.readyState === 'open') {
+          this.peer.sendQuality(this.hostProfile);
         }
         break;
       }
       case 'quality-applied': {
-        if (this.quality) this.quality.confirmApplied(msg.height);
+        if (this.quality) this.quality.confirmApplied(msg.height, msg.fps);
         break;
       }
       case 'quality-failed': {
@@ -441,9 +462,12 @@ export class WatchSession {
       if (this.quality && this.state === 'connected' && s.width > 0) {
         this.quality.noteSample({
           lossPct: s.lossPct,
-          rttMs: s.rttMs == null ? 0 : s.rttMs,
-          jitterMs: s.jitterMs == null ? 0 : s.jitterMs,
+          rttMs: s.rttMs,
+          jitterMs: s.jitterMs,
           fps: s.fps,
+          framesDecoded: s.framesDecoded,
+          framesDropped: s.framesDropped,
+          qualityLimitationReason: s.qualityLimitationReason || '',
         });
       }
       this.emit('watch');

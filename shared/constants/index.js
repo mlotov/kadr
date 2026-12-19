@@ -1,24 +1,87 @@
-/* Общие константы Screen Share: качество, STUN, лимиты.
+/* Общие константы Kadr: качество, STUN, лимиты.
    Используются Desktop, Web Viewer и сервером сигнализации —
    одни и те же значения без дублирования. */
 
-export const PROTOCOL_VERSION = 1;
+export const PROTOCOL_VERSION = 2;
 
 /* Алфавит коротких идентификаторов комнат: без 0/O, 1/I/L, чтобы код
    было легко продиктовать и он не путался при чтении. 32^6 ≈ 1 млрд. */
 export const ROOM_ID_ALPHABET = '23456789ABCDEFGHJKLMNPQRSTUVWXYZ';
 export const ROOM_ID_LENGTH = 6;
 
-/* Профили качества. height — целевая высота картинки, bitrate — потолок
-   скорости видео в битах/с, fps — целевая частота кадров. */
-export const QUALITIES = Object.freeze([
-  Object.freeze({ label: '2K',    height: 1440, bitrate: 10_000_000, fps: 60 }),
-  Object.freeze({ label: '1080p', height: 1080, bitrate: 6_000_000,  fps: 60 }),
-  Object.freeze({ label: '720p',  height: 720,  bitrate: 3_000_000,  fps: 30 }),
-  Object.freeze({ label: '480p',  height: 480,  bitrate: 1_500_000,  fps: 30 }),
-  Object.freeze({ label: '360p',  height: 360,  bitrate: 900_000,    fps: 30 }),
-  Object.freeze({ label: '144p',  height: 144,  bitrate: 350_000,    fps: 15 }),
+/* Разрешения и частота кадров выбираются независимо друг от друга.
+   height — целевая высота картинки. 4K (2160p) имеет смысл только если
+   исходный экран реально это разрешение поддерживает: масштабирование
+   вверх запрещено (см. sender.js / applyPeerQualityNow). */
+export const RESOLUTIONS = Object.freeze([
+  Object.freeze({ label: '360p',  height: 360 }),
+  Object.freeze({ label: '480p',  height: 480 }),
+  Object.freeze({ label: '720p',  height: 720 }),
+  Object.freeze({ label: '1080p', height: 1080 }),
+  Object.freeze({ label: '2K',    height: 1440 }),
+  Object.freeze({ label: '4K',    height: 2160 }),
 ]);
+
+export const FPS_OPTIONS = Object.freeze([15, 24, 30, 60]);
+export const DEFAULT_FPS = 30;
+
+/* Потолок битрейта по высоте при 30 к/с. Для 60 к/с берётся множитель. */
+export const BITRATE_BY_HEIGHT = Object.freeze({
+  360: 900_000,
+  480: 1_500_000,
+  720: 3_000_000,
+  1080: 6_000_000,
+  1440: 10_000_000,
+  2160: 18_000_000,
+});
+
+export const MIN_BITRATE = 200_000;
+export const MAX_BITRATE = 30_000_000;
+
+export const CONTENT_HINTS = Object.freeze(['detail', 'motion']);
+export const QUALITY_MODES = Object.freeze(['fixed', 'auto']);
+
+export function fpsBitrateFactor(fps) {
+  const f = Number(fps) || DEFAULT_FPS;
+  if (f >= 60) return 1.5;
+  if (f >= 30) return 1;
+  if (f >= 24) return 0.9;
+  return 0.7;
+}
+
+/* Потолок битрейта для сочетания «разрешение + FPS». */
+export function bitrateFor(height, fps = DEFAULT_FPS) {
+  const base = BITRATE_BY_HEIGHT[height] || 3_000_000;
+  return Math.round((base * fpsBitrateFactor(fps)) / 1000) * 1000;
+}
+
+/* Профили по умолчанию (разрешение + 30 к/с) — для совместимости со
+   старыми вызовами qualityByHeight / qualityForMaxHeight / labelForHeight.
+   Порядок — от большего разрешения к меньшему. */
+export const QUALITIES = Object.freeze(
+  RESOLUTIONS.slice().reverse().map((r) => Object.freeze({
+    label: r.label,
+    height: r.height,
+    bitrate: bitrateFor(r.height, DEFAULT_FPS),
+    fps: DEFAULT_FPS,
+  })),
+);
+
+/* Проверенный профиль: разрешение + FPS + битрейт + тип контента.
+   Возвращает нормализованный объект или null, если вход не по схеме. */
+export function normalizeProfile(input) {
+  if (!input || typeof input !== 'object' || Array.isArray(input)) return null;
+  const height = Number(input.height);
+  const res = RESOLUTIONS.find((r) => r.height === height);
+  if (!res) return null;
+  const fps = Number(input.fps);
+  if (!FPS_OPTIONS.includes(fps)) return null;
+  let bitrate = Number(input.bitrate);
+  if (!Number.isFinite(bitrate) || bitrate <= 0) bitrate = bitrateFor(height, fps);
+  bitrate = Math.max(MIN_BITRATE, Math.min(MAX_BITRATE, Math.round(bitrate)));
+  const contentHint = input.contentHint === 'motion' ? 'motion' : 'detail';
+  return { height, fps, bitrate, contentHint };
+}
 
 /* Публичные STUN-серверы. Видео идёт напрямую (P2P), TURN не обязателен.
    Несколько серверов: если один недоступен (VPN, провайдер), сработают
@@ -97,7 +160,7 @@ export const ERROR_MESSAGES = Object.freeze({
   'room-expired': 'Срок действия комнаты истёк.',
   'invalid-invite': 'Приглашение недействительно. Попросите новую ссылку.',
   'invite-revoked': 'Приглашение отозвано. Попросите новую ссылку.',
-  'unauthorized': 'Нет доступа к комнате.',
+  unauthorized: 'Нет доступа к комнате.',
   'room-full': 'Комната заполнена: достигнут лимит зрителей.',
   'rate-limited': 'Слишком много попыток. Подождите немного и попробуйте снова.',
   capacity: 'Сервер временно недоступен: исчерпан бесплатный лимит комнат. Попробуйте позже.',
@@ -122,4 +185,9 @@ export function qualityForMaxHeight(maxHeight) {
     if (q.height <= maxHeight) return q;
   }
   return QUALITIES[QUALITIES.length - 1];
+}
+
+export function resolutionLabel(height) {
+  const r = RESOLUTIONS.find((x) => x.height === height);
+  return r ? r.label : `${height}p`;
 }

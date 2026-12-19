@@ -2,7 +2,7 @@
    WatchSession (режим «Смотреть»), настройки и команды Rust. */
 
 import { BUILD_CONFIG } from './config.js';
-import { QUALITIES } from '../shared/constants/index.js';
+import { RESOLUTIONS, FPS_OPTIONS, bitrateFor } from '../shared/constants/index.js';
 import { normalizeSignalingBase } from '../shared/protocol/signaling.js';
 import { normalizeBaseUrl } from '../shared/protocol/invite.js';
 import { loadSettings, saveSettings } from './settings.js';
@@ -42,12 +42,19 @@ const el = {
   btnRefreshSources: $('btnRefreshSources'),
 
   roomName: $('roomName'),
+  qualityMode: $('qualityMode'),
   quality: $('quality'),
   fpsCap: $('fpsCap'),
+  contentHint: $('contentHint'),
+  maxBitrate: $('maxBitrate'),
+  allowViewerQuality: $('allowViewerQuality'),
   maxViewers: $('maxViewers'),
   micEnabled: $('micEnabled'),
   micDevice: $('micDevice'),
   btnRefreshDevices: $('btnRefreshDevices'),
+  noiseSuppression: $('noiseSuppression'),
+  echoCancellation: $('echoCancellation'),
+  autoGainControl: $('autoGainControl'),
   systemAudio: $('systemAudio'),
   viewerMicEnabled: $('viewerMicEnabled'),
 
@@ -79,6 +86,8 @@ const el = {
   diagLoss: $('diagLoss'),
   diagPath: $('diagPath'),
   diagCodec: $('diagCodec'),
+  diagLimit: $('diagLimit'),
+  diagBudget: $('diagBudget'),
   diagIce: $('diagIce'),
   diagError: $('diagError'),
 
@@ -137,7 +146,7 @@ const el = {
 
 const DIAG_IDS = [
   'diagRoomState', 'diagWebrtc', 'diagResolution', 'diagFps', 'diagBitrate',
-  'diagRtt', 'diagJitter', 'diagLoss', 'diagPath', 'diagCodec', 'diagIce', 'diagError',
+  'diagRtt', 'diagJitter', 'diagLoss', 'diagPath', 'diagCodec', 'diagLimit', 'diagBudget', 'diagIce', 'diagError',
 ];
 
 let settings = loadSettings(BUILD_CONFIG);
@@ -180,16 +189,11 @@ function fillSelect(select, options) {
 }
 
 function initSelects() {
-  fillSelect(el.quality, QUALITIES.map((q) => [
-    q.height,
-    `${q.label} — ${Math.round((q.height * 16) / 9)}×${q.height}, до ${(q.bitrate / 1e6).toLocaleString('ru-RU')} Мбит/с`,
+  fillSelect(el.quality, RESOLUTIONS.slice().reverse().map((r) => [
+    r.height,
+    `${r.label} — ${Math.round((r.height * 16) / 9)}×${r.height}`,
   ]));
-  fillSelect(el.fpsCap, [
-    [60, '60 к/с'],
-    [30, '30 к/с'],
-    [24, '24 к/с'],
-    [15, '15 к/с'],
-  ]);
+  fillSelect(el.fpsCap, FPS_OPTIONS.slice().reverse().map((f) => [f, `${f} к/с`]));
   const maxViewersOptions = [];
   for (let i = 1; i <= 4; i++) {
     const word = i === 1 ? 'зритель' : (i < 5 ? 'зрителя' : 'зрителей');
@@ -200,12 +204,19 @@ function initSelects() {
 
 function applySettingsToControls() {
   el.roomName.value = settings.roomName || '';
+  el.qualityMode.value = settings.qualityMode === 'fixed' ? 'fixed' : 'auto';
   el.quality.value = String(settings.qualityHeight);
   el.fpsCap.value = String(settings.fpsCap);
+  el.contentHint.value = settings.contentHint === 'motion' ? 'motion' : 'detail';
+  el.maxBitrate.value = String(Number(settings.maxBitrate) || 0);
+  el.allowViewerQuality.checked = settings.allowViewerQuality !== false;
   el.maxViewers.value = String(Math.max(1, Math.min(4, settings.maxViewers || 2)));
   el.micEnabled.checked = !!settings.micEnabled;
+  el.noiseSuppression.checked = settings.noiseSuppression !== false;
+  el.echoCancellation.checked = settings.echoCancellation !== false;
+  el.autoGainControl.checked = settings.autoGainControl !== false;
   el.systemAudio.checked = !!settings.systemAudio;
-  el.viewerMicEnabled.checked = settings.viewerMicEnabled !== false;
+  el.viewerMicEnabled.checked = settings.viewerMicEnabled === true;
   syncMicControls();
 }
 
@@ -340,6 +351,10 @@ function formatDiag(d) {
       ? (s.path === 'TURN' ? 'TURN (ретранслятор)' : `P2P (${s.localType || '?'} → ${s.remoteType || '?'})`)
       : '—',
     diagCodec: s.codec || '—',
+    diagLimit: s.qualityLimitationReason
+      ? ({ cpu: 'процессор', bandwidth: 'сеть', other: 'другое', none: 'нет' }[s.qualityLimitationReason] || s.qualityLimitationReason)
+      : '—',
+    diagBudget: s.budgetNote || '—',
     diagIce: (s.iceSent || s.iceRecv || s.iceErrors)
       ? `отпр.: ${s.iceSent || '—'} · получ.: ${s.iceRecv || '—'}${s.iceErrors ? ` · ошибок STUN: ${s.iceErrors}` : ''}`
       : '—',
@@ -431,9 +446,16 @@ function renderHost() {
 
   // Все параметры можно менять и во время трансляции.
   el.roomName.disabled = false;
+  el.qualityMode.disabled = false;
   el.fpsCap.disabled = false;
+  el.contentHint.disabled = false;
+  el.maxBitrate.disabled = false;
+  el.allowViewerQuality.disabled = false;
   el.maxViewers.disabled = false;
   el.micEnabled.disabled = false;
+  el.noiseSuppression.disabled = !settings.micEnabled;
+  el.echoCancellation.disabled = !settings.micEnabled;
+  el.autoGainControl.disabled = !settings.micEnabled;
   el.systemAudio.disabled = false;
   el.viewerMicEnabled.disabled = false;
   el.btnRefreshDevices.disabled = false;
@@ -1194,19 +1216,41 @@ function bind() {
   el.roomName.addEventListener('change', () => {
     if (host.active) host.setRoomName(settings.roomName);
   });
+  el.qualityMode.addEventListener('change', () => {
+    settings.qualityMode = el.qualityMode.value === 'fixed' ? 'fixed' : 'auto';
+    persist();
+    if (host.active) host.setQualityMode(settings.qualityMode);
+  });
   el.quality.addEventListener('change', () => {
     const h = Number(el.quality.value);
-    if (!QUALITIES.some((q) => q.height === h)) return;
+    if (!RESOLUTIONS.some((r) => r.height === h)) return;
     settings.qualityHeight = h;
     persist();
     if (host.active) host.setQuality(h);
   });
   el.fpsCap.addEventListener('change', () => {
     const f = Number(el.fpsCap.value);
-    if (![15, 24, 30, 60].includes(f)) return;
+    if (!FPS_OPTIONS.includes(f)) return;
     settings.fpsCap = f;
     persist();
     if (host.active) host.setFpsCap(f);
+  });
+  el.contentHint.addEventListener('change', () => {
+    settings.contentHint = el.contentHint.value === 'motion' ? 'motion' : 'detail';
+    persist();
+    if (host.active) host.setContentHint(settings.contentHint);
+  });
+  el.maxBitrate.addEventListener('change', () => {
+    const v = Math.max(0, Math.min(30, Number(el.maxBitrate.value) || 0));
+    settings.maxBitrate = Math.round(v * 1_000_000);
+    el.maxBitrate.value = String(v);
+    persist();
+    if (host.active) host.setMaxBitrate(settings.maxBitrate);
+  });
+  el.allowViewerQuality.addEventListener('change', () => {
+    settings.allowViewerQuality = el.allowViewerQuality.checked;
+    persist();
+    if (host.active) host.setAllowViewerQuality(settings.allowViewerQuality);
   });
   el.maxViewers.addEventListener('change', () => {
     const m = Math.max(1, Math.min(4, Number(el.maxViewers.value) || 2));
@@ -1234,6 +1278,22 @@ function bind() {
     persist();
     if (host.active && settings.micEnabled) host.setMicEnabled(true);
   });
+  const onMicProcessing = () => {
+    settings.noiseSuppression = el.noiseSuppression.checked;
+    settings.echoCancellation = el.echoCancellation.checked;
+    settings.autoGainControl = el.autoGainControl.checked;
+    persist();
+    if (host.active) {
+      host.setMicProcessing({
+        noiseSuppression: settings.noiseSuppression,
+        echoCancellation: settings.echoCancellation,
+        autoGainControl: settings.autoGainControl,
+      });
+    }
+  };
+  el.noiseSuppression.addEventListener('change', onMicProcessing);
+  el.echoCancellation.addEventListener('change', onMicProcessing);
+  el.autoGainControl.addEventListener('change', onMicProcessing);
   el.systemAudio.addEventListener('change', () => {
     const want = el.systemAudio.checked;
     settings.systemAudio = want;

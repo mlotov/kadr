@@ -5,13 +5,14 @@ import {
 } from '../shared/protocol/invite.js';
 import {
   parseControlMessage, buildQualityRequest, buildQualityApplied, buildQualityFailed, buildStreamEnded, buildHello,
+  buildModeMessage,
 } from '../shared/protocol/control.js';
 import {
   parseClientMessage, parseServerMessage, buildAuthHost, buildAuthViewer, buildOffer, buildAnswer, buildIce,
   buildSignalingUrl, buildApiUrl, SignalingSocket, buildRoomSettings,
 } from '../shared/protocol/signaling.js';
 import { AdaptiveQualityController, ADAPTIVE_DEFAULTS } from '../shared/protocol/adaptive.js';
-import { QUALITIES, LIMITS, qualityForMaxHeight } from '../shared/constants/index.js';
+import { QUALITIES, LIMITS, RESOLUTIONS, FPS_OPTIONS, qualityForMaxHeight, normalizeProfile, bitrateFor } from '../shared/constants/index.js';
 
 const TOKEN = 'AbCdEfGhIjKlMnOpQrStUvWx';
 
@@ -47,9 +48,34 @@ test('приглашение: проверки форматов', () => {
 });
 
 test('управляющие сообщения DataChannel: сборка и разбор', () => {
-  assert.deepEqual(parseControlMessage(JSON.stringify(buildQualityRequest(720))), { type: 'quality', height: 720 });
-  assert.deepEqual(parseControlMessage(JSON.stringify(buildQualityApplied(720, '720p'))), { type: 'quality-applied', height: 720, label: '720p' });
-  assert.deepEqual(parseControlMessage(JSON.stringify(buildQualityFailed(720, '720p'))), { type: 'quality-failed', height: 720, label: '720p' });
+  const q720 = parseControlMessage(JSON.stringify(buildQualityRequest(720)));
+  assert.equal(q720.type, 'quality');
+  assert.equal(q720.height, 720);
+  assert.deepEqual(q720.profile, { height: 720, fps: 30, bitrate: 3000000, contentHint: 'detail' });
+
+  // Профиль v2: разрешение и FPS независимы.
+  const q = parseControlMessage(JSON.stringify(buildQualityRequest({ height: 720, fps: 60, bitrate: 4500000, contentHint: 'motion' })));
+  assert.equal(q.profile.height, 720);
+  assert.equal(q.profile.fps, 60);
+  assert.equal(q.profile.bitrate, 4500000);
+  assert.equal(q.profile.contentHint, 'motion');
+
+  const applied = parseControlMessage(JSON.stringify(buildQualityApplied({ height: 720, fps: 60 }, { stage: 'measured', actual: { width: 1280, height: 720, fps: 58, bitrate: 4e6 } })));
+  assert.equal(applied.type, 'quality-applied');
+  assert.equal(applied.stage, 'measured');
+  assert.equal(applied.fps, 60);
+  assert.equal(applied.actual.height, 720);
+
+  const failed = parseControlMessage(JSON.stringify(buildQualityFailed({ height: 720, fps: 60 }, 'unsupported')));
+  assert.equal(failed.type, 'quality-failed');
+  assert.equal(failed.reason, 'unsupported');
+
+  const mode = parseControlMessage(JSON.stringify(buildModeMessage({ mode: 'fixed', allowViewerQuality: false, allowViewerMic: true, profile: { height: 1080, fps: 60 } })));
+  assert.equal(mode.mode, 'fixed');
+  assert.equal(mode.allowViewerQuality, false);
+  assert.equal(mode.allowViewerMic, true);
+  assert.equal(mode.profile.height, 1080);
+
   assert.deepEqual(parseControlMessage(JSON.stringify(buildStreamEnded())), { type: 'stream-ended' });
   assert.deepEqual(parseControlMessage(JSON.stringify(buildHello('host', 1))), { type: 'hello', role: 'host', version: 1 });
   // Мусор и лишние поля
@@ -60,6 +86,9 @@ test('управляющие сообщения DataChannel: сборка и р�
   assert.equal(parseControlMessage(JSON.stringify({ type: 'quality', height: 720, extra: 'x'.repeat(5000) })), null);
   assert.equal(parseControlMessage('x'.repeat(LIMITS.maxControlBytes + 1)), null);
   assert.deepEqual(parseControlMessage(JSON.stringify({ type: 'quality-applied', height: 720, label: 'x'.repeat(100) })).label.length, 16);
+  // Неизвестный FPS/разрешение отбрасываются.
+  assert.equal(parseControlMessage(JSON.stringify({ type: 'quality', height: 720, fps: 47 })), null);
+  assert.equal(parseControlMessage(JSON.stringify({ type: 'quality', height: 9999, fps: 30 })), null);
 });
 
 test('сигнализация: сообщения клиента', () => {
@@ -138,7 +167,7 @@ test('SignalingSocket: отправляет auth после открытия и 
   const ws = FakeWS.last;
   assert.equal(ws.url, 'wss://ss.example.workers.dev/ws?room=7K4P9M');
   ws.readyState = 1; ws.onopen();
-  assert.deepEqual(ws.sent[0], { v: 1, type: 'auth', role: 'host', roomId: '7K4P9M', token: TOKEN });
+  assert.deepEqual(ws.sent[0], { v: 2, type: 'auth', role: 'host', roomId: '7K4P9M', token: TOKEN });
   ws.onmessage({ data: JSON.stringify({ type: 'pong' }) });
   ws.onmessage({ data: 'garbage' });
   assert.deepEqual(got, [{ type: 'pong' }]);
@@ -172,8 +201,9 @@ test('адаптивное качество: гистерезис, ручной 
   const requests = [];
   const ctl = new AdaptiveQualityController({ maxHeight: 1440, now: () => t, onRequest: (q, reason) => requests.push([q.height, reason]) });
   assert.equal(ctl.current.height, 1440);
+  assert.equal(ctl.current.fps, 30);
 
-  const bad = { lossPct: 12, rttMs: 100, jitterMs: 10, fps: 60 };
+  const bad = { lossPct: 12, rttMs: 100, jitterMs: 10, fps: 30 };
   // Двух плохих замеров недостаточно
   ctl.noteSample(bad); ctl.noteSample(bad);
   assert.equal(ctl.current.height, 1440);
@@ -189,7 +219,7 @@ test('адаптивное качество: гистерезис, ручной 
   assert.equal(ctl.current.height, 1080);
 
   // Хорошие замеры: 7 недостаточно, 8-й поднимает ступень (после паузы 16 с)
-  const good = { lossPct: 0.2, rttMs: 40, jitterMs: 5, fps: 60 };
+  const good = { lossPct: 0.2, rttMs: 40, jitterMs: 5, fps: 30 };
   t += ADAPTIVE_DEFAULTS.minUpIntervalMs;
   for (let i = 0; i < 7; i++) ctl.noteSample(good);
   assert.equal(ctl.current.height, 1080);
@@ -216,4 +246,73 @@ test('адаптивное качество: гистерезис, ручной 
   assert.equal(phone.current.height, 360);
   assert.equal(qualityForMaxHeight(720).label, '720p');
   assert.equal(QUALITIES.length, 6);
+});
+
+test('качество: разрешение и FPS независимы, 4K в списке', () => {
+  assert.deepEqual(RESOLUTIONS.map((r) => r.height), [360, 480, 720, 1080, 1440, 2160]);
+  assert.deepEqual([...FPS_OPTIONS], [15, 24, 30, 60]);
+  // 720p 60 к/с допустим и имеет более высокий битрейт, чем 720p 30 к/с.
+  assert.ok(bitrateFor(720, 60) > bitrateFor(720, 30));
+  assert.equal(bitrateFor(720, 30), 3000000);
+  const p = normalizeProfile({ height: 720, fps: 60 });
+  assert.equal(p.fps, 60);
+  assert.equal(p.bitrate, bitrateFor(720, 60));
+  assert.equal(normalizeProfile({ height: 720, fps: 47 }), null);
+  assert.equal(normalizeProfile({ height: 900, fps: 30 }), null);
+  // Битрейт ограничивается сверху.
+  assert.equal(normalizeProfile({ height: 360, fps: 15, bitrate: 999_000_000 }).bitrate, 30_000_000);
+  assert.equal(normalizeProfile({ height: 360, fps: 15, bitrate: 1 }).bitrate, 200_000);
+});
+
+test('адаптация: 60 FPS проверяется по выбранной цели, а не по потолку 30', () => {
+  let t = 0;
+  const req = [];
+  const ctl = new AdaptiveQualityController({ maxHeight: 1080, fps: 60, now: () => t, onRequest: (q, r) => req.push([q.height, q.fps, r]) });
+  assert.equal(ctl.current.fps, 60);
+  // 20 к/с — это нормально для цели 30 (порог 13.5), но плохо для цели 60 (порог 27).
+  const s = { lossPct: 0.2, rttMs: 40, jitterMs: 5, fps: 20 };
+  t = ADAPTIVE_DEFAULTS.minDownIntervalMs;
+  ctl.noteSample(s); ctl.noteSample(s); ctl.noteSample(s);
+  // Сначала снижается частота кадров, разрешение остаётся.
+  assert.equal(ctl.current.height, 1080);
+  assert.equal(ctl.current.fps, 30);
+  assert.deepEqual(req.at(-1), [1080, 30, 'auto-down']);
+});
+
+test('адаптация: неизвестные показатели не считаются хорошими', () => {
+  let t = 0;
+  const ctl = new AdaptiveQualityController({ maxHeight: 1440, fps: 30, now: () => t });
+  // Нет никаких данных — решения нет.
+  assert.equal(ctl.noteSample({}), null);
+  // Известен только FPS, сеть неизвестна — проверка сети пропускается.
+  const s = { fps: 30 };
+  t = ADAPTIVE_DEFAULTS.minUpIntervalMs;
+  for (let i = 0; i < 8; i++) ctl.noteSample(s);
+  // Может поднять разрешение (сеть не мешает), но не из-за «нулевых потерь».
+  assert.equal(ctl.current.height, 1440);
+});
+
+test('адаптация: перегрузка процессора снижает FPS, а не разрешение', () => {
+  let t = 0;
+  const req = [];
+  const ctl = new AdaptiveQualityController({ maxHeight: 1080, fps: 60, now: () => t, onRequest: (q, r) => req.push([q.height, q.fps, r]) });
+  const s = { lossPct: 0.1, rttMs: 30, jitterMs: 3, fps: 60, qualityLimitationReason: 'cpu' };
+  t = ADAPTIVE_DEFAULTS.minDownIntervalMs;
+  ctl.noteSample(s); ctl.noteSample(s); ctl.noteSample(s);
+  assert.equal(ctl.current.height, 1080);
+  assert.equal(ctl.current.fps, 30);
+  assert.equal(req.at(-1)[2], 'auto-down');
+});
+
+test('адаптация: фиксированный режим блокирует автоматику', () => {
+  let t = 0;
+  const ctl = new AdaptiveQualityController({ maxHeight: 1080, fps: 30, now: () => t });
+  ctl.setLocked(true);
+  const bad = { lossPct: 20, rttMs: 900, jitterMs: 300, fps: 1 };
+  t = ADAPTIVE_DEFAULTS.minDownIntervalMs + 1000;
+  for (let i = 0; i < 10; i++) ctl.noteSample(bad);
+  assert.equal(ctl.current.height, 1080);
+  ctl.setLocked(false);
+  for (let i = 0; i < 3; i++) ctl.noteSample(bad);
+  assert.equal(ctl.current.height, 720);
 });

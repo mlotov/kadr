@@ -1,28 +1,124 @@
 /* Управляющие сообщения DataChannel между отправителем и зрителем.
    Используются и Desktop, и Web Viewer. Всё, что пришло не по схеме,
-   отбрасывается: размер, тип, лишние поля. */
+   отбрасывается: размер, тип, лишние поля.
 
-import { LIMITS } from '../constants/index.js';
+   Протокол v2: профиль качества передаётся целиком (разрешение, FPS,
+   битрейт, тип контента), а не только высотой. Сообщения старого вида
+   ({ type: 'quality', height }) по-прежнему разбираются — для них
+   профиль собирается по умолчанию (30 к/с, битрейт по высоте). */
+
+import { LIMITS, normalizeProfile, bitrateFor, DEFAULT_FPS, resolutionLabel } from '../constants/index.js';
 
 export const CONTROL_TYPES = Object.freeze({
   QUALITY: 'quality',
   QUALITY_APPLIED: 'quality-applied',
   QUALITY_FAILED: 'quality-failed',
+  MODE: 'mode',
   STREAM_ENDED: 'stream-ended',
   HELLO: 'hello',
   STATS: 'stats',
 });
 
-export function buildQualityRequest(height) {
-  return { type: CONTROL_TYPES.QUALITY, height };
+/* Причины, по которым запрошенный профиль не достигнут. */
+export const QUALITY_FAIL_REASONS = Object.freeze({
+  UNSUPPORTED: 'unsupported',      // браузер не умеет индивидуальное масштабирование
+  REJECTED: 'rejected',            // setParameters отклонён
+  RESOLUTION: 'resolution',        // исходный экран меньше запрошенного
+  FPS: 'fps',                      // кодировщик не держит выбранный FPS
+  BITRATE: 'bitrate',              // не хватает исходящей пропускной способности
+  DISABLED: 'disabled',            // ведущий запретил смену качества
+  INVALID: 'invalid',              // профиль не прошёл проверку
+});
+
+export const QUALITY_FAIL_TEXT = Object.freeze({
+  unsupported: 'браузер не умеет менять качество отдельного зрителя',
+  rejected: 'браузер отклонил параметры кодировщика',
+  resolution: 'исходный экран меньше запрошенного разрешения',
+  fps: 'кодировщик не держит выбранную частоту кадров',
+  bitrate: 'не хватает исходящей скорости',
+  disabled: 'ведущий запретил менять качество',
+  invalid: 'некорректный профиль',
+});
+
+function profileOf(msg) {
+  // Новый формат: полный профиль. Старый: только height.
+  if (typeof msg.height === 'number' && Number.isFinite(msg.height)) {
+    const legacy = normalizeProfile({
+      height: msg.height,
+      fps: DEFAULT_FPS,
+      bitrate: bitrateFor(msg.height, DEFAULT_FPS),
+      contentHint: 'detail',
+    });
+    if (legacy && (msg.fps === undefined || Number(msg.fps) === DEFAULT_FPS)) return legacy;
+  }
+  return normalizeProfile(msg);
 }
 
-export function buildQualityApplied(height, label) {
-  return { type: CONTROL_TYPES.QUALITY_APPLIED, height, label: String(label || '') };
+export function buildQualityRequest(profile) {
+  const p = normalizeProfile(typeof profile === 'number' ? { height: profile, fps: DEFAULT_FPS } : profile);
+  if (!p) return { type: CONTROL_TYPES.QUALITY, height: Number(profile) || 0 };
+  return {
+    type: CONTROL_TYPES.QUALITY,
+    height: p.height,
+    fps: p.fps,
+    bitrate: p.bitrate,
+    contentHint: p.contentHint,
+  };
 }
 
-export function buildQualityFailed(height, label) {
-  return { type: CONTROL_TYPES.QUALITY_FAILED, height, label: String(label || '') };
+/* stage: 'params' — браузер принял параметры; 'measured' — статистика
+   кодировщика подтвердила фактическое качество. */
+export function buildQualityApplied(profile, { stage = 'params', actual = null, label = '' } = {}) {
+  const p = normalizeProfile(typeof profile === 'number' ? { height: profile, fps: DEFAULT_FPS } : profile);
+  const height = p ? p.height : Number(profile) || 0;
+  const msg = {
+    type: CONTROL_TYPES.QUALITY_APPLIED,
+    height,
+    fps: p ? p.fps : DEFAULT_FPS,
+    stage: stage === 'measured' ? 'measured' : 'params',
+    label: String(label || resolutionLabel(height)).slice(0, 16),
+  };
+  if (actual && typeof actual === 'object') {
+    msg.actual = {
+      width: Math.max(0, Math.round(Number(actual.width) || 0)),
+      height: Math.max(0, Math.round(Number(actual.height) || 0)),
+      fps: Math.max(0, Math.round(Number(actual.fps) || 0)),
+      bitrate: Math.max(0, Math.round(Number(actual.bitrate) || 0)),
+    };
+  }
+  return msg;
+}
+
+export function buildQualityFailed(profile, reason = 'rejected', label = '') {
+  const p = normalizeProfile(typeof profile === 'number' ? { height: profile, fps: DEFAULT_FPS } : profile);
+  const height = p ? p.height : Number(profile) || 0;
+  const code = Object.prototype.hasOwnProperty.call(QUALITY_FAIL_TEXT, reason) ? reason : 'rejected';
+  return {
+    type: CONTROL_TYPES.QUALITY_FAILED,
+    height,
+    fps: p ? p.fps : DEFAULT_FPS,
+    reason: code,
+    label: String(label || resolutionLabel(height)).slice(0, 16),
+  };
+}
+
+/* Режим управления качеством: ведущий сообщает зрителям, фиксированное
+   качество или автоматическое, и разрешено ли зрителю менять профиль. */
+export function buildModeMessage({ mode = 'auto', allowViewerQuality = true, allowViewerMic = false, profile = null } = {}) {
+  const msg = {
+    type: CONTROL_TYPES.MODE,
+    mode: mode === 'fixed' ? 'fixed' : 'auto',
+    allowViewerQuality: allowViewerQuality !== false,
+    allowViewerMic: allowViewerMic === true,
+  };
+  const p = normalizeProfile(profile);
+  if (p) {
+    msg.height = p.height;
+    msg.fps = p.fps;
+    msg.bitrate = p.bitrate;
+    msg.contentHint = p.contentHint;
+  }
+  return msg;
 }
 
 export function buildStreamEnded() {
@@ -43,13 +139,45 @@ export function parseControlMessage(data) {
   switch (msg.type) {
     case CONTROL_TYPES.QUALITY: {
       if (typeof msg.height !== 'number' || !Number.isFinite(msg.height)) return null;
-      return { type: CONTROL_TYPES.QUALITY, height: msg.height };
+      const profile = profileOf(msg);
+      if (!profile) return null;
+      return { type: CONTROL_TYPES.QUALITY, height: profile.height, profile };
     }
     case CONTROL_TYPES.QUALITY_APPLIED:
     case CONTROL_TYPES.QUALITY_FAILED: {
       const height = Number(msg.height);
       if (!Number.isFinite(height)) return null;
-      return { type: msg.type, height, label: String(msg.label || '').slice(0, 16) };
+      const out = {
+        type: msg.type,
+        height,
+        fps: Number(msg.fps) || DEFAULT_FPS,
+        label: String(msg.label || '').slice(0, 16),
+      };
+      if (msg.type === CONTROL_TYPES.QUALITY_APPLIED) {
+        out.stage = msg.stage === 'measured' ? 'measured' : 'params';
+        if (msg.actual && typeof msg.actual === 'object') {
+          out.actual = {
+            width: Math.max(0, Math.round(Number(msg.actual.width) || 0)),
+            height: Math.max(0, Math.round(Number(msg.actual.height) || 0)),
+            fps: Math.max(0, Math.round(Number(msg.actual.fps) || 0)),
+            bitrate: Math.max(0, Math.round(Number(msg.actual.bitrate) || 0)),
+          };
+        }
+      } else {
+        out.reason = Object.prototype.hasOwnProperty.call(QUALITY_FAIL_TEXT, msg.reason) ? msg.reason : 'rejected';
+      }
+      return out;
+    }
+    case CONTROL_TYPES.MODE: {
+      const out = {
+        type: CONTROL_TYPES.MODE,
+        mode: msg.mode === 'fixed' ? 'fixed' : 'auto',
+        allowViewerQuality: msg.allowViewerQuality !== false,
+        allowViewerMic: msg.allowViewerMic === true,
+      };
+      const profile = profileOf(msg);
+      if (profile) out.profile = profile;
+      return out;
     }
     case CONTROL_TYPES.STREAM_ENDED:
       return { type: CONTROL_TYPES.STREAM_ENDED };

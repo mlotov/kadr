@@ -1,7 +1,16 @@
-/* Низкоуровневые помощники WebRTC, перенесённые из прежней версии
-   Screen Share: выбор кодеков (H.264 для совместимости с Safari,
-   Opus для звука), аккуратное применение параметров отправителя и
-   состояние RTCPeerConnection. */
+﻿/* Низкоуровневые помощники WebRTC: выбор кодеков, аккуратное применение
+   параметров отправителя и состояние RTCPeerConnection.
+
+   Единая стратегия кодеков для обеих сторон (отправитель и зритель):
+   H.264 Baseline (совместим с iOS Safari и аппаратным декодированием) →
+   H.264 прочие профили → VP8 (запасной) → VP9 → AV1 → служебные (rtx/red/ulpfec).
+   Приоритет строится по фактическим возможностям браузера
+   (getCapabilities), а не только по User-Agent. */
+
+import { orderedVideoCodecs, applyVideoCodecPreferences } from '../shared/webrtc/codecs.js';
+import { setSenderParams } from '../shared/webrtc/sender-params.js';
+
+export { orderedVideoCodecs };
 
 export function pcState(pc) {
   if (!pc) return 'closed';
@@ -33,43 +42,7 @@ export function explainCaptureError(err) {
 export function preferH264(pc) {
   try {
     if (typeof RTCRtpSender === 'undefined' || !RTCRtpSender.getCapabilities) return;
-    const all = (RTCRtpSender.getCapabilities('video') || {}).codecs || [];
-    const mime = (c) => (c.mimeType || '').toLowerCase();
-    const h264 = all.filter((c) => mime(c) === 'video/h264');
-    if (h264.length === 0) return;
-    const vp8 = all.filter((c) => mime(c) === 'video/vp8');
-    const rtx = all.filter((c) => mime(c) === 'video/rtx');
-    const red = all.filter((c) => mime(c) === 'video/red');
-    const ulpfec = all.filter((c) => mime(c) === 'video/ulpfec');
-
-    const profileOf = (c) => {
-      const m = /profile-level-id=([0-9a-f]{6})/i.exec(c.sdpFmtpLine || '');
-      return m ? m[1].toLowerCase() : '';
-    };
-    const isBaseline = (c) => {
-      const p = profileOf(c);
-      return p.startsWith('42e0') || p.startsWith('4200');
-    };
-    const levelOf = (c) => {
-      const p = profileOf(c);
-      return p ? parseInt(p.slice(4), 16) : 0;
-    };
-    const baseline = h264.filter(isBaseline).sort((a, b) => levelOf(b) - levelOf(a));
-    const rest = h264.filter((c) => !isBaseline(c)).sort((a, b) => levelOf(b) - levelOf(a));
-    const chosen = [...baseline, ...rest, ...vp8, ...rtx, ...red, ...ulpfec];
-    if (chosen.length === 0) return;
-
-    const videoTrs = pc.getTransceivers().filter((t) =>
-      (t.sender && t.sender.track && t.sender.track.kind === 'video') ||
-      (t.receiver && t.receiver.track && t.receiver.track.kind === 'video'));
-    for (const tr of videoTrs) {
-      if (typeof tr.setCodecPreferences !== 'function') continue;
-      try { tr.setCodecPreferences(chosen); } catch {
-        try { tr.setCodecPreferences(baseline); } catch {
-          try { tr.setCodecPreferences([...baseline, ...rtx]); } catch { /* обычный выбор */ }
-        }
-      }
-    }
+    applyVideoCodecPreferences(pc, orderedVideoCodecs(RTCRtpSender.getCapabilities.bind(RTCRtpSender)));
   } catch { /* останется выбор браузера */ }
 }
 
@@ -96,26 +69,9 @@ export function preferOpus(pc) {
   } catch { /* необязательная настройка */ }
 }
 
-/* Браузеры (особенно Safari) отвергают setParameters целиком, если в
-   объекте есть незнакомое поле. Поэтому применяем поля по одному. */
-export async function setSenderParams(sender, wanted) {
-  const result = { bitrate: false, fps: false, scale: false, degradation: false };
-  if (!sender || typeof sender.setParameters !== 'function') return result;
-  const setOne = async (key, mutate) => {
-    try {
-      const params = sender.getParameters();
-      if (!params.encodings || params.encodings.length === 0) params.encodings = [{}];
-      mutate(params);
-      await sender.setParameters(params);
-      result[key] = true;
-    } catch { /* поле не поддерживается */ }
-  };
-  if (wanted.bitrate) await setOne('bitrate', (p) => { p.encodings[0].maxBitrate = wanted.bitrate; });
-  if (wanted.fps) await setOne('fps', (p) => { p.encodings[0].maxFramerate = wanted.fps; });
-  if (wanted.scale) await setOne('scale', (p) => { p.encodings[0].scaleResolutionDownBy = wanted.scale; });
-  if (wanted.degradation) await setOne('degradation', (p) => { p.degradationPreference = wanted.degradation; });
-  return result;
-}
+/* Применение параметров отправителя и проверка результата — в shared,
+   чтобы ту же логику можно было тестировать вне браузера. */
+export { setSenderParams };
 
 export async function tuneAudioSender(sender, bitrate) {
   if (!sender || !sender.track) return;

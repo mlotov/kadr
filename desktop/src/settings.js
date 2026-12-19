@@ -1,73 +1,51 @@
 /* Локальные настройки Desktop-приложения (localStorage).
    Секреты (hostToken, inviteToken) здесь не хранятся: они живут только
-   в памяти на время трансляции. */
+   в памяти на время трансляции.
 
-import { QUALITIES } from '../shared/constants/index.js';
+   Схема и нормализация — в shared/settings/desktop-settings.js, чтобы их
+   можно было тестировать вне браузера. */
+
 import { normalizeBaseUrl } from '../shared/protocol/invite.js';
 import { normalizeSignalingBase } from '../shared/protocol/signaling.js';
-
-const KEY = 'ss-desktop-settings-v2';
+import {
+  SETTINGS_KEY, defaultSettings as sharedDefaults, normalizeStoredSettings, serializeSettings,
+} from '../shared/settings/desktop-settings.js';
 
 function cleanUrl(configValue) {
   return configValue && !configValue.includes('__') ? configValue : '';
 }
 
 export function defaultSettings(buildConfig) {
-  return {
+  const base = sharedDefaults({
     signalingBaseUrl: cleanUrl(buildConfig.signalingBaseUrl),
     viewerBaseUrl: cleanUrl(buildConfig.viewerBaseUrl),
-    roomName: '',
-    qualityHeight: 1080,
-    fpsCap: 60,
-    maxViewers: 2,
-    micEnabled: true,
-    micDeviceId: '',
-    systemAudio: true,
-    viewerMicEnabled: true,
-    sourceId: '',
-  };
+  });
+  return base;
 }
 
 export function loadSettings(buildConfig) {
   const base = defaultSettings(buildConfig);
   let raw = null;
-  try { raw = JSON.parse(localStorage.getItem(KEY) || 'null'); } catch { raw = null; }
-  if (!raw || typeof raw !== 'object') return base;
-  const out = { ...base };
-  if (typeof raw.signalingBaseUrl === 'string') {
-    const n = normalizeSignalingBase(raw.signalingBaseUrl);
-    // Пустая строка — осознанный выбор пользователя (адрес не задан).
-    out.signalingBaseUrl = n;
+  try { raw = JSON.parse(localStorage.getItem(SETTINGS_KEY) || 'null'); } catch { raw = null; }
+  const out = normalizeStoredSettings(raw, base);
+  if (raw && typeof raw === 'object') {
+    if (typeof raw.signalingBaseUrl === 'string') {
+      // Пустая строка — осознанный выбор пользователя (адрес не задан).
+      out.signalingBaseUrl = normalizeSignalingBase(raw.signalingBaseUrl);
+    }
+    if (typeof raw.viewerBaseUrl === 'string') {
+      out.viewerBaseUrl = normalizeBaseUrl(raw.viewerBaseUrl);
+    }
   }
-  if (typeof raw.viewerBaseUrl === 'string') {
-    out.viewerBaseUrl = normalizeBaseUrl(raw.viewerBaseUrl);
-  }
-  if (typeof raw.roomName === 'string') out.roomName = raw.roomName.replace(/[\u0000-\u001f\u007f]/g, ' ').slice(0, 48);
-  if (QUALITIES.some((q) => q.height === raw.qualityHeight)) out.qualityHeight = raw.qualityHeight;
-  if ([15, 24, 30, 60].includes(raw.fpsCap)) out.fpsCap = raw.fpsCap;
-  if (Number.isFinite(raw.maxViewers)) out.maxViewers = Math.max(1, Math.min(4, Math.floor(raw.maxViewers)));
-  if (typeof raw.micEnabled === 'boolean') out.micEnabled = raw.micEnabled;
-  if (typeof raw.micDeviceId === 'string') out.micDeviceId = raw.micDeviceId.slice(0, 200);
-  if (typeof raw.systemAudio === 'boolean') out.systemAudio = raw.systemAudio;
-  if (typeof raw.viewerMicEnabled === 'boolean') out.viewerMicEnabled = raw.viewerMicEnabled;
-  if (typeof raw.sourceId === 'string') out.sourceId = raw.sourceId.slice(0, 200);
   return out;
 }
 
 export function saveSettings(settings) {
   try {
-    localStorage.setItem(KEY, JSON.stringify({
+    localStorage.setItem(SETTINGS_KEY, JSON.stringify({
+      ...serializeSettings(settings),
       signalingBaseUrl: normalizeSignalingBase(settings.signalingBaseUrl) || settings.signalingBaseUrl || '',
       viewerBaseUrl: normalizeBaseUrl(settings.viewerBaseUrl) || settings.viewerBaseUrl || '',
-      roomName: settings.roomName || '',
-      qualityHeight: settings.qualityHeight,
-      fpsCap: settings.fpsCap,
-      maxViewers: settings.maxViewers,
-      micEnabled: !!settings.micEnabled,
-      micDeviceId: settings.micDeviceId || '',
-      systemAudio: !!settings.systemAudio,
-      viewerMicEnabled: settings.viewerMicEnabled !== false,
-      sourceId: settings.sourceId || '',
     }));
     return true;
   } catch {
