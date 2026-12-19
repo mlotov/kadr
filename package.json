@@ -9,6 +9,7 @@
     "build:web": "node scripts/build-web.mjs",
     "build:desktop": "node scripts/build-desktop.mjs",
     "icons": "node desktop/scripts/make-icons.mjs",
+    "setup:cloudflare": "node scripts/setup-cloudflare.mjs",
     "signaling:dev": "npm --prefix signaling-server run dev",
     "signaling:test": "node signaling-server/test-e2e.mjs",
     "signaling:dry-run": "npm --prefix signaling-server run dry-run"

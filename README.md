@@ -45,8 +45,9 @@ screen-share/
 │   ├── codec/{codec.js,index.js}
 │   ├── constants/index.js
 │   └── webrtc/ice.js
-├── scripts/{build-common,build-web,build-desktop}.mjs
-├── tests/{codec,protocol,rooms}.test.mjs
+├── scripts/{build-common,build-web,build-desktop,setup-cloudflare}.mjs
+├── setup-cloudflare.cmd           # двойной клик: настройка Cloudflare/GitHub и публикация
+├── tests/{codec,protocol,rooms,setup}.test.mjs
 └── .github/workflows/{ci,deploy-web,deploy-signaling,release}.yml
 ```
 
@@ -81,7 +82,7 @@ Tauri 2 + Rust + WebView2, окно 1160×780 (минимум 920×640). Воз�
 - **Восстановление**: таймаут предложения с повтором (до 2 попыток), ICE restart (до 5 раз), переподключение сигнального WebSocket с нарастающей паузой (до 8 попыток); P2P-поток продолжает работать при обрыве сигнализации.
 - **Режим «Смотреть»**: вставьте ссылку-приглашение в карточку «Смотреть трансляцию» — откроется полноэкранный просмотр с собственным видео, громкостью, статистикой, поворотом/полноэкранным режимом. Режим использует те же приёмник WebRTC и клиентскую сигнализацию, что и Web Viewer (`web-viewer/src/{webrtc,signaling}.js` копируются сборкой в `dist/viewer-peer/`).
 - **Проверка обновлений**: запрос `https://api.github.com/repos/<repo>/releases/latest`, сравнение версий, ссылка на страницу релиза (открывается в системном браузере командой `open_url`).
-- **Настройки** (шестерёнка в шапке): адрес сервера сигнализации, адрес сайта просмотра, имя комнаты, качество, FPS, максимум зрителей, микрофон и устройство, звук экрана, предпочитаемый источник. Хранятся локально в `localStorage` (`ss-desktop-settings-v2`).
+- **Настройки** (шестерёнка в шапке): адрес сервера сигнализации, адрес сайта просмотра, имя комнаты, качество, FPS, максимум зрителей, микрофон и устройство, звук экрана, предпочитаемый источник. Там же — кнопки «Cloudflare: API-токен», «Cloudflare: Account ID», «GitHub: секреты», «GitHub: переменные», «Инструкция» (открывают нужные страницы в браузере) и «Проверить подключение»: проверяет `/health` сервера и доступность сайта по адресам из полей. Настройки хранятся локально в `localStorage` (`ss-desktop-settings-v2`).
 
 Если `navigator.mediaDevices.getDisplayMedia` в WebView2 недоступен, приложение честно показывает предупреждение и блокирует запуск.
 
@@ -186,13 +187,35 @@ npm run release        # tauri build → desktop/src-tauri/target/release/bundle
 | `SS_APP_VERSION` | версия в сборке Desktop/Web | `3.0.0` |
 | `SS_REPO` | репозиторий для проверки обновлений | `mlotov/kadr` |
 
-Однократная настройка Cloudflare и GitHub:
+### Настройка Cloudflare и GitHub
 
-1. Создайте API-токен Cloudflare с правами на Workers Scripts и Cloudflare Pages (шаблон «Edit Cloudflare Workers» + Pages: Edit), узнайте Account ID.
+**Быстрый способ (рекомендуется).** Полностью автоматически создать API-токен Cloudflare нельзя: Cloudflare требует входа в ваш аккаунт и подтверждения в браузере. Но всё остальное делает скрипт — от вас нужен один токен и одна команда:
+
+1. Создайте API-токен Cloudflare: откройте <https://dash.cloudflare.com/?to=/:account/settings/profile/api-tokens> → **Create Token** → **Start from scratch** (Custom token) и выдайте права (Account):
+   - **Workers Scripts: Edit**;
+   - **Cloudflare Pages: Edit**;
+   - **Account Settings: Read**.
+
+   В **Account Resources** выберите свой аккаунт. Нажмите **Create Token** и скопируйте токен.
+2. В папке проекта выполните `npm run setup:cloudflare` (Windows — можно просто дважды щёлкнуть `setup-cloudflare.cmd`). Скрипт:
+   - проверит токен и **сам определит Account ID**;
+   - создаст проект Pages `screen-share`, если его ещё нет;
+   - вычислит адреса Worker (`https://screen-share-signaling.<ваш-субдомен>.workers.dev`) и сайта (`https://screen-share.pages.dev`);
+   - запишет в GitHub секреты `CLOUDFLARE_API_TOKEN`, `CLOUDFLARE_ACCOUNT_ID` и переменные `SS_SIGNALING_URL`, `SS_VIEWER_URL` через `gh`;
+   - запустит `deploy-signaling.yml` и `deploy-web.yml`, дождётся окончания и проверит `/health` и сайт;
+   - по желанию пересоберёт установщик в GitHub Releases уже с этими адресами по умолчанию.
+
+   Токен не сохраняется на диск и не пишется в логи: он передаётся только в GitHub Secrets. Нужны Node.js 22+, установленный GitHub CLI (`gh`) и авторизация `gh auth login` под администратором репозитория. Параметры: `--token`, `--account`, `--repo`, `--no-browser`, `--skip-release`, `--release`, `--yes`, `--help`.
+3. Готовые адреса появятся в конце вывода скрипта. Если установщик пересобирался — они уже вшиты в приложение; иначе вставьте их в «Настройках» приложения (там же есть кнопка «Проверить подключение»).
+
+**Вручную (если не хотите запускать скрипт):**
+
+1. Создайте API-токен Cloudflare (права выше) и узнайте Account ID в Workers & Pages.
 2. В GitHub: `Settings → Secrets and variables → Actions`:
    - секреты `CLOUDFLARE_API_TOKEN`, `CLOUDFLARE_ACCOUNT_ID`;
    - переменные `SS_SIGNALING_URL`, `SS_VIEWER_URL`.
 3. Создайте проект Pages (один раз): `npx wrangler pages project create screen-share --production-branch=main` (имя проекта можно изменить, тогда поправьте `--project-name` в `deploy-web.yml` и `SS_VIEWER_URL`).
+4. Запустите workflow `Deploy Signaling Server` и `Deploy Web Viewer` (или сделайте push в `main`).
 
 Workflow:
 

@@ -76,6 +76,13 @@ const el = {
   setViewer: $('setViewer'),
   settingsError: $('settingsError'),
   btnSettingsCancel: $('btnSettingsCancel'),
+  btnHelpToken: $('btnHelpToken'),
+  btnHelpAccount: $('btnHelpAccount'),
+  btnHelpSecrets: $('btnHelpSecrets'),
+  btnHelpVariables: $('btnHelpVariables'),
+  btnHelpReadme: $('btnHelpReadme'),
+  btnCheckConnection: $('btnCheckConnection'),
+  settingsCheckResult: $('settingsCheckResult'),
 
   watchScreen: $('watchScreen'),
   watchVideo: $('watchVideo'),
@@ -520,6 +527,7 @@ function openSettings() {
   el.setViewer.value = settings.viewerBaseUrl || '';
   el.settingsError.hidden = true;
   el.settingsError.textContent = '';
+  setCheckResult('', '');
   if (typeof el.settingsDialog.showModal === 'function') {
     if (!el.settingsDialog.open) el.settingsDialog.showModal();
   } else {
@@ -561,6 +569,126 @@ function saveSettingsFromDialog() {
   if (sigChanged && host.active) {
     showToast('Новый адрес сервера сигнализации начнёт действовать со следующей трансляции.', 'info', 5000);
     host.rebuildInvite && host.rebuildInvite();
+  }
+}
+
+/* ------------------------- Помощь с адресами и проверка связи ------------------------- */
+
+function settingsRepo() {
+  const repo = cleanBuildValue(BUILD_CONFIG.repo) || 'mlotov/kadr';
+  return /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(repo) ? repo : 'mlotov/kadr';
+}
+
+function settingsHelpUrls() {
+  const repo = settingsRepo();
+  return {
+    token: 'https://dash.cloudflare.com/?to=/:account/settings/profile/api-tokens',
+    account: 'https://dash.cloudflare.com/?to=/:account/workers-and-pages',
+    secrets: `https://github.com/${repo}/settings/secrets/actions`,
+    variables: `https://github.com/${repo}/settings/variables/actions`,
+    readme: `https://github.com/${repo}/blob/main/README.md`,
+  };
+}
+
+async function openHelpPage(url) {
+  const ok = await openUrl(url);
+  if (!ok) showToast('Не удалось открыть браузер. Адрес: ' + url, 'error', 8000);
+}
+
+function setCheckResult(text, kind) {
+  el.settingsCheckResult.hidden = !text;
+  el.settingsCheckResult.textContent = text || '';
+  el.settingsCheckResult.className = 'hint' + (kind ? ' ' + kind : '');
+}
+
+async function probeWithTimeout(url, options = {}, timeoutMs = 8000) {
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+  try {
+    return await fetch(url, { ...options, signal: ctrl.signal, cache: 'no-store' });
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function checkSignalingUrl(url) {
+  try {
+    const res = await probeWithTimeout(url + '/health', { headers: { accept: 'application/json' } });
+    if (!res.ok) return { ok: false, text: `Сервер сигнализации: HTTP ${res.status}` };
+    const data = await res.json().catch(() => null);
+    if (data && data.ok === true && data.service === 'screen-share-signaling') {
+      return { ok: true, text: 'Сервер сигнализации отвечает ✓' };
+    }
+    return { ok: false, text: 'Сервер сигнализации: по адресу отвечает не Screen Share' };
+  } catch (e) {
+    return {
+      ok: false,
+      text: 'Сервер сигнализации недоступен' + (e && e.name === 'AbortError' ? ' (таймаут)' : ''),
+    };
+  }
+}
+
+async function checkViewerUrl(url) {
+  try {
+    const res = await probeWithTimeout(url + '/', { redirect: 'follow' });
+    if (!res.ok) return { ok: false, text: `Сайт просмотра: HTTP ${res.status}` };
+    const html = await res.text().catch(() => '');
+    if (/Screen Share/i.test(html) || /viewer/i.test(html)) {
+      return { ok: true, text: 'Сайт просмотра доступен ✓' };
+    }
+    return { ok: false, text: 'Сайт просмотра: страница не похожа на Screen Share' };
+  } catch (e) {
+    // Cloudflare Pages не обязан отдавать CORS-заголовки для статики:
+    // проверяем хотя бы сетевую доступность домена.
+    try {
+      await probeWithTimeout(url + '/', { mode: 'no-cors', redirect: 'follow' });
+      return { ok: true, text: 'Сайт просмотра отвечает ✓' };
+    } catch {
+      return {
+        ok: false,
+        text: 'Сайт просмотра недоступен' + (e && e.name === 'AbortError' ? ' (таймаут)' : ''),
+      };
+    }
+  }
+}
+
+async function checkConnectionFromDialog() {
+  if (el.btnCheckConnection.disabled) return;
+  const rawSig = el.setSignaling.value.trim();
+  const rawViewer = el.setViewer.value.trim();
+  const sig = rawSig ? normalizeSignalingBase(rawSig) : '';
+  const viewer = rawViewer ? normalizeBaseUrl(rawViewer) : '';
+  el.settingsError.hidden = true;
+  el.settingsError.textContent = '';
+  if (!rawSig || !rawViewer) {
+    el.settingsError.textContent = 'Для проверки укажите оба адреса: сервер сигнализации и сайт просмотра.';
+    el.settingsError.hidden = false;
+    return;
+  }
+  if (!sig || (sig.startsWith('http://') && !isLocalHttp(sig))) {
+    el.settingsError.textContent = 'Адрес сервера сигнализации указан неверно или без https://.';
+    el.settingsError.hidden = false;
+    return;
+  }
+  if (!viewer || (viewer.startsWith('http://') && !isLocalHttp(viewer))) {
+    el.settingsError.textContent = 'Адрес сайта просмотра указан неверно или без https://.';
+    el.settingsError.hidden = false;
+    return;
+  }
+
+  const label = el.btnCheckConnection.textContent;
+  el.btnCheckConnection.disabled = true;
+  el.btnCheckConnection.textContent = 'Проверяем…';
+  setCheckResult('Проверяем сервер и сайт…', '');
+  try {
+    const [sigRes, viewerRes] = await Promise.all([checkSignalingUrl(sig), checkViewerUrl(viewer)]);
+    setCheckResult(
+      [sigRes.text, viewerRes.text].join(' · '),
+      sigRes.ok && viewerRes.ok ? 'ok' : 'error',
+    );
+  } finally {
+    el.btnCheckConnection.disabled = false;
+    el.btnCheckConnection.textContent = label || 'Проверить подключение';
   }
 }
 
@@ -777,6 +905,12 @@ function bind() {
   el.btnSettingsCancel.addEventListener('click', closeSettings);
   el.settingsForm.addEventListener('submit', (e) => { e.preventDefault(); saveSettingsFromDialog(); });
   el.settingsDialog.addEventListener('click', (e) => { if (e.target === el.settingsDialog) closeSettings(); });
+  el.btnHelpToken.addEventListener('click', () => { openHelpPage(settingsHelpUrls().token); });
+  el.btnHelpAccount.addEventListener('click', () => { openHelpPage(settingsHelpUrls().account); });
+  el.btnHelpSecrets.addEventListener('click', () => { openHelpPage(settingsHelpUrls().secrets); });
+  el.btnHelpVariables.addEventListener('click', () => { openHelpPage(settingsHelpUrls().variables); });
+  el.btnHelpReadme.addEventListener('click', () => { openHelpPage(settingsHelpUrls().readme); });
+  el.btnCheckConnection.addEventListener('click', () => { checkConnectionFromDialog(); });
 
   el.btnCheckUpdate.addEventListener('click', () => { checkForUpdates(); });
 

@@ -214,6 +214,29 @@
       <span>Сайт просмотра (для ссылки-приглашения)</span>
       <input id="setViewer" type="url" placeholder="https://screen-share.pages.dev" autocomplete="off" spellcheck="false">
     </label>
+
+    <div class="setup-help">
+      <h3>Где взять адреса</h3>
+      <p class="hint">
+        Сервер и сайт разворачиваются один раз из репозитория. Быстрее всего — скрипт
+        <code>npm run setup:cloudflare</code>: он создаст проект Pages, запишет секреты в GitHub,
+        опубликует Worker и сайт и покажет готовые адреса.
+      </p>
+      <div class="btn-row">
+        <button id="btnHelpToken" class="btn ghost small" type="button">Cloudflare: API-токен</button>
+        <button id="btnHelpAccount" class="btn ghost small" type="button">Cloudflare: Account ID</button>
+      </div>
+      <div class="btn-row">
+        <button id="btnHelpSecrets" class="btn ghost small" type="button">GitHub: секреты</button>
+        <button id="btnHelpVariables" class="btn ghost small" type="button">GitHub: переменные</button>
+        <button id="btnHelpReadme" class="btn ghost small" type="button">Инструкция</button>
+      </div>
+      <div class="btn-row">
+        <button id="btnCheckConnection" class="btn" type="button">Проверить подключение</button>
+        <span id="settingsCheckResult" class="hint" hidden></span>
+      </div>
+    </div>
+
     <p id="settingsError" class="hint error" hidden></p>
     <div class="btn-row end">
       <button id="btnSettingsCancel" class="btn ghost" type="button">Отмена</button>
