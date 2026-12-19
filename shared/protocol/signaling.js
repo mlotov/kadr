@@ -109,6 +109,17 @@ export function parseClientMessage(raw) {
       if (!isValidViewerId(data.viewerId)) return fail(ERROR_CODES.BAD_REQUEST);
       return { ok: true, msg: { type: 'kick', viewerId: data.viewerId } };
     }
+    case 'room-settings': {
+      const out = { type: 'room-settings' };
+      if (typeof data.name === 'string') out.name = cleanName(data.name).slice(0, 48);
+      if (data.maxViewers !== undefined) {
+        const n = Number(data.maxViewers);
+        if (!Number.isFinite(n)) return fail(ERROR_CODES.BAD_REQUEST);
+        out.maxViewers = Math.max(1, Math.min(LIMITS.hardMaxViewers, Math.floor(n)));
+      }
+      if (out.name === undefined && out.maxViewers === undefined) return fail(ERROR_CODES.BAD_REQUEST);
+      return { ok: true, msg: out };
+    }
     case 'end':
       return { ok: true, msg: { type: 'end' } };
     case 'leave':
@@ -214,6 +225,11 @@ export function parseServerMessage(raw) {
       return { type: 'room-closed', reason: String(data.reason || 'ended').slice(0, 32) };
     case 'invite-rotated':
       return isValidToken(data.inviteToken) ? { type: 'invite-rotated', inviteToken: data.inviteToken } : null;
+    case 'room-updated': {
+      const room = cleanRoomInfo(data.room);
+      if (!room) return null;
+      return { type: 'room-updated', room };
+    }
     case 'pong':
       return { type: 'pong' };
     default:
@@ -260,6 +276,14 @@ export function buildEnd() {
 
 export function buildLeave() {
   return { v: PROTOCOL_VERSION, type: 'leave' };
+}
+
+/* Изменение названия комнаты и лимита зрителей на ходу (только хост). */
+export function buildRoomSettings({ name, maxViewers } = {}) {
+  const msg = { v: PROTOCOL_VERSION, type: 'room-settings' };
+  if (typeof name === 'string') msg.name = name;
+  if (maxViewers !== undefined && Number.isFinite(Number(maxViewers))) msg.maxViewers = Number(maxViewers);
+  return msg;
 }
 
 /* --- URL сервера сигнализации --- */

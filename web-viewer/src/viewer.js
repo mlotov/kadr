@@ -254,6 +254,13 @@ function handleSignalMessage(msg) {
       ui.toast(msg.message || ERROR_MESSAGES[msg.code] || 'Ошибка сигнализации');
       break;
     }
+    case 'room-updated': {
+      if (msg.room) {
+        room = msg.room;
+        ui.setRoom(room.name, room.id);
+      }
+      break;
+    }
     case 'kicked': {
       if (msg.reason === 'replaced') { resetPeer(); break; }
       clearStoredSession();

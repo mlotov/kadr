@@ -8,7 +8,7 @@ import {
 } from '../shared/protocol/control.js';
 import {
   parseClientMessage, parseServerMessage, buildAuthHost, buildAuthViewer, buildOffer, buildAnswer, buildIce,
-  buildSignalingUrl, buildApiUrl, SignalingSocket,
+  buildSignalingUrl, buildApiUrl, SignalingSocket, buildRoomSettings,
 } from '../shared/protocol/signaling.js';
 import { AdaptiveQualityController, ADAPTIVE_DEFAULTS } from '../shared/protocol/adaptive.js';
 import { QUALITIES, LIMITS, qualityForMaxHeight } from '../shared/constants/index.js';
@@ -145,6 +145,26 @@ test('SignalingSocket: отправляет auth после открытия и 
   assert.equal(sock.isOpen, true);
   sock.disconnect();
   assert.equal(sock.isOpen, false);
+});
+
+test('комната на ходу: room-settings от хоста и room-updated для зрителей', () => {
+  const parsed = parseClientMessage(JSON.stringify(buildRoomSettings({ name: 'Новое имя', maxViewers: 3 })));
+  assert.equal(parsed.ok, true);
+  assert.deepEqual(parsed.msg, { type: 'room-settings', name: 'Новое имя', maxViewers: 3 });
+  const onlyName = parseClientMessage(JSON.stringify(buildRoomSettings({ name: 'A' })));
+  assert.deepEqual(onlyName.msg, { type: 'room-settings', name: 'A' });
+  const clamped = parseClientMessage(JSON.stringify(buildRoomSettings({ maxViewers: 99 })));
+  assert.equal(clamped.msg.maxViewers, LIMITS.hardMaxViewers);
+  assert.equal(parseClientMessage(JSON.stringify({ type: 'room-settings' })).ok, false);
+
+  const updated = parseServerMessage(JSON.stringify({
+    type: 'room-updated',
+    room: { id: '7K4P9M', name: 'Новое имя', expiresAt: 123, maxViewers: 3, viewerCount: 1 },
+  }));
+  assert.equal(updated.type, 'room-updated');
+  assert.equal(updated.room.name, 'Новое имя');
+  assert.equal(updated.room.maxViewers, 3);
+  assert.equal(parseServerMessage(JSON.stringify({ type: 'room-updated', room: { id: 'bad' } })), null);
 });
 
 test('адаптивное качество: гистерезис, ручной режим, потолок устройства', () => {

@@ -27,6 +27,8 @@ const el = {
   hostStatusText: $('hostStatusText'),
   btnStart: $('btnStart'),
   btnStop: $('btnStop'),
+  liveSourceRow: $('liveSourceRow'),
+  btnSwitchSource: $('btnSwitchSource'),
   captureWarn: $('captureWarn'),
   firewallBox: $('firewallBox'),
   firewallTitle: $('firewallTitle'),
@@ -427,17 +429,18 @@ function renderHost() {
   el.btnStart.disabled = host.starting || !captureSupported;
   el.btnStop.disabled = !!(host.closing && !running);
 
-  // Параметры, которые нельзя менять на ходу.
-  el.roomName.disabled = running;
-  el.fpsCap.disabled = running;
-  el.maxViewers.disabled = running;
-  el.micEnabled.disabled = running;
-  el.systemAudio.disabled = running;
-  // «Слышать микрофон зрителей» можно переключать и во время трансляции.
+  // Все параметры можно менять и во время трансляции.
+  el.roomName.disabled = false;
+  el.fpsCap.disabled = false;
+  el.maxViewers.disabled = false;
+  el.micEnabled.disabled = false;
+  el.systemAudio.disabled = false;
   el.viewerMicEnabled.disabled = false;
-  el.btnRefreshDevices.disabled = running;
-  el.btnRefreshSources.disabled = running;
+  el.btnRefreshDevices.disabled = false;
+  el.btnRefreshSources.disabled = false;
   el.quality.disabled = !active && host.starting;
+  if (el.liveSourceRow) el.liveSourceRow.hidden = !active;
+  if (el.btnSwitchSource) el.btnSwitchSource.disabled = !active;
   syncMicControls();
 
   el.roomEmpty.hidden = active;
@@ -1159,6 +1162,13 @@ function bind() {
 
   el.btnRefreshSources.addEventListener('click', () => { refreshSources(); });
   el.btnRefreshDevices.addEventListener('click', async () => { await refreshDevices(); showToast('Список устройств обновлён.', 'info', 2500); });
+  if (el.btnSwitchSource) {
+    el.btnSwitchSource.addEventListener('click', async () => {
+      if (!host.active) return;
+      el.btnSwitchSource.disabled = true;
+      try { await host.switchSource(); } finally { el.btnSwitchSource.disabled = !host.active; }
+    });
+  }
 
   el.btnOpenSettings.addEventListener('click', openSettings);
   el.btnSettingsCancel.addEventListener('click', closeSettings);
@@ -1181,6 +1191,9 @@ function bind() {
     settings.roomName = el.roomName.value.replace(/[\u0000-\u001f\u007f]/g, ' ').slice(0, 48);
     persist();
   });
+  el.roomName.addEventListener('change', () => {
+    if (host.active) host.setRoomName(settings.roomName);
+  });
   el.quality.addEventListener('change', () => {
     const h = Number(el.quality.value);
     if (!QUALITIES.some((q) => q.height === h)) return;
@@ -1193,24 +1206,48 @@ function bind() {
     if (![15, 24, 30, 60].includes(f)) return;
     settings.fpsCap = f;
     persist();
+    if (host.active) host.setFpsCap(f);
   });
   el.maxViewers.addEventListener('change', () => {
     const m = Math.max(1, Math.min(4, Number(el.maxViewers.value) || 2));
     settings.maxViewers = m;
     persist();
+    if (host.active) host.setMaxViewers(m);
   });
   el.micEnabled.addEventListener('change', () => {
     settings.micEnabled = el.micEnabled.checked;
     persist();
     syncMicControls();
+    if (host.active) {
+      host.setMicEnabled(settings.micEnabled).then((res) => {
+        if (res && res.ok === false && res.error !== 'cancelled') {
+          settings.micEnabled = false;
+          el.micEnabled.checked = false;
+          persist();
+          syncMicControls();
+        }
+      });
+    }
   });
   el.micDevice.addEventListener('change', () => {
     settings.micDeviceId = el.micDevice.value || '';
     persist();
+    if (host.active && settings.micEnabled) host.setMicEnabled(true);
   });
   el.systemAudio.addEventListener('change', () => {
-    settings.systemAudio = el.systemAudio.checked;
+    const want = el.systemAudio.checked;
+    settings.systemAudio = want;
     persist();
+    if (host.active) {
+      host.setSystemAudio(want).then((res) => {
+        // Пользователь закрыл системный выбор источника — возвращаем как было.
+        if (res && res.ok === false) {
+          settings.systemAudio = !want;
+          el.systemAudio.checked = !want;
+          persist();
+        }
+      });
+    }
   });
   el.viewerMicEnabled.addEventListener('change', () => {
     settings.viewerMicEnabled = el.viewerMicEnabled.checked;

@@ -11,7 +11,7 @@ import {
   VOICE_BITRATE, SCREEN_AUDIO_MAX_BITRATE,
 } from '../shared/constants/index.js';
 import {
-  SignalingSocket, buildAuthHost, buildOffer, buildIce, buildEnd, buildKick, buildApiUrl,
+  SignalingSocket, buildAuthHost, buildOffer, buildIce, buildEnd, buildKick, buildApiUrl, buildRoomSettings,
 } from '../shared/protocol/signaling.js';
 import {
   parseControlMessage, buildQualityApplied, buildQualityFailed, buildStreamEnded, buildHello,
@@ -304,6 +304,179 @@ export class HostSession {
     for (const entry of this.peers.values()) this.applyPeerQuality(entry, q.height, { notify: true });
     this.emit('state');
     return true;
+  }
+
+  /* Ограничение частоты кадров на ходу: применяется к захвату и всем
+     зрителям без остановки трансляции. */
+  setFpsCap(fps) {
+    const f = [15, 24, 30, 60].includes(Number(fps)) ? Number(fps) : this.fpsCap;
+    this.fpsCap = f;
+    if (!this.active) return true;
+    if (this.videoTrack) {
+      try { this.videoTrack.applyConstraints({ frameRate: { ideal: f, max: f } }).catch(() => {}); } catch { /* необязательно */ }
+    }
+    for (const entry of this.peers.values()) {
+      if (!entry.closed) this.applyPeerQuality(entry, entry.qualityHeight || this.qualityHeight, { notify: false });
+    }
+    this.emit('state');
+    return true;
+  }
+
+  /* Название трансляции на ходу: обновляет комнату и сообщает зрителям. */
+  setRoomName(name) {
+    const clean = String(name || '').replace(/[\u0000-\u001f\u007f]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 48);
+    if (this.room) this.room.name = clean;
+    if (this.active) this.sendSignal(buildRoomSettings({ name: clean }));
+    this.emit('state');
+    return clean;
+  }
+
+  /* Лимит зрителей на ходу: сервер сразу применяет его к новым входам. */
+  setMaxViewers(maxViewers) {
+    const m = Math.max(1, Math.min(LIMITS.hardMaxViewers, Math.floor(Number(maxViewers) || 2)));
+    if (this.room) this.room.maxViewers = m;
+    if (this.active) this.sendSignal(buildRoomSettings({ maxViewers: m }));
+    this.emit('state');
+    return m;
+  }
+
+  /* Сменить экран/окно во время трансляции: новый поток сразу встаёт
+     во все соединения через replaceTrack, без пересогласования. */
+  async switchSource({ systemAudio } = {}) {
+    if (!this.active || this.closing || !this.videoTrack) return { ok: false, error: 'Трансляция не запущена' };
+    const settings = this.getSettings() || {};
+    const useSystemAudio = systemAudio === undefined ? settings.systemAudio !== false : !!systemAudio;
+    const source = (this.getSources() || []).find((s) => s.id === settings.sourceId) || null;
+    let display;
+    try {
+      display = await acquireDisplay({
+        source,
+        fps: this.fpsCap,
+        qualityHeight: this.qualityHeight,
+        systemAudio: useSystemAudio,
+      });
+    } catch (err) {
+      const name = err && err.name ? err.name : '';
+      if (name === 'NotAllowedError' || name === 'AbortError') return { ok: false, error: 'cancelled' };
+      const text = explainCaptureError(err);
+      this.emit('toast', { text, kind: 'error' });
+      return { ok: false, error: text };
+    }
+    if (!this.active || this.closing) { stopStream(display.stream); return { ok: false, error: 'cancelled' }; }
+
+    const newStream = display.stream;
+    const newTrack = display.videoTrack;
+    const oldStream = this.captureStream;
+    const oldTrack = this.videoTrack;
+    this.captureStream = newStream;
+    this.videoTrack = newTrack;
+    this.screenAudioTrack = display.screenAudioTrack || null;
+    const s = display.settings || {};
+    this.baseWidth = Math.round(s.width || newTrack.getSettings().width || 1920);
+    this.baseHeight = Math.round(s.height || newTrack.getSettings().height || 1080);
+    this.baseFps = Math.round(s.frameRate || this.fpsCap) || this.fpsCap;
+    try { if (oldTrack) oldTrack.removeEventListener('ended', this.onCaptureEnded); } catch { /* уже */ }
+    newTrack.addEventListener('ended', this.onCaptureEnded);
+
+    for (const entry of this.peers.values()) {
+      if (entry.closed) continue;
+      try { if (entry.videoSender) await entry.videoSender.replaceTrack(newTrack); } catch { /* попробуем дальше */ }
+      try { if (entry.screenAudioSender) await entry.screenAudioSender.replaceTrack(this.screenAudioTrack); } catch { /* звук необязателен */ }
+      if (this.screenAudioTrack) tuneAudioSender(entry.screenAudioSender, SCREEN_AUDIO_MAX_BITRATE);
+      this.applyPeerQuality(entry, entry.qualityHeight || this.qualityHeight, { notify: false });
+    }
+
+    if (oldStream && oldStream !== newStream) {
+      try {
+        oldStream.getTracks().forEach((t) => {
+          if (t !== newTrack && t !== this.screenAudioTrack) { try { t.stop(); } catch { /* уже */ } }
+        });
+      } catch { /* уже */ }
+    }
+    this.captureInfo = {
+      ...(this.captureInfo || {}),
+      label: newTrack.label || 'Экран',
+      width: this.baseWidth,
+      height: this.baseHeight,
+      fps: this.baseFps,
+      hasScreenAudio: !!this.screenAudioTrack,
+    };
+    this.emit('toast', { text: 'Источник показа обновлён.', kind: 'ok' });
+    this.emit('state');
+    return { ok: true };
+  }
+
+  /* Микрофон отправителя на ходу: включение, выключение, смена устройства. */
+  async setMicEnabled(enabled) {
+    const want = !!enabled;
+    if (!this.active || this.closing) return { ok: false, error: 'Трансляция не запущена' };
+    if (!want) {
+      const old = this.micStream;
+      this.micStream = null;
+      this.micTrack = null;
+      for (const entry of this.peers.values()) {
+        if (entry.closed || !entry.micSender) continue;
+        try { await entry.micSender.replaceTrack(null); } catch { /* уже */ }
+      }
+      stopStream(old);
+      if (this.captureInfo) this.captureInfo.hasMic = false;
+      this.emit('state');
+      return { ok: true };
+    }
+    const settings = this.getSettings() || {};
+    const mic = await acquireMic(settings.micDeviceId);
+    if (!this.active || this.closing) { stopStream(mic.stream); return { ok: false, error: 'cancelled' }; }
+    const track = mic.stream && mic.stream.getAudioTracks ? mic.stream.getAudioTracks()[0] : null;
+    if (!track) {
+      stopStream(mic.stream);
+      const err = mic.error;
+      const reason = err
+        ? (err.name === 'NotAllowedError' ? 'доступ запрещён' : (err.message || err.name))
+        : 'не найден';
+      const text = 'Микрофон недоступен: ' + reason + '.';
+      this.emit('toast', { text, kind: 'error' });
+      this.emit('state');
+      return { ok: false, error: text };
+    }
+    const old = this.micStream;
+    this.micStream = mic.stream;
+    this.micTrack = track;
+    for (const entry of this.peers.values()) {
+      if (entry.closed || !entry.micSender) continue;
+      try {
+        await entry.micSender.replaceTrack(track);
+        tuneAudioSender(entry.micSender, VOICE_BITRATE);
+      } catch { /* попробуем дальше */ }
+    }
+    if (old && old !== mic.stream) stopStream(old);
+    if (this.captureInfo) {
+      this.captureInfo.hasMic = true;
+      this.captureInfo.micNote = 'Микрофон: ' + (track.label || 'включён');
+    }
+    this.emit('toast', { text: 'Микрофон обновлён.', kind: 'ok' });
+    this.emit('state');
+    return { ok: true };
+  }
+
+  /* Звук системы на ходу: выключить можно сразу, включение требует
+     нового выбора источника (системный диалог захвата). */
+  async setSystemAudio(enabled) {
+    const want = !!enabled;
+    if (!this.active || this.closing) return { ok: true };
+    if (!want) {
+      const old = this.screenAudioTrack;
+      this.screenAudioTrack = null;
+      for (const entry of this.peers.values()) {
+        if (entry.closed || !entry.screenAudioSender) continue;
+        try { await entry.screenAudioSender.replaceTrack(null); } catch { /* уже */ }
+      }
+      if (old) { try { old.stop(); } catch { /* уже */ } }
+      if (this.captureInfo) this.captureInfo.hasScreenAudio = false;
+      this.emit('state');
+      return { ok: true };
+    }
+    if (this.screenAudioTrack) return { ok: true };
+    return await this.switchSource({ systemAudio: true });
   }
 
   /* Включить или выключить звук микрофонов зрителей у отправителя. */
@@ -658,6 +831,7 @@ export class HostSession {
       lastStats: null, prevStats: null, lastError: '',
       iceRestarts: 0, restartAttempts: 0, iceTimer: 0, disconnectTimer: 0, offerTimer: 0,
       videoSender: null, micSender: null, screenAudioSender: null,
+      micTr: null, screenAudioTr: null,
       viewerMicTr: null, remoteMicTrack: null, remoteAudio: null, remoteMicCleanup: null, micLive: false,
       sentIce: {}, recvIce: {}, recvIceSeen: new Set(), iceErrors: 0,
     };
@@ -690,13 +864,18 @@ export class HostSession {
 
     try {
       entry.videoSender = pc.addTrack(this.videoTrack, this.captureStream);
-      if (this.micTrack && this.micStream) {
-        entry.micSender = pc.addTrack(this.micTrack, this.micStream);
-        tuneAudioSender(entry.micSender, VOICE_BITRATE);
+      // Дорожки микрофона и звука системы создаём всегда (sendonly):
+      // так их можно включать, выключать и менять на ходу через
+      // replaceTrack, без повторного согласования.
+      entry.micTr = pc.addTransceiver('audio', { direction: 'sendonly' });
+      entry.micSender = entry.micTr.sender;
+      if (entry.micSender && this.micTrack) {
+        entry.micSender.replaceTrack(this.micTrack).then(() => tuneAudioSender(entry.micSender, VOICE_BITRATE)).catch(() => {});
       }
-      if (this.screenAudioTrack) {
-        entry.screenAudioSender = pc.addTrack(this.screenAudioTrack, this.captureStream);
-        tuneAudioSender(entry.screenAudioSender, SCREEN_AUDIO_MAX_BITRATE);
+      entry.screenAudioTr = pc.addTransceiver('audio', { direction: 'sendonly' });
+      entry.screenAudioSender = entry.screenAudioTr.sender;
+      if (entry.screenAudioSender && this.screenAudioTrack) {
+        entry.screenAudioSender.replaceTrack(this.screenAudioTrack).then(() => tuneAudioSender(entry.screenAudioSender, SCREEN_AUDIO_MAX_BITRATE)).catch(() => {});
       }
       // Отдельная аудиодорожка «только приём»: в неё зритель может
       // отправить свой микрофон (включается на стороне зрителя).

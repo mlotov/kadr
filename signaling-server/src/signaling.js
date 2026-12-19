@@ -293,6 +293,20 @@ export class RoomDurableObject extends DurableObject {
       }
       return;
     }
+    if (msg.type === 'room-settings') {
+      if (typeof msg.name === 'string') {
+        this.room.name = msg.name.replace(/[\u0000-\u001f\u007f]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 48);
+      }
+      if (Number.isFinite(msg.maxViewers)) {
+        this.room.maxViewers = Math.max(1, Math.min(this.limits.hardMaxViewers, Math.floor(msg.maxViewers)));
+      }
+      await this.persist();
+      const info = publicRoomInfo(this.room);
+      for (const { ws: sock, att } of await this.allSockets()) {
+        if (att && att.authed) this.send(sock, { type: 'room-updated', room: info });
+      }
+      return;
+    }
     if (msg.type === 'end') {
       await this.closeRoom('ended');
       return;
