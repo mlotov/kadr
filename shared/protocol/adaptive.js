@@ -88,7 +88,16 @@ export class AdaptiveQualityController {
     const q = qualityByHeight(height);
     if (!q) return;
     const idx = this.qualities.indexOf(q);
-    if (idx >= 0) this.currentIndex = idx;
+    if (idx >= 0) {
+      if (idx !== this.currentIndex) {
+        // Новый профиль: даём потоку время устояться, чтобы не
+        // снижать качество сразу после переключения.
+        this.lastSwitchAt = this.now();
+      }
+      this.currentIndex = idx;
+      this.badStreak = 0;
+      this.goodStreak = 0;
+    }
   }
 
   /* Сообщить, что запрошенный профиль не применён. */
@@ -107,18 +116,21 @@ export class AdaptiveQualityController {
     const loss = Number(s.lossPct) || 0;
     const rtt = Number.isFinite(s.rttMs) ? s.rttMs : 0;
     const jitter = Number.isFinite(s.jitterMs) ? s.jitterMs : 0;
-    const fps = Number.isFinite(s.fps) ? s.fps : q.fps;
+    // Телефон (iPhone/Safari) часто декодирует 25–30 к/с даже при цели 60.
+    // Это не сбой связи, поэтому порог FPS считаем от 30 к/с, а не от 60.
+    const fpsTarget = Math.min(q.fps, 30);
+    const fpsKnown = Number.isFinite(s.fps) && s.fps > 0;
     const now = this.now();
     const since = now - this.lastSwitchAt;
 
     const bad = loss > ADAPTIVE_DEFAULTS.downLossPct ||
       rtt > ADAPTIVE_DEFAULTS.downRttMs ||
       jitter > ADAPTIVE_DEFAULTS.downJitterMs ||
-      fps < q.fps * ADAPTIVE_DEFAULTS.downFpsRatio;
+      (fpsKnown && s.fps < fpsTarget * ADAPTIVE_DEFAULTS.downFpsRatio);
     const good = loss < ADAPTIVE_DEFAULTS.upLossPct &&
       rtt < ADAPTIVE_DEFAULTS.upRttMs &&
       jitter < ADAPTIVE_DEFAULTS.upJitterMs &&
-      fps >= q.fps * ADAPTIVE_DEFAULTS.upFpsRatio;
+      fpsKnown && s.fps >= fpsTarget * ADAPTIVE_DEFAULTS.upFpsRatio;
 
     if (bad) {
       this.badStreak++;

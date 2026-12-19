@@ -379,10 +379,31 @@ function micSupported() {
 }
 
 function syncMicUi() {
-  const available = !!(peer && !peer.closed && typeof peer.hasMicTransceiver === 'function' &&
-    peer.hasMicTransceiver() && micSupported());
+  // Кнопку показываем всегда, когда есть соединение: на iPhone/Safari
+  // поддержку микрофона проверим при нажатии и скажем, если он недоступен.
+  const available = !!(peer && !peer.closed);
   const state = micOn ? 'on' : (micBusy ? 'busy' : (available ? 'off' : 'hidden'));
   ui.setMicState(state);
+}
+
+/* Микрофон: на Safari часть ограничений может не поддержаться —
+   тогда пробуем самый простой запрос. */
+async function openMicStream() {
+  const audio = {
+    echoCancellation: true,
+    noiseSuppression: true,
+    autoGainControl: true,
+    channelCount: { ideal: 1 },
+  };
+  try {
+    return await navigator.mediaDevices.getUserMedia({ audio, video: false });
+  } catch (e) {
+    const name = e && e.name ? e.name : '';
+    if (name !== 'OverconstrainedError' && name !== 'TypeError' && name !== 'ConstraintNotSatisfiedError') {
+      throw e;
+    }
+    return await navigator.mediaDevices.getUserMedia({ audio: true, video: false });
+  }
 }
 
 async function toggleViewerMic() {
@@ -393,7 +414,7 @@ async function toggleViewerMic() {
     ui.toast('Микрофон выключен');
     return;
   }
-  if (!peer || peer.closed || !peer.hasMicTransceiver()) {
+  if (!peer || peer.closed || typeof peer.hasMicTransceiver !== 'function' || !peer.hasMicTransceiver()) {
     ui.toast('Микрофон пока недоступен — дождитесь подключения');
     return;
   }
@@ -404,15 +425,7 @@ async function toggleViewerMic() {
   micBusy = true;
   syncMicUi();
   try {
-    const stream = await navigator.mediaDevices.getUserMedia({
-      audio: {
-        echoCancellation: true,
-        noiseSuppression: true,
-        autoGainControl: true,
-        channelCount: { ideal: 1 },
-      },
-      video: false,
-    });
+    const stream = await openMicStream();
     const track = stream.getAudioTracks()[0];
     if (!track) {
       stream.getTracks().forEach((t) => { try { t.stop(); } catch { /* уже */ } });

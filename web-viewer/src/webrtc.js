@@ -250,31 +250,44 @@ export class ViewerPeer {
     const pc = this.pc;
     if (!pc || typeof pc.getTransceivers !== 'function') return null;
     try {
-      const trs = pc.getTransceivers();
+      const trs = pc.getTransceivers().filter(Boolean);
       const sdp = pc.remoteDescription ? pc.remoteDescription.sdp : '';
       const mid = findAudioRecvMid(sdp);
       if (mid) {
-        const byMid = trs.find((t) => t && String(t.mid) === String(mid));
+        const byMid = trs.find((t) => t.mid != null && String(t.mid) === String(mid));
         if (byMid) return byMid;
       }
-      return trs.find((t) => t && t.receiver && t.receiver.track &&
-        t.receiver.track.kind === 'audio' && t.direction === 'sendonly') || null;
+      // Safari может не заполнить mid до применения ответа. У зрителя
+      // нет своих аудиодорожек, поэтому подходит любой аудио-трансивер.
+      return trs.find((t) => t.receiver && t.receiver.track && t.receiver.track.kind === 'audio') ||
+        trs.find((t) => t.sender && t.sender.track && t.sender.track.kind === 'audio') || null;
     } catch {
       return null;
     }
   }
 
   prepareMicTransceiver() {
+    const pc = this.pc;
     const tr = this.micTransceiver();
     if (!tr) return null;
-    if (tr.direction !== 'sendonly') {
-      try { tr.direction = 'sendonly'; } catch { /* необязательно */ }
+    let list = [tr];
+    try {
+      if (pc && typeof pc.getTransceivers === 'function') list = pc.getTransceivers().filter(Boolean);
+    } catch { list = [tr]; }
+    for (const t of list) {
+      if (!t || !t.receiver || !t.receiver.track || t.receiver.track.kind !== 'audio') continue;
+      if (t.direction !== 'sendonly') {
+        try { t.direction = 'sendonly'; } catch { /* необязательно */ }
+      }
     }
     return tr;
   }
 
   hasMicTransceiver() {
-    return !!this.micTransceiver();
+    if (this.micTransceiver()) return true;
+    const pc = this.pc;
+    const sdp = pc && pc.remoteDescription ? pc.remoteDescription.sdp : '';
+    return !!findAudioRecvMid(sdp);
   }
 
   /* Включение микрофона зрителя без повторной сигнализации:
@@ -282,7 +295,11 @@ export class ViewerPeer {
   async enableMic(track) {
     if (this.closed || !track) return false;
     const tr = this.micTransceiver();
-    if (!tr || !tr.sender || typeof tr.sender.replaceTrack !== 'function') return false;
+    if (!tr) return false;
+    if (tr.direction !== 'sendonly') {
+      try { tr.direction = 'sendonly'; } catch { /* необязательно */ }
+    }
+    if (!tr.sender || typeof tr.sender.replaceTrack !== 'function') return false;
     try {
       await tr.sender.replaceTrack(track);
       return true;
@@ -376,6 +393,7 @@ export class ViewerPeer {
       out.resolution = out.width && out.height ? `${out.width}×${out.height}` : '';
       out.fps = Number(inbound.framesPerSecond) || 0;
       out.framesDropped = Number(inbound.framesDropped) || 0;
+      const framesDecoded = Number(inbound.framesDecoded) || 0;
       out.jitterMs = typeof inbound.jitter === 'number' ? Math.round(inbound.jitter * 1000) : null;
       if (inbound.codecId) {
         const c = codecs.get('codec:' + inbound.codecId);
@@ -387,6 +405,15 @@ export class ViewerPeer {
         if (dt > 0.2) {
           const mbps = ((inbound.bytesReceived - prev.bytesReceived) * 8) / dt / 1e6;
           if (Number.isFinite(mbps) && mbps >= 0) out.bitrateMbps = mbps;
+        }
+      }
+      // Safari не всегда отдаёт framesPerSecond — считаем FPS сами
+      // по приросту декодированных кадров.
+      if (!out.fps && prev && prev.ts && framesDecoded >= (prev.framesDecoded || 0)) {
+        const dt = (now - prev.ts) / 1000;
+        if (dt > 0.2) {
+          const df = framesDecoded - (prev.framesDecoded || 0);
+          if (df >= 0) out.fps = df / dt;
         }
       }
       const lost = Number(inbound.packetsLost) || 0;
@@ -402,6 +429,7 @@ export class ViewerPeer {
         bytesReceived: Number(inbound.bytesReceived) || 0,
         packetsLost: lost,
         packetsReceived: received,
+        framesDecoded,
       };
     }
 
@@ -460,10 +488,10 @@ export function computeDeviceMaxHeight({ saveData = false, effectiveType = '', c
   if (saveData || /^(slow-2g|2g)$/.test(effectiveType)) return 360;
   if (effectiveType === '3g') return 480;
   if (mobile) {
-    // Телефонам по умолчанию даём Full HD: современные экраны и декодеры
-    // его тянут. При плохой сети качество снизит адаптация.
-    if (cores && cores <= 2) return 480;
-    void longSideCss; void dpr;
+    // Телефонам (включая iPhone) по умолчанию даём Full HD 1920×1080:
+    // современные экраны и декодеры его тянут. При плохой сети качество
+    // снизит адаптация, поэтому число ядер здесь не ограничивает.
+    void cores; void longSideCss; void dpr;
     return 1080;
   }
   return 1440;
