@@ -1,6 +1,6 @@
 {
   "name": "screen-share",
-  "version": "3.0.0",
+  "version": "3.0.1",
   "private": true,
   "type": "module",
   "description": "Screen Share: Desktop (Tauri 2 + WebView2) и Mobile Web Viewer с WebRTC P2P и сервером сигнализации на Cloudflare Workers",

@@ -4,5 +4,5 @@
    можно передать ?server=http://127.0.0.1:8787 в адресе страницы. */
 export const CONFIG = {
   signalingBaseUrl: '__SIGNALING_URL__',
-  appVersion: '3.0.0',
+  appVersion: '__APP_VERSION__',
 };
