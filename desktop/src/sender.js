@@ -38,6 +38,21 @@ const OFFER_TIMEOUT_MS = 22000;
 const DISCONNECT_RESTART_MS = 6000;
 const MAX_ICE_RESTARTS = 5;
 const MAX_SIGNAL_RECONNECTS = 8;
+const SIGNAL_RECONNECT_BASE_MS = 500;
+const STARTUP_WATCHDOG_MS = 35000;
+const STARTUP_STAGE_DEFS = [
+  { id: 'creating-room', label: 'Создание комнаты' },
+  { id: 'ws-open', label: 'Открытие WebSocket' },
+  { id: 'auth-send', label: 'Отправка авторизации' },
+  { id: 'auth-wait', label: 'Ожидание подтверждения сервера' },
+  { id: 'auth-ok', label: 'Авторизация подтверждена' },
+  { id: 'waiting-viewer', label: 'Ожидание подключения зрителя' },
+];
+const KNOWN_ERROR_CODES = new Set([
+  'room-not-found', 'room-expired', 'room-closed', 'unauthorized', 'invalid-room',
+  'invalid-invite', 'invite-revoked', 'room-full', 'rate-limited', 'capacity',
+  'message-too-large', 'too-fast', 'viewer-offline', 'host-offline', 'internal', 'bad-request',
+]);
 
 class ApiError extends Error {
   constructor(code, message, status = 0) {
@@ -85,7 +100,7 @@ export class HostSession {
        'toast'   — { text, kind } всплывающее уведомление;
        'diag'    — обновлена статистика (раз в секунду, пока есть зрители);
        'stopped' — { reason } трансляция завершена. */
-  constructor({ emit, getSettings, getSources }) {
+  constructor({ emit, getSettings, getSources, reconnectBaseMs, maxReconnects, startupWatchdogMs, socketOpenTimeoutMs, socketAuthTimeoutMs } = {}) {
     this.emit = emit || (() => {});
     this.getSettings = getSettings || (() => ({}));
     this.getSources = getSources || (() => []);
@@ -93,7 +108,19 @@ export class HostSession {
     this.active = false;
     this.starting = false;
     this.closing = false;
-    this.signalState = 'idle'; // idle | connecting | open | reconnecting | closed
+    this.signalState = 'idle'; // idle | connecting | authenticating | open | reconnecting | closed
+    this.signalAuthorized = false;
+    this.maxSignalReconnects = Number.isFinite(Number(maxReconnects)) ? Math.max(1, Number(maxReconnects)) : MAX_SIGNAL_RECONNECTS;
+    this.reconnectBaseMs = Number.isFinite(Number(reconnectBaseMs)) ? Math.max(0, Number(reconnectBaseMs)) : SIGNAL_RECONNECT_BASE_MS;
+    this.startupWatchdogMs = Number.isFinite(Number(startupWatchdogMs)) ? Math.max(100, Number(startupWatchdogMs)) : STARTUP_WATCHDOG_MS;
+    this.startupStages = [];
+    this.startupStage = '';
+    this.startupStartedAt = 0;
+    this.startupError = '';
+    this.startupWatchdog = 0;
+    this.progressTimer = 0;
+    this.socketOpenTimeoutMs = Number.isFinite(Number(socketOpenTimeoutMs)) ? Number(socketOpenTimeoutMs) : 0;
+    this.socketAuthTimeoutMs = Number.isFinite(Number(socketAuthTimeoutMs)) ? Number(socketAuthTimeoutMs) : 0;
     this.signalFatal = false;
     this.lastError = '';
     this.status = { text: '', kind: 'idle' };
@@ -163,8 +190,10 @@ export class HostSession {
     this.starting = true;
     this.closing = false;
     this.signalFatal = false;
+    this.signalAuthorized = false;
     this.lastError = '';
     this.reconnectAttempt = 0;
+    this.beginStartup();
     this.qualityHeight = RESOLUTIONS.some((r) => r.height === settings.qualityHeight) ? settings.qualityHeight : 1080;
     this.fpsCap = FPS_OPTIONS.includes(settings.fpsCap) ? settings.fpsCap : 30;
     this.qualityMode = settings.qualityMode === 'fixed' ? 'fixed' : 'auto';
@@ -197,6 +226,7 @@ export class HostSession {
       this.starting = false;
       const name = err && err.name ? err.name : '';
       if (name === 'NotAllowedError' || name === 'AbortError') {
+        this.resetStartup();
         this.setStatus('Вы не выбрали экран. Нажмите «Начать трансляцию» и выберите источник снова.', 'idle');
         this.emit('state');
         return { ok: false, error: 'cancelled' };
@@ -204,8 +234,12 @@ export class HostSession {
       const text = explainCaptureError(err);
       this.lastError = text;
       this.starting = false;
+      this.startupError = text;
+      this.startupStage = 'creating-room';
       this.setStatus(text, 'error');
+      this.emit('progress', this.getStartupProgress());
       this.emit('state');
+      this.emit('stopped', { reason: 'startup-failed', title: 'Не удалось запустить захват экрана', text, canRetry: true });
       return { ok: false, error: text };
     }
 
@@ -249,17 +283,16 @@ export class HostSession {
 
     // 3. Комната на сервере сигнализации.
     this.setStatus('Создаём комнату…', 'work');
+    this.enterStartupStage('creating-room');
+    this.startStartupWatchdog();
     this.emit('state');
     let created;
     try {
       created = await this.apiCreateRoom(settings);
     } catch (err) {
-      this.starting = false;
-      this.cleanupLocal();
-      this.lastError = err.message || String(err);
-      this.setStatus(this.lastError, 'error');
-      this.emit('state');
-      return { ok: false, error: this.lastError };
+      const text = err.message || String(err);
+      await this.failStartup('Не удалось создать комнату', text);
+      return { ok: false, error: text };
     }
     if (this.closing || this.destroyed) { this.starting = false; try { await this.apiCloseRoom(created.roomId, created.hostToken); } catch { /* уже */ } this.cleanupLocal(); return { ok: false, error: 'cancelled' }; }
 
@@ -276,6 +309,7 @@ export class HostSession {
     this.starting = false;
     this.rebuildInvite();
     this.setStatus('Комната создана. Подключаемся к серверу сигнализации…', 'work');
+    this.enterStartupStage('ws-open');
     this.emit('state');
 
     this.connectSignaling();
@@ -288,15 +322,16 @@ export class HostSession {
     if (!this.active && !this.starting) return;
     const room = this.room;
     const wasActive = this.active;
-    const wsOpen = !!(this.ws && this.ws.isOpen);
+    const wsOpen = !!(this.ws && this.ws.isOpen && this.signalAuthorized);
     this.closing = true;
 
     // Зрители по DataChannel узнают о конце сразу; сервер продублирует room-closed.
     for (const entry of this.peers.values()) this.sendControl(entry, buildStreamEnded(), true);
     if (wasActive && room) {
       if (wsOpen && this.ws) this.ws.send(buildEnd());
-      else if (!wsOpen) { try { await this.apiCloseRoom(room.roomId, room.hostToken); } catch { /* комната закроется по таймауту */ } }
+      else { try { await this.apiCloseRoom(room.roomId, room.hostToken); } catch { /* комната закроется по таймауту */ } }
     }
+    this.resetStartup();
     this.cleanupLocal();
     this.emit('state');
     this.emit('stopped', { reason });
@@ -774,8 +809,13 @@ export class HostSession {
         : this.signalState === 'reconnecting'
           ? 'ожидает сервер сигнализации'
           : 'подключается к серверу';
+    const stageInfo = this.startupStages.find((s) => s.id === this.startupStage);
+    const stageLabel = stageInfo
+      ? `${stageInfo.label} (${((stageInfo.state === 'active' && stageInfo.startedAt ? Date.now() - stageInfo.startedAt : stageInfo.durationMs) / 1000).toFixed(1)} с)`
+      : '';
     return {
       roomState,
+      stage: stageLabel,
       signalState: this.signalState,
       webrtcState: primary ? primary.state : '',
       resolution: s && s.resolution ? s.resolution : '',
@@ -842,39 +882,231 @@ export class HostSession {
     this.emit('state');
   }
 
+  /* ------------------------- Этапы запуска ------------------------- */
+
+  startProgressTicker() {
+    if (this.progressTimer) return;
+    this.progressTimer = setInterval(() => {
+      if (this.closing || this.destroyed) { this.stopProgressTicker(); return; }
+      if (this.startupStages.some((st) => st.state === 'active')) {
+        this.emit('progress', this.getStartupProgress());
+      }
+    }, 200);
+    if (this.progressTimer && typeof this.progressTimer.unref === 'function') this.progressTimer.unref();
+  }
+
+  stopProgressTicker() {
+    if (this.progressTimer) { clearInterval(this.progressTimer); this.progressTimer = 0; }
+  }
+
+  startStartupWatchdog() {
+    this.clearStartupWatchdog();
+    this.startupWatchdog = setTimeout(() => {
+      this.startupWatchdog = 0;
+      if (!this.active || this.signalAuthorized || this.closing) return;
+      const text = `Подключение к серверу сигнализации заняло больше ${Math.round(this.startupWatchdogMs / 1000)} с. `
+        + (this.lastError ? this.lastError : 'Сервер не ответил вовремя.');
+      this.failStartup('Превышено время подключения', text);
+    }, this.startupWatchdogMs);
+    if (this.startupWatchdog && typeof this.startupWatchdog.unref === 'function') this.startupWatchdog.unref();
+  }
+
+  clearStartupWatchdog() {
+    if (this.startupWatchdog) { clearTimeout(this.startupWatchdog); this.startupWatchdog = 0; }
+  }
+
+  resetStartup() {
+    this.stopProgressTicker();
+    this.clearStartupWatchdog();
+    this.startupStages = [];
+    this.startupStage = '';
+    this.startupStartedAt = 0;
+    this.startupError = '';
+    this.emit('progress', this.getStartupProgress());
+  }
+
+  beginStartup() {
+    this.stopProgressTicker();
+    this.clearStartupWatchdog();
+    this.startupStartedAt = Date.now();
+    this.startupError = '';
+    this.startupStage = '';
+    this.startupStages = STARTUP_STAGE_DEFS.map((s) => ({
+      id: s.id, label: s.label, startedAt: 0, endedAt: 0, durationMs: 0, state: 'pending',
+    }));
+    this.emit('progress', this.getStartupProgress());
+  }
+
+  enterStartupStage(id) {
+    if (!this.startupStages.length) return;
+    const now = Date.now();
+    for (const st of this.startupStages) {
+      if (st.id === id) {
+        if (st.state === 'done' || st.state === 'active') break;
+        st.state = 'active';
+        st.startedAt = now;
+        st.endedAt = 0;
+        st.durationMs = 0;
+        break;
+      }
+      if (st.state === 'active') {
+        st.state = 'done';
+        st.endedAt = now;
+        st.durationMs = Math.max(0, now - (st.startedAt || now));
+      }
+    }
+    this.startupStage = id;
+    if (id === 'waiting-viewer') this.stopProgressTicker();
+    else this.startProgressTicker();
+    this.emit('progress', this.getStartupProgress());
+    this.emit('state');
+  }
+
+  markStartupFailed() {
+    const now = Date.now();
+    for (const st of this.startupStages) {
+      if (st.state === 'active') {
+        st.state = 'error';
+        st.endedAt = now;
+        st.durationMs = Math.max(0, now - (st.startedAt || now));
+      }
+    }
+  }
+
+  getStartupProgress() {
+    const now = Date.now();
+    return {
+      stages: this.startupStages.map((st) => ({
+        id: st.id,
+        label: st.label,
+        state: st.state,
+        durationMs: st.state === 'active' && st.startedAt ? Math.max(0, now - st.startedAt) : st.durationMs,
+      })),
+      current: this.startupStage || '',
+      error: this.startupError || '',
+      canRetry: !!this.startupError && !this.active,
+      active: (this.active || this.starting) && !this.closing,
+      elapsedMs: this.startupStartedAt ? Math.max(0, now - this.startupStartedAt) : 0,
+    };
+  }
+
+  /* Аварийное завершение запуска: понятная причина, закрытие временной
+     комнаты через API, освобождение захвата экрана и микрофона,
+     возврат в состояние готовности к запуску. */
+  async failStartup(title, text) {
+    if (this.destroyed) return;
+    if (this.closing && !this.active && !this.starting) return;
+    this.closing = true;
+    this.signalFatal = true;
+    this.clearStartupWatchdog();
+    this.stopProgressTicker();
+    if (this.reconnectTimer) { clearTimeout(this.reconnectTimer); this.reconnectTimer = 0; }
+    const room = this.room;
+    if (this.ws) { const old = this.ws; this.ws = null; old.disconnect(); }
+    if (room) {
+      try { await this.apiCloseRoom(room.roomId, room.hostToken); } catch { /* комната закроется по таймауту */ }
+    }
+    const message = String(text || title || 'Не удалось подключиться к серверу сигнализации.');
+    this.lastError = message;
+    this.startupError = message;
+    this.markStartupFailed();
+    this.cleanupLocal();
+    this.closing = false;
+    this.setStatus(message, 'error');
+    this.emit('progress', this.getStartupProgress());
+    this.emit('state');
+    this.emit('stopped', { reason: 'startup-failed', title: title || 'Ошибка запуска', text: message, canRetry: true });
+  }
+
   /* ------------------------- Сигнализация (WebSocket) ------------------------- */
 
   connectSignaling() {
     if (!this.active || this.closing || !this.room) return;
     this.signalState = this.reconnectAttempt > 0 ? 'reconnecting' : 'connecting';
+    if (!this.signalAuthorized && this.startupStages.length) {
+      if (this.reconnectAttempt > 0) {
+        // Новая попытка: этапы рукопожатия снова ожидают выполнения.
+        for (const st of this.startupStages) {
+          if (['ws-open', 'auth-send', 'auth-wait', 'auth-ok'].includes(st.id)) {
+            st.state = 'pending'; st.startedAt = 0; st.endedAt = 0; st.durationMs = 0;
+          }
+        }
+      }
+      this.enterStartupStage('ws-open');
+    }
     this.emit('state');
-    const sock = new SignalingSocket({
+    const sockOpts = {
       baseUrl: this.sigBase,
       roomId: this.room.roomId,
       onMessage: (msg) => this.onSignalMessage(sock, msg),
       onClose: (info) => this.onSignalClose(sock, info),
-      onError: () => { /* закрытие придёт следом */ },
-    });
+      onError: (info) => this.onSignalTransportError(sock, info),
+      onState: (state) => this.onSocketState(sock, state),
+    };
+    if (this.socketOpenTimeoutMs) sockOpts.openTimeoutMs = this.socketOpenTimeoutMs;
+    if (this.socketAuthTimeoutMs) sockOpts.authTimeoutMs = this.socketAuthTimeoutMs;
+    const sock = new SignalingSocket(sockOpts);
     this.ws = sock;
     try {
       sock.connect(buildAuthHost(this.room.roomId, this.room.hostToken));
     } catch (err) {
       this.lastError = 'Не удалось подключиться к серверу сигнализации: ' + (err && err.message ? err.message : String(err));
       this.ws = null;
+      this.setStatus(this.lastError, 'work');
       this.scheduleSignalReconnect();
     }
   }
 
+  onSocketState(sock, state) {
+    if (this.ws !== sock || this.signalAuthorized) return;
+    this.signalState = state === 'authorized' ? 'open' : state;
+    if (!this.startupStages.length) return;
+    if (state === 'open') this.enterStartupStage('auth-send');
+    else if (state === 'authenticating') this.enterStartupStage('auth-wait');
+  }
+
+  onSignalTransportError(sock, info) {
+    if (this.ws !== sock || this.closing || this.signalFatal || !this.active) return;
+    const code = info && info.code ? info.code : 'ws-error';
+    const message = info && info.message ? info.message : '';
+    // Несовместимый протокол или формат ответа сервера.
+    if (['bad-json', 'bad-structure', 'protocol-mismatch', 'unknown-message', 'auth-role-mismatch'].includes(code)) {
+      const text = message || 'Сервер вернул сообщение неверного формата.';
+      this.lastError = text;
+      if (!this.signalAuthorized) {
+        this.signalFatal = true;
+        this.failStartup('Несовместимый ответ сервера',
+          text + ' Проверьте версию приложения и адрес сервера сигнализации.');
+        return;
+      }
+      this.emit('state');
+      return;
+    }
+    // Сетевые ошибки и таймауты: причина запишется, переподключение запустит onClose.
+    if (message) this.lastError = message;
+    else if (code === 'ws-error') this.lastError = 'Ошибка WebSocket-соединения.';
+    this.emit('state');
+  }
+
   scheduleSignalReconnect() {
     if (!this.active || this.closing || this.signalFatal) return;
-    if (this.reconnectAttempt >= MAX_SIGNAL_RECONNECTS) {
-      this.finishByServer('Связь с сервером сигнализации потеряна', 'Не удалось восстановить соединение с сервером. Трансляция остановлена — начните её заново.');
+    if (this.reconnectAttempt >= this.maxSignalReconnects) {
+      const reason = this.lastError ? ' Причина: ' + this.lastError : '';
+      if (!this.signalAuthorized) {
+        this.failStartup('Не удалось подключиться к серверу сигнализации',
+          `Сервер сигнализации не подтвердил подключение после ${this.reconnectAttempt} попыток.` + reason);
+      } else {
+        this.finishByServer('Связь с сервером сигнализации потеряна',
+          'Не удалось восстановить соединение с сервером. Трансляция остановлена — начните её заново.' + reason);
+      }
       return;
     }
     this.signalState = 'reconnecting';
     this.reconnectAttempt++;
-    const delay = Math.min(8000, 500 * Math.pow(2, Math.min(this.reconnectAttempt - 1, 4))) + Math.floor(Math.random() * 300);
-    this.setStatus(`Связь с сервером потеряна. Переподключаемся (попытка ${this.reconnectAttempt})…`, 'work');
+    const base = this.reconnectBaseMs;
+    const delay = Math.min(8000, Math.max(base, base * Math.pow(2, Math.min(this.reconnectAttempt - 1, 4)))) + Math.floor(Math.random() * Math.min(300, base + 1));
+    const prefix = this.signalAuthorized ? 'Связь с сервером потеряна' : 'Нет связи с сервером сигнализации';
+    this.setStatus(`${prefix}. Переподключаемся (попытка ${this.reconnectAttempt})…`, 'work');
     this.emit('state');
     if (this.reconnectTimer) clearTimeout(this.reconnectTimer);
     this.reconnectTimer = setTimeout(() => {
@@ -882,12 +1114,22 @@ export class HostSession {
       if (!this.active || this.closing) return;
       this.connectSignaling();
     }, delay);
+    if (this.reconnectTimer && typeof this.reconnectTimer.unref === 'function') this.reconnectTimer.unref();
   }
 
   onSignalClose(sock, info) {
     if (this.ws !== sock) return;
     this.ws = null;
     if (this.closing || !this.active || info.byUs) return;
+    if (!this.signalAuthorized) {
+      if (info.errorCode === 'ws-closed-before-open') this.lastError = 'WebSocket закрылся до открытия.';
+      else if (info.errorCode === 'ws-closed-during-auth') this.lastError = 'Соединение закрылось во время авторизации.';
+      else if (info.code === 4003) this.lastError = 'Сервер отклонил авторизацию.';
+      else if (info.code === 4004) this.lastError = 'Комната не найдена на сервере.';
+      this.emit('state');
+      this.scheduleSignalReconnect();
+      return;
+    }
     if (this.signalState === 'open') this.lastError = 'Связь с сервером сигнализации прервалась. P2P-соединения продолжают работать.';
     this.scheduleSignalReconnect();
   }
@@ -901,10 +1143,20 @@ export class HostSession {
     if (this.ws !== sock || !this.active) return;
     switch (msg.type) {
       case 'auth-ok': {
-        if (msg.role !== 'host') return;
+        if (msg.role !== 'host') {
+          this.signalFatal = true;
+          this.failStartup('Несовместимый ответ сервера', 'Сервер подтвердил авторизацию не для ведущего.');
+          return;
+        }
         this.reconnectAttempt = 0;
+        this.signalAuthorized = true;
+        this.clearStartupWatchdog();
         this.signalState = 'open';
         this.lastError = '';
+        if (this.startupStages.length) {
+          this.enterStartupStage('auth-ok');
+          this.enterStartupStage('waiting-viewer');
+        }
         if (Array.isArray(msg.iceServers) && msg.iceServers.length) {
           this.iceServers = msg.iceServers;
         }
@@ -994,31 +1246,80 @@ export class HostSession {
   }
 
   onSignalError(msg) {
-    const fatal = ['room-not-found', 'room-expired', 'room-closed', 'unauthorized', 'invalid-room'].includes(msg.code);
-    if (fatal) {
+    const code = msg && msg.code ? msg.code : 'internal';
+    const text = (msg && msg.message) || ERROR_MESSAGES[code] || ERROR_MESSAGES.internal;
+    const fatalAuth = ['room-not-found', 'room-expired', 'room-closed', 'unauthorized', 'invalid-room', 'invalid-invite', 'invite-revoked', 'room-full'].includes(code);
+
+    if (fatalAuth) {
       this.signalFatal = true;
-      if (msg.code === 'room-expired' || msg.code === 'room-not-found' || msg.code === 'room-closed') {
-        this.finishByServer('Комната закрыта', msg.code === 'room-expired'
+      // Ошибки авторизации не повторяем с тем же неправильным токеном/адресом.
+      if (!this.signalAuthorized) {
+        const title = code === 'unauthorized' ? 'Сервер отклонил авторизацию ведущего'
+          : code === 'room-not-found' ? 'Комната не найдена на сервере'
+            : code === 'room-expired' ? 'Срок действия комнаты истёк'
+              : code === 'room-closed' ? 'Комната закрыта'
+                : code === 'invalid-room' ? 'Неверный идентификатор комнаты'
+                  : 'Сервер отклонил подключение';
+        this.failStartup(title, text);
+        return;
+      }
+      if (code === 'room-expired' || code === 'room-not-found' || code === 'room-closed') {
+        this.finishByServer('Комната закрыта', code === 'room-expired'
           ? 'Срок действия комнаты истёк. Начните новую трансляцию.'
           : 'Сервер закрыл комнату (истёк срок или не было связи дольше допустимого). Начните трансляцию заново.');
       } else {
-        this.finishByServer('Сервер отклонил подключение', msg.message || ERROR_MESSAGES.unauthorized || 'Начните трансляцию заново.');
+        this.finishByServer('Сервер отклонил подключение', text || 'Начните трансляцию заново.');
       }
       return;
     }
-    if (msg.code === 'too-fast' || msg.code === 'message-too-large' || msg.code === 'bad-request') {
-      this.lastError = msg.message || ERROR_MESSAGES[msg.code] || 'Ошибка сигнализации';
+
+    // bad-request во время авторизации: сервер не понял формат запроса.
+    if (code === 'bad-request' && !this.signalAuthorized) {
+      this.signalFatal = true;
+      this.failStartup('Сервер отклонил формат авторизации', text + ' Проверьте версию приложения и сервера.');
+      return;
+    }
+
+    // Временные ошибки сервера (internal, rate-limited, capacity, неизвестные коды):
+    // записываем причину и переподключаемся с экспоненциальной задержкой.
+    const retryable = code === 'internal' || !KNOWN_ERROR_CODES.has(code) || code === 'rate-limited' || code === 'capacity';
+    if (retryable) {
+      this.lastError = 'Ошибка сервера сигнализации: ' + text;
+      if (!this.signalAuthorized) {
+        if (this.ws) { const old = this.ws; this.ws = null; old.disconnect(); }
+        this.scheduleSignalReconnect();
+        this.emit('state');
+      } else {
+        this.setStatus(this.lastError, 'error');
+        this.emit('state');
+      }
+      return;
+    }
+
+    if (code === 'too-fast' || code === 'message-too-large') {
+      this.lastError = text;
       this.emit('state');
     }
-    // viewer-offline — зритель уже отключился, это нормальная ситуация.
+    // viewer-offline / host-offline — собеседник уже отключился, это нормальная ситуация.
   }
 
-  /* Сервер окончательно закрыл комнату (срок, простой, ошибка). */
-  finishByServer(title, text) {
+  /* Сервер окончательно закрыл комнату (срок, простой, ошибка).
+     Закрываем комнату через API (если она ещё существует) и освобождаем ресурсы. */
+  async finishByServer(title, text) {
     if (this.closing) return;
     this.closing = true;
+    this.signalFatal = true;
+    this.clearStartupWatchdog();
+    this.stopProgressTicker();
+    if (this.reconnectTimer) { clearTimeout(this.reconnectTimer); this.reconnectTimer = 0; }
+    const room = this.room;
     if (this.ws) { const old = this.ws; this.ws = null; old.disconnect(); }
+    if (room) {
+      try { await this.apiCloseRoom(room.roomId, room.hostToken); } catch { /* комната закроется по таймауту */ }
+    }
+    this.lastError = text || this.lastError;
     this.cleanupLocal();
+    this.closing = false;
     this.emit('state');
     this.emit('stopped', { reason: 'room-closed', title, text });
   }
@@ -1715,6 +2016,9 @@ export class HostSession {
 
   cleanupLocal() {
     this.stopStatsPolling();
+    this.stopProgressTicker();
+    this.clearStartupWatchdog();
+    this.signalAuthorized = false;
     if (this.reconnectTimer) { clearTimeout(this.reconnectTimer); this.reconnectTimer = 0; }
     if (this.ws) {
       const old = this.ws;
@@ -1740,6 +2044,7 @@ export class HostSession {
     this.active = false;
     this.starting = false;
     this.signalState = 'idle';
+    this.signalFatal = false;
     this.reconnectAttempt = 0;
     // closing сбрасываем в конце stop(); для finishByServer он уже выставлен.
   }

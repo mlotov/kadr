@@ -10,6 +10,10 @@ import { isValidRoomId, isValidToken, isValidViewerId } from './invite.js';
 
 const enc = new TextEncoder();
 
+/* Таймауты жизненного цикла SignalingSocket по умолчанию. */
+export const SOCKET_OPEN_TIMEOUT_MS = 8000;
+export const SOCKET_AUTH_TIMEOUT_MS = 10000;
+
 function byteLength(value) {
   if (typeof value === 'string') return enc.encode(value).length;
   try { return enc.encode(JSON.stringify(value)).length; } catch { return Infinity; }
@@ -148,37 +152,62 @@ function cleanRoomInfo(r) {
   };
 }
 
-/* Разбор сообщения сервера на клиенте. Неизвестные типы и мусор
-   отбрасываются (возвращается null). */
-export function parseServerMessage(raw) {
-  if (byteLength(raw) > LIMITS.maxMessageBytes) return null;
+/* Разбор сообщения сервера на клиенте с диагностикой ошибок.
+   Возвращает { ok: true, msg } либо
+   { ok: false, error: { code, message, type? } }.
+   В ошибке нет сырых данных сообщения, токенов, SDP и секретов. */
+export function parseServerMessageEx(raw) {
+  const badStruct = (message) => ({ ok: false, error: { code: 'bad-structure', message } });
+  if (byteLength(raw) > LIMITS.maxMessageBytes) {
+    return badStruct('Сообщение сервера слишком большое.');
+  }
   let data = raw;
   if (typeof raw === 'string') {
-    try { data = JSON.parse(raw); } catch { return null; }
+    try { data = JSON.parse(raw); } catch {
+      return { ok: false, error: { code: 'bad-json', message: 'Сервер отправил некорректный JSON.' } };
+    }
   }
-  if (!isPlainObject(data) || typeof data.type !== 'string') return null;
+  if (!isPlainObject(data) || typeof data.type !== 'string') {
+    return badStruct('Сообщение сервера не соответствует формату протокола.');
+  }
+  const safeType = data.type.slice(0, 32);
+  // Проверяем версию протокола, если сервер её прислал.
+  if (data.v !== undefined && Number(data.v) !== PROTOCOL_VERSION) {
+    return {
+      ok: false,
+      error: {
+        code: 'protocol-mismatch',
+        type: safeType,
+        message: `Несовместимая версия протокола сервера (${String(data.v).slice(0, 8)} вместо ${PROTOCOL_VERSION}). Обновите приложение и сервер.`,
+      },
+    };
+  }
+  const ok = (msg) => ({ ok: true, msg });
   switch (data.type) {
     case 'auth-ok': {
       const role = data.role;
+      if (role !== 'host' && role !== 'viewer') {
+        return badStruct('Ответ auth-ok содержит неверную роль.');
+      }
+      if (!isPlainObject(data.room)) {
+        return badStruct('Ответ auth-ok не содержит данных комнаты.');
+      }
       const room = cleanRoomInfo(data.room);
-      if ((role !== 'host' && role !== 'viewer') || !room) return null;
+      if (!room) {
+        return badStruct('Ответ auth-ok содержит некорректный идентификатор комнаты.');
+      }
       const msg = { type: 'auth-ok', role, room };
       if (role === 'viewer') {
-        if (!isValidViewerId(data.viewerId) || !isValidToken(data.accessToken)) return null;
+        if (!isValidViewerId(data.viewerId) || !isValidToken(data.accessToken)) {
+          return badStruct('Ответ auth-ok для зрителя неполный или некорректный.');
+        }
         msg.viewerId = data.viewerId;
         msg.accessToken = data.accessToken;
         msg.accessTokenExpiresAt = Number(data.accessTokenExpiresAt) || 0;
-        if (Array.isArray(data.iceServers)) {
-          msg.iceServers = data.iceServers
-            .filter((x) => isPlainObject(x) && typeof x.urls === 'string' && /^(stun|stuns|turn|turns):/i.test(x.urls))
-            .slice(0, 8)
-            .map((x) => ({
-              urls: x.urls,
-              ...(typeof x.username === 'string' ? { username: x.username } : {}),
-              ...(typeof x.credential === 'string' ? { credential: x.credential } : {}),
-            }));
+      } else if (data.viewers !== undefined) {
+        if (!Array.isArray(data.viewers)) {
+          return badStruct('Ответ auth-ok содержит некорректный список зрителей.');
         }
-      } else if (Array.isArray(data.viewers)) {
         msg.viewers = data.viewers
           .filter((v) => isPlainObject(v) && isValidViewerId(v.id))
           .slice(0, LIMITS.hardMaxViewers)
@@ -202,61 +231,78 @@ export function parseServerMessage(raw) {
           })
           .filter(Boolean);
       }
-      return msg;
+      return ok(msg);
     }
     case 'viewer-joined': {
-      if (!isPlainObject(data.viewer) || !isValidViewerId(data.viewer.id)) return null;
-      return {
+      if (!isPlainObject(data.viewer) || !isValidViewerId(data.viewer.id)) {
+        return badStruct('Некорректное сообщение viewer-joined.');
+      }
+      return ok({
         type: 'viewer-joined',
         viewer: { id: data.viewer.id, name: cleanName(data.viewer.name) },
         rejoin: !!data.rejoin,
-      };
+      });
     }
     case 'viewer-left':
-      if (!isValidViewerId(data.viewerId)) return null;
-      return { type: 'viewer-left', viewerId: data.viewerId, reason: String(data.reason || '').slice(0, 32) };
+      if (!isValidViewerId(data.viewerId)) return badStruct('Некорректное сообщение viewer-left.');
+      return ok({ type: 'viewer-left', viewerId: data.viewerId, reason: String(data.reason || '').slice(0, 32) });
     case 'offer': {
       const sdp = cleanSdp(data.sdp);
-      if (!sdp) return null;
-      return { type: 'offer', from: String(data.from || 'host'), sdp };
+      if (!sdp) return badStruct('Некорректное сообщение offer.');
+      return ok({ type: 'offer', from: String(data.from || 'host'), sdp });
     }
     case 'answer': {
       const sdp = cleanSdp(data.sdp);
-      if (!sdp || !isValidViewerId(data.from)) return null;
-      return { type: 'answer', from: data.from, sdp };
+      if (!sdp || !isValidViewerId(data.from)) return badStruct('Некорректное сообщение answer.');
+      return ok({ type: 'answer', from: data.from, sdp });
     }
     case 'ice': {
       const candidate = cleanCandidate(data.candidate);
-      if (candidate === undefined) return null;
-      return {
+      if (candidate === undefined) return badStruct('Некорректное сообщение ice.');
+      return ok({
         type: 'ice',
         from: typeof data.from === 'string' ? data.from.slice(0, 64) : '',
         candidate,
-      };
+      });
     }
     case 'error':
-      return {
+      return ok({
         type: 'error',
         code: typeof data.code === 'string' ? data.code.slice(0, 32) : ERROR_CODES.INTERNAL,
         message: typeof data.message === 'string' ? data.message.slice(0, 200)
           : (ERROR_MESSAGES[data.code] || ERROR_MESSAGES.internal),
-      };
+      });
     case 'kicked':
-      return { type: 'kicked', reason: String(data.reason || 'kicked').slice(0, 32) };
+      return ok({ type: 'kicked', reason: String(data.reason || 'kicked').slice(0, 32) });
     case 'room-closed':
-      return { type: 'room-closed', reason: String(data.reason || 'ended').slice(0, 32) };
+      return ok({ type: 'room-closed', reason: String(data.reason || 'ended').slice(0, 32) });
     case 'invite-rotated':
-      return isValidToken(data.inviteToken) ? { type: 'invite-rotated', inviteToken: data.inviteToken } : null;
+      return isValidToken(data.inviteToken)
+        ? ok({ type: 'invite-rotated', inviteToken: data.inviteToken })
+        : badStruct('Некорректное сообщение invite-rotated.');
     case 'room-updated': {
       const room = cleanRoomInfo(data.room);
-      if (!room) return null;
-      return { type: 'room-updated', room };
+      if (!room) return badStruct('Некорректное сообщение room-updated.');
+      return ok({ type: 'room-updated', room });
     }
     case 'pong':
-      return { type: 'pong' };
+      return ok({ type: 'pong' });
     default:
-      return null;
+      return {
+        ok: false,
+        error: {
+          code: 'unknown-message',
+          type: safeType,
+          message: `Сервер отправил неизвестное сообщение (${safeType}). Возможно, версии приложения и сервера не совпадают.`,
+        },
+      };
   }
+}
+
+/* Совместимая обёртка: возвращает только корректное сообщение или null. */
+export function parseServerMessage(raw) {
+  const res = parseServerMessageEx(raw);
+  return res.ok ? res.msg : null;
 }
 
 /* --- Сборщики сообщений клиента (единые для Desktop и Web Viewer) --- */
@@ -347,11 +393,18 @@ export function buildApiUrl(baseUrl, path) {
   return u.toString();
 }
 
-/* Тонкая обёртка над WebSocket: подключается, шлёт auth-сообщение
-   после открытия, разбирает входящие сообщения. Переподключение —
-   забота вызывающего кода (у хоста и зрителя оно разное). */
+/* Обёртка над WebSocket с полным жизненным циклом:
+     connecting → open → authenticating → authorized;
+   отдельные таймауты на открытие сокета и на получение auth-ok.
+   Переподключение — забота вызывающего кода (у хоста и зрителя оно разное).
+   Все таймеры привязаны к конкретному сокету и очищаются при auth-ok,
+   закрытии, ручном отключении и начале нового подключения. */
 export class SignalingSocket {
-  constructor({ baseUrl, roomId, WebSocketImpl, onMessage, onOpen, onClose, onError }) {
+  constructor({
+    baseUrl, roomId, WebSocketImpl, onMessage, onOpen, onClose, onError, onState,
+    openTimeoutMs = SOCKET_OPEN_TIMEOUT_MS,
+    authTimeoutMs = SOCKET_AUTH_TIMEOUT_MS,
+  }) {
     this.baseUrl = baseUrl;
     this.roomId = roomId;
     this.WebSocketImpl = WebSocketImpl || globalThis.WebSocket;
@@ -359,40 +412,147 @@ export class SignalingSocket {
     this.onOpen = onOpen || (() => {});
     this.onClose = onClose || (() => {});
     this.onError = onError || (() => {});
+    this.onState = onState || (() => {});
+    this.openTimeoutMs = openTimeoutMs;
+    this.authTimeoutMs = authTimeoutMs;
     this.ws = null;
     this.closedByUs = false;
+    this.state = 'idle'; // idle | connecting | open | authenticating | authorized | closed
+    this.openTimer = 0;
+    this.authTimer = 0;
+    this.expectedRole = '';
   }
 
   get isOpen() {
     return !!this.ws && this.ws.readyState === 1;
   }
 
+  get isAuthorized() {
+    return this.state === 'authorized';
+  }
+
+  setState(state) {
+    if (this.state === state) return;
+    this.state = state;
+    try { this.onState(state); } catch { /* обработчик не должен ломать сокет */ }
+  }
+
+  clearTimers() {
+    if (this.openTimer) { clearTimeout(this.openTimer); this.openTimer = 0; }
+    if (this.authTimer) { clearTimeout(this.authTimer); this.authTimer = 0; }
+  }
+
   connect(authMessage) {
+    // Новое подключение всегда начинается с чистого состояния:
+    // таймеры и сокет старого соединения не должны влиять на новое.
     this.disconnect();
+    this.clearTimers();
     this.closedByUs = false;
+    this.expectedRole = authMessage && typeof authMessage.role === 'string' ? authMessage.role : '';
     if (!this.WebSocketImpl) throw new Error('WebSocket недоступен');
     const url = buildSignalingUrl(this.baseUrl, this.roomId);
     const ws = new this.WebSocketImpl(url);
     this.ws = ws;
+    this.setState('connecting');
+
+    this.openTimer = setTimeout(() => {
+      this.openTimer = 0;
+      if (this.ws !== ws) return; // таймер старого соединения
+      this.failConnection(ws, 'ws-open-timeout',
+        `Не удалось открыть WebSocket за ${Math.round(this.openTimeoutMs / 1000)} с. Проверьте адрес сервера, интернет и брандмауэр.`,
+        'connecting');
+    }, this.openTimeoutMs);
+
     ws.onopen = () => {
       if (this.ws !== ws) return;
+      if (this.openTimer) { clearTimeout(this.openTimer); this.openTimer = 0; }
+      this.setState('open');
       this.onOpen();
-      this.send(authMessage);
+      const sent = this.send(authMessage);
+      if (!sent) {
+        this.failConnection(ws, 'auth-send-failed',
+          'Не удалось отправить авторизацию ведущего на сервер.', 'open');
+        return;
+      }
+      this.setState('authenticating');
+      this.authTimer = setTimeout(() => {
+        this.authTimer = 0;
+        if (this.ws !== ws) return;
+        this.failConnection(ws, 'auth-timeout',
+          `Сервер не подтвердил авторизацию за ${Math.round(this.authTimeoutMs / 1000)} с.`, 'authenticating');
+      }, this.authTimeoutMs);
     };
+
     ws.onmessage = (ev) => {
       if (this.ws !== ws) return;
-      const msg = parseServerMessage(typeof ev.data === 'string' ? ev.data : String(ev.data));
-      if (msg) this.onMessage(msg);
+      const raw = typeof ev.data === 'string' ? ev.data : String(ev.data);
+      const res = parseServerMessageEx(raw);
+      if (!res.ok) {
+        this.onError({
+          code: res.error.code,
+          message: res.error.message,
+          type: res.error.type,
+          stage: this.state,
+        });
+        return;
+      }
+      const msg = res.msg;
+      if (msg.type === 'auth-ok') {
+        if (this.expectedRole && msg.role !== this.expectedRole) {
+          this.failConnection(ws, 'auth-role-mismatch',
+            'Сервер вернул auth-ok для другой роли (ожидалась роль «' + this.expectedRole + '»).', 'authenticating');
+          return;
+        }
+        this.clearTimers();
+        this.setState('authorized');
+        this.onMessage(msg);
+        return;
+      }
+      if (msg.type === 'error') {
+        // Ответ сервера на авторизацию (или другую ошибку): таймер
+        // ожидания auth-ok больше не нужен, решением занимается вызывающий код.
+        if (this.authTimer) { clearTimeout(this.authTimer); this.authTimer = 0; }
+      }
+      this.onMessage(msg);
     };
+
     ws.onerror = () => {
       if (this.ws !== ws) return;
-      this.onError();
+      this.onError({ code: 'ws-error', message: 'Ошибка WebSocket-соединения.', stage: this.state });
     };
+
     ws.onclose = (ev) => {
       if (this.ws !== ws) return;
+      this.clearTimers();
+      const stage = this.state;
       this.ws = null;
-      this.onClose({ code: ev && ev.code ? ev.code : 1006, reason: ev && ev.reason ? ev.reason : '', byUs: this.closedByUs });
+      let errorCode = '';
+      if (!this.closedByUs) {
+        if (stage === 'connecting') errorCode = 'ws-closed-before-open';
+        else if (stage === 'authenticating' || stage === 'open') errorCode = 'ws-closed-during-auth';
+      }
+      this.setState('closed');
+      this.onClose({
+        code: ev && ev.code ? ev.code : 1006,
+        reason: ev && ev.reason ? ev.reason : '',
+        byUs: this.closedByUs,
+        stage,
+        errorCode,
+      });
     };
+  }
+
+  /* Завершить текущее неуспешное подключение: очистить таймеры,
+     записать причину, закрыть сокет и сообщить вызывающему коду. */
+  failConnection(ws, code, message, stage) {
+    if (this.ws !== ws) return;
+    this.clearTimers();
+    this.ws = null;
+    try { ws.onopen = ws.onmessage = ws.onerror = ws.onclose = null; } catch { /* уже */ }
+    try { ws.close(4000, String(code).slice(0, 60)); } catch { /* уже */ }
+    this.setState('closed');
+    try { this.onError({ code, message, stage }); } catch { /* уже */ }
+    try { this.onClose({ code: 1006, reason: code, byUs: false, stage, errorCode: code }); } catch { /* уже */ }
   }
 
   send(message) {
@@ -406,6 +566,7 @@ export class SignalingSocket {
   }
 
   disconnect() {
+    this.clearTimers();
     this.closedByUs = true;
     const ws = this.ws;
     this.ws = null;
@@ -413,5 +574,6 @@ export class SignalingSocket {
       try { ws.onopen = ws.onmessage = ws.onerror = ws.onclose = null; } catch { /* уже */ }
       try { ws.close(1000, 'bye'); } catch { /* уже */ }
     }
+    this.setState('idle');
   }
 }

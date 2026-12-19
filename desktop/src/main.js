@@ -28,6 +28,10 @@ const el = {
   hostStatusText: $('hostStatusText'),
   btnStart: $('btnStart'),
   btnStop: $('btnStop'),
+  startupBox: $('startupBox'),
+  startupError: $('startupError'),
+  startupStages: $('startupStages'),
+  btnStartRetry: $('btnStartRetry'),
   liveSourceRow: $('liveSourceRow'),
   btnSwitchSource: $('btnSwitchSource'),
   captureWarn: $('captureWarn'),
@@ -94,6 +98,7 @@ const el = {
   diagLimit: $('diagLimit'),
   diagBudget: $('diagBudget'),
   diagIce: $('diagIce'),
+  diagStage: $('diagStage'),
   diagError: $('diagError'),
 
   settingsDialog: $('settingsDialog'),
@@ -151,7 +156,7 @@ const el = {
 
 const DIAG_IDS = [
   'diagRoomState', 'diagWebrtc', 'diagResolution', 'diagFps', 'diagBitrate',
-  'diagRtt', 'diagJitter', 'diagLoss', 'diagPath', 'diagCodec', 'diagLimit', 'diagBudget', 'diagIce', 'diagError',
+  'diagRtt', 'diagJitter', 'diagLoss', 'diagPath', 'diagCodec', 'diagLimit', 'diagBudget', 'diagIce', 'diagStage', 'diagError',
 ];
 
 let settings = loadSettings(BUILD_CONFIG);
@@ -336,6 +341,53 @@ function setHostStatus(text, kind = 'idle') {
   el.hostStatusText.textContent = text;
 }
 
+function formatStageDuration(ms) {
+  const value = Math.max(0, Number(ms) || 0);
+  if (value < 1000) return Math.round(value) + ' мс';
+  return (value / 1000).toFixed(1) + ' с';
+}
+
+/* Этапы запуска: текущий шаг, время каждого шага, понятная ошибка и «Повторить». */
+function renderStartup(progress) {
+  if (!el.startupBox) return;
+  const p = progress || { stages: [], error: '', canRetry: false };
+  const stages = Array.isArray(p.stages) ? p.stages : [];
+  if (!stages.length) {
+    el.startupBox.hidden = true;
+    el.startupStages.textContent = '';
+    el.startupError.hidden = true;
+    el.startupError.textContent = '';
+    el.btnStartRetry.hidden = true;
+    return;
+  }
+  el.startupBox.hidden = false;
+  el.startupStages.textContent = '';
+  for (const st of stages) {
+    const li = document.createElement('li');
+    li.className = 'startup-stage';
+    li.dataset.state = st.state || 'pending';
+    const mark = st.state === 'done' ? '✓' : st.state === 'active' ? '…' : st.state === 'error' ? '✕' : '·';
+    const name = document.createElement('span');
+    name.className = 'startup-stage-name';
+    name.textContent = `${mark} ${st.label || st.id}`;
+    const time = document.createElement('span');
+    time.className = 'startup-stage-time';
+    time.textContent = st.state === 'pending' ? '—' : formatStageDuration(st.durationMs);
+    li.appendChild(name);
+    li.appendChild(time);
+    el.startupStages.appendChild(li);
+  }
+  if (p.error) {
+    el.startupError.textContent = p.error;
+    el.startupError.hidden = false;
+  } else {
+    el.startupError.textContent = '';
+    el.startupError.hidden = true;
+  }
+  el.btnStartRetry.hidden = !p.canRetry;
+  el.btnStartRetry.disabled = !!host.starting;
+}
+
 function resetDiagnostics() {
   for (const id of DIAG_IDS) el[id].textContent = '—';
   el.diagQuality.textContent = '';
@@ -370,6 +422,7 @@ function formatDiag(d) {
     diagIce: (s.iceSent || s.iceRecv || s.iceErrors)
       ? `отпр.: ${s.iceSent || '—'} · получ.: ${s.iceRecv || '—'}${s.iceErrors ? ` · ошибок STUN: ${s.iceErrors}` : ''}`
       : '—',
+    diagStage: s.stage || '—',
     diagError: s.lastError || '—',
   };
 }
@@ -530,6 +583,7 @@ function onHostEvent(type, payload) {
   switch (type) {
     case 'state':
       renderHost();
+      renderStartup(host.getStartupProgress());
       if (host.active && host.getViewers().some((v) => v.state === 'failed')) maybeRefreshFirewallForFailed();
       break;
     case 'status':
@@ -540,6 +594,9 @@ function onHostEvent(type, payload) {
       break;
     case 'diag':
       if (host.active && payload) renderDiagnostics(payload);
+      break;
+    case 'progress':
+      renderStartup(payload);
       break;
     case 'stopped':
       onHostStopped(payload || {});
@@ -554,6 +611,14 @@ function onHostEvent(type, payload) {
 
 function onHostStopped(payload) {
   const reason = payload.reason || 'user';
+  renderStartup(host.getStartupProgress());
+  if (reason === 'startup-failed') {
+    const title = payload.title || 'Не удалось подключиться';
+    const text = payload.text || 'Проверьте адрес сервера и попробуйте снова.';
+    setHostStatus(title, 'error');
+    showToast(`${title}. ${text}`, 'error', 9000);
+    return;
+  }
   if (reason === 'user') {
     setHostStatus('Трансляция остановлена', 'idle');
     showToast('Трансляция остановлена, комната закрыта.', 'info');
@@ -1198,6 +1263,12 @@ function bind() {
     // перестаёт действовать.
     refreshFirewallStatus({ silent: true });
   });
+  if (el.btnStartRetry) {
+    el.btnStartRetry.addEventListener('click', () => {
+      host.start();
+      refreshFirewallStatus({ silent: true });
+    });
+  }
   el.btnStop.addEventListener('click', () => { host.stop('user'); });
   el.btnFirewallAllow.addEventListener('click', () => { allowFirewall(); });
   el.btnFirewallCheck.addEventListener('click', () => { refreshFirewallStatus(); });
@@ -1447,6 +1518,7 @@ async function init() {
 
   renderHost();
   resetDiagnostics();
+  renderStartup(host.getStartupProgress());
   setHostStatus('Готово к запуску', 'idle');
 
   // Версия приложения (из Rust) и заголовок окна.

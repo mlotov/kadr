@@ -22,7 +22,9 @@ import {
   AttemptLimiter,
   limitsFromEnv,
   jsonResponse,
+  turnFromEnv,
 } from './validation.js';
+import { buildIceServers } from '../../shared/webrtc/ice-config.js';
 import {
   verifyHostToken,
   rotateInvite,
@@ -40,6 +42,18 @@ import {
 } from './cleanup.js';
 
 const HOST_GRACE_EXTRA_MS = 0;
+
+/* Безопасный лог этапа: только идентификаторы и причины, без токенов и SDP. */
+function safeLog(event, fields = {}) {
+  try {
+    const safe = {};
+    for (const [k, v] of Object.entries(fields)) {
+      if (v === undefined || v === null) continue;
+      safe[k] = typeof v === 'string' ? v.slice(0, 80) : v;
+    }
+    console.log('[signaling] ' + event + ' ' + JSON.stringify(safe));
+  } catch { /* лог не должен ломать обработку */ }
+}
 
 export class RoomDurableObject extends DurableObject {
   constructor(ctx, env) {
@@ -82,6 +96,7 @@ export class RoomDurableObject extends DurableObject {
       }
       return jsonResponse({ error: 'not-found' }, 404);
     } catch (err) {
+      safeLog('do-internal-error', { path: url.pathname, error: String(err && err.message || err) });
       return jsonResponse({ error: ERROR_CODES.INTERNAL, message: String(err && err.message || err) }, 500);
     }
   }
@@ -93,6 +108,7 @@ export class RoomDurableObject extends DurableObject {
     this.room = value;
     await this.ctx.storage.put('room', this.room);
     await this.scheduleAlarm(Date.now());
+    safeLog('room-init', { room: this.room.id });
     return jsonResponse({ ok: true });
   }
 
@@ -125,10 +141,19 @@ export class RoomDurableObject extends DurableObject {
 
   async handleWebSocket(request) {
     if ((request.headers.get('Upgrade') || '').toLowerCase() !== 'websocket') {
+      safeLog('ws-upgrade-required', {});
       return jsonResponse({ error: ERROR_CODES.BAD_REQUEST }, 426);
     }
-    if (!this.room) return jsonResponse({ error: ERROR_CODES.ROOM_NOT_FOUND }, 404);
+    if (!this.room) {
+      safeLog('ws-room-not-found', {});
+      return jsonResponse({ error: ERROR_CODES.ROOM_NOT_FOUND }, 404);
+    }
+    if (isRoomExpired(this.room, Date.now())) {
+      safeLog('ws-room-expired', { room: this.room.id });
+      return jsonResponse({ error: ERROR_CODES.ROOM_EXPIRED }, 410);
+    }
     const ipHash = await hashIp(request.headers.get('x-client-ip') || 'unknown');
+    safeLog('ws-open', { room: this.room.id });
     const pair = new WebSocketPair();
     const client = pair[0];
     const server = pair[1];
@@ -193,11 +218,23 @@ export class RoomDurableObject extends DurableObject {
   }
 
   async handleAuth(ws, msg, att, now) {
-    if (!this.room) { this.sendError(ws, ERROR_CODES.ROOM_NOT_FOUND); this.closeSocket(ws, 4004, 'no-room'); return; }
-    if (msg.roomId !== this.room.id) { this.sendError(ws, ERROR_CODES.INVALID_ROOM); this.closeSocket(ws, 4004, 'wrong-room'); return; }
+    if (!this.room) {
+      safeLog('auth-room-not-found', { role: msg.role });
+      this.sendError(ws, ERROR_CODES.ROOM_NOT_FOUND);
+      this.closeSocket(ws, 4004, 'no-room');
+      return;
+    }
+    if (msg.roomId !== this.room.id) {
+      safeLog('auth-wrong-room', { room: this.room.id, role: msg.role });
+      this.sendError(ws, ERROR_CODES.INVALID_ROOM);
+      this.closeSocket(ws, 4004, 'wrong-room');
+      return;
+    }
     if (isRoomExpired(this.room, now)) {
+      safeLog('auth-room-expired', { room: this.room.id, role: msg.role });
+      this.sendError(ws, ERROR_CODES.ROOM_EXPIRED);
       if (!this.room.closed) await this.closeRoom('expired');
-      else { this.sendError(ws, ERROR_CODES.ROOM_EXPIRED); this.closeSocket(ws, 4004, 'expired'); }
+      else this.closeSocket(ws, 4004, 'expired');
       return;
     }
 
@@ -205,18 +242,26 @@ export class RoomDurableObject extends DurableObject {
       if (!verifyHostToken(this.room, msg.token)) {
         const res = this.failedJoins.fail('host', now);
         await this.persistFailedJoins();
+        safeLog('auth-host-rejected', { room: this.room.id, reason: res.lockedFor ? 'locked' : 'unauthorized' });
         this.sendError(ws, ERROR_CODES.UNAUTHORIZED);
         this.closeSocket(ws, 4003, res.lockedFor ? 'locked' : 'unauthorized');
         return;
       }
       att.authed = true; att.role = 'host'; att.viewerId = '';
       ws.serializeAttachment(att);
+      // Повторное подключение ведущего: старый сокет заменяем новым.
+      for (const other of this.ctx.getWebSockets()) {
+        if (other === ws) continue;
+        const oa = other.deserializeAttachment();
+        if (oa && oa.authed && oa.role === 'host') this.closeSocket(other, 4001, 'replaced');
+      }
       this.room.hostOnline = true;
       this.room.hostLastSeenAt = now;
       delete this.room.hostOfflineAt;
       await this.persist();
       await this.scheduleAlarm(now);
-      this.send(ws, {
+      const sent = this.send(ws, {
+        v: PROTOCOL_VERSION,
         type: 'auth-ok',
         role: 'host',
         room: publicRoomInfo(this.room),
@@ -226,6 +271,7 @@ export class RoomDurableObject extends DurableObject {
           ...turnFromEnv(this.env),
         }),
       });
+      safeLog(sent ? 'auth-host-ok' : 'auth-host-send-failed', { room: this.room.id });
       return;
     }
 
@@ -248,6 +294,7 @@ export class RoomDurableObject extends DurableObject {
     if (!admitted.ok) {
       const res = this.failedJoins.fail(att.ipHash || 'unknown', now);
       await this.persistFailedJoins();
+      safeLog('auth-viewer-rejected', { room: this.room.id, reason: admitted.code });
       this.sendError(ws, admitted.code);
       this.closeSocket(ws, 4003, res.lockedFor ? 'locked' : admitted.code);
       return;
@@ -268,7 +315,8 @@ export class RoomDurableObject extends DurableObject {
     }
     await this.persist();
     await this.scheduleAlarm(now);
-    this.send(ws, {
+    const sent = this.send(ws, {
+      v: PROTOCOL_VERSION,
       type: 'auth-ok',
       role: 'viewer',
       viewerId: viewer.id,
@@ -280,6 +328,7 @@ export class RoomDurableObject extends DurableObject {
         ...turnFromEnv(this.env),
       }),
     });
+    safeLog(sent ? 'auth-viewer-ok' : 'auth-viewer-send-failed', { room: this.room.id, viewer: viewer.id });
     const host = await this.findHostSocket();
     if (host) {
       this.send(host, {
@@ -496,6 +545,7 @@ export class RoomDurableObject extends DurableObject {
 
   sendError(ws, code, message) {
     this.send(ws, {
+      v: PROTOCOL_VERSION,
       type: 'error',
       code,
       message: message || ERROR_MESSAGES[code] || ERROR_MESSAGES.internal,

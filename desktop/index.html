@@ -52,6 +52,13 @@
         <div class="inline-row" id="liveSourceRow" hidden>
           <button id="btnSwitchSource" class="btn ghost" type="button">🖥 Сменить экран или окно</button>
         </div>
+        <div id="startupBox" class="startup-box" hidden>
+          <div id="startupError" class="notice error" hidden></div>
+          <ol id="startupStages" class="startup-stages"></ol>
+          <div class="btn-row">
+            <button id="btnStartRetry" class="btn primary" type="button" hidden>Повторить</button>
+          </div>
+        </div>
         <div id="captureWarn" class="notice warn" hidden></div>
 
         <!-- Предупреждение о брандмауэре Windows: без разрешающего правила
@@ -249,6 +256,7 @@
           <dt>Причина снижения качества</dt><dd id="diagLimit">—</dd>
           <dt>Исходящая нагрузка</dt><dd id="diagBudget">—</dd>
           <dt>ICE-кандидаты (отпр. / получ.)</dt><dd id="diagIce">—</dd>
+          <dt>Этап подключения</dt><dd id="diagStage">—</dd>
           <dt>Последняя ошибка</dt><dd id="diagError" class="diag-error">—</dd>
         </dl>
         <p class="hint">

@@ -30,6 +30,18 @@ function withCors(response, cors) {
   return new Response(response.body, { status: response.status, statusText: response.statusText, headers });
 }
 
+/* Безопасный серверный лог: без токенов, IP и содержимого сообщений. */
+function safeLog(event, fields = {}) {
+  try {
+    const safe = {};
+    for (const [k, v] of Object.entries(fields)) {
+      if (v === undefined || v === null) continue;
+      safe[k] = typeof v === 'string' ? v.slice(0, 80) : v;
+    }
+    console.log('[worker] ' + event + ' ' + JSON.stringify(safe));
+  } catch { /* лог не должен ломать обработку */ }
+}
+
 function clientIp(request) {
   return request.headers.get('cf-connecting-ip') ||
     request.headers.get('x-forwarded-for')?.split(',')[0]?.trim() ||
@@ -143,6 +155,7 @@ async function handleCreateRoom(request, env, limits, cors) {
       continue;
     }
     if (!initRes || !initRes.ok) {
+      safeLog('room-init-failed', { room: roomId, status: initRes ? initRes.status : 0 });
       await quotaStub.fetch('https://control/release', {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
@@ -151,6 +164,7 @@ async function handleCreateRoom(request, env, limits, cors) {
       return withCors(errorResponse(500, ERROR_CODES.INTERNAL, ERROR_MESSAGES.internal), cors);
     }
 
+    safeLog('room-created', { room: roomId, maxViewers });
     return withCors(jsonResponse({
       roomId,
       hostToken,
@@ -197,12 +211,22 @@ async function handleCloseRoom(request, env, roomId, cors) {
 }
 
 async function handleWebSocket(request, env, roomId) {
-  if (!isValidRoomId(roomId)) return errorResponse(400, ERROR_CODES.INVALID_ROOM);
+  if (!isValidRoomId(roomId)) {
+    safeLog('ws-invalid-room', {});
+    return errorResponse(400, ERROR_CODES.INVALID_ROOM);
+  }
   const stub = env.ROOMS.get(env.ROOMS.idFromName(roomId));
   const headers = new Headers(request.headers);
   headers.set('x-client-ip', clientIp(request));
   const forwarded = new Request('https://room/ws', { method: 'GET', headers });
-  return await stub.fetch(forwarded);
+  try {
+    const response = await stub.fetch(forwarded);
+    safeLog('ws-forwarded', { room: roomId, status: response.status });
+    return response;
+  } catch (err) {
+    safeLog('ws-forward-error', { room: roomId, error: String(err && err.message || err) });
+    return errorResponse(500, ERROR_CODES.INTERNAL, ERROR_MESSAGES.internal);
+  }
 }
 
 export default {
@@ -249,6 +273,7 @@ export default {
 
       return withCors(errorResponse(404, 'not-found', 'Не найдено'), cors);
     } catch (err) {
+      safeLog('worker-internal-error', { error: String(err && err.message || err) });
       return withCors(errorResponse(500, ERROR_CODES.INTERNAL,
         ERROR_MESSAGES.internal), cors);
     }

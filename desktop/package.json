@@ -1,6 +1,6 @@
 {
   "name": "screen-share-desktop",
-  "version": "3.1.0",
+  "version": "3.1.1",
   "private": true,
   "description": "Кадр — Tauri 2 + Rust + WebView2: демонстрация экрана по WebRTC P2P",
   "scripts": {

@@ -89,6 +89,39 @@ noTok.send({ type: 'auth', role: 'viewer', roomId: room.roomId });
 const noTokMsg = await noTok.expect((m) => m.type === 'error');
 check(noTokMsg.type === 'error', 'room id alone rejected: ' + noTokMsg.code);
 
+// Неверный hostToken отклоняется: error unauthorized + закрытие сокета
+const wrongHost = connect(room.roomId);
+await wrongHost.opened;
+wrongHost.send({ type: 'auth', role: 'host', roomId: room.roomId, token: 'W'.repeat(32) });
+const wrongHostMsg = await wrongHost.expect((m) => m.type === 'error');
+check(wrongHostMsg.code === 'unauthorized', 'wrong host token rejected: ' + wrongHostMsg.code);
+await new Promise((resolve) => {
+  const timer = setTimeout(() => resolve('timeout'), 3000);
+  wrongHost.ws.addEventListener('close', () => { clearTimeout(timer); resolve('closed'); }, { once: true });
+}).then((r) => check(r === 'closed', 'wrong host socket closed after unauthorized'));
+
+// Некорректная авторизация (неизвестная роль)
+const badRole = connect(room.roomId);
+await badRole.opened;
+badRole.send({ type: 'auth', role: 'admin', roomId: room.roomId, token: room.hostToken });
+const badRoleMsg = await badRole.expect((m) => m.type === 'error');
+check(badRoleMsg.code === 'bad-request', 'malformed auth rejected: ' + badRoleMsg.code);
+
+// Несуществующая комната: WebSocket не подтверждает соединение
+const missingRoom = 'ZZZZZZ';
+const missingResult = await new Promise((resolve) => {
+  let settled = false;
+  const finish = (v) => { if (!settled) { settled = true; resolve(v); } };
+  try {
+    const ws = new WebSocket(`${WS}/ws?room=${missingRoom}`);
+    const timer = setTimeout(() => { try { ws.close(); } catch { /* уже */ } finish('timeout'); }, 4000);
+    ws.addEventListener('open', () => { clearTimeout(timer); try { ws.close(); } catch { /* уже */ } finish('opened'); });
+    ws.addEventListener('error', () => { clearTimeout(timer); finish('closed'); });
+    ws.addEventListener('close', () => { clearTimeout(timer); finish('closed'); });
+  } catch { finish('closed'); }
+});
+check(missingResult === 'closed', 'missing room rejects WebSocket: ' + missingResult);
+
 // Зритель с верным приглашением
 const viewer = connect(room.roomId);
 await viewer.opened;
@@ -163,14 +196,27 @@ rejoin.send({ type: 'auth', role: 'viewer', roomId: room.roomId, accessToken: v2
 const rAuth = await rejoin.expect((m) => m.type === 'auth-ok' || m.type === 'error');
 check(rAuth.type === 'auth-ok' && rAuth.viewerId === v2Auth.viewerId, 'viewer reconnects by access token');
 
+// Повторное подключение ведущего: новый сокет получает auth-ok, старый закрывается
+const host2 = connect(room.roomId);
+await host2.opened;
+host2.send({ type: 'auth', role: 'host', roomId: room.roomId, token: room.hostToken });
+const host2Auth = await host2.expect((m) => m.type === 'auth-ok' || m.type === 'error');
+check(host2Auth.type === 'auth-ok' && host2Auth.role === 'host', 'host reconnects and receives auth-ok');
+check(host2Auth.v === 2, 'auth-ok contains protocol version');
+const firstHostClosed = await new Promise((resolve) => {
+  const timer = setTimeout(() => resolve('open'), 3000);
+  host.ws.addEventListener('close', () => { clearTimeout(timer); resolve('closed'); }, { once: true });
+});
+check(firstHostClosed === 'closed', 'old host socket replaced on reconnect');
+
 // Завершение комнаты хозяином
 const closeRes = await api(`/api/rooms/${room.roomId}`, { method: 'DELETE', headers: { authorization: 'Bearer ' + room.hostToken } });
 check(closeRes.status === 200, 'host closes room via REST');
 
 // Неверный токен хозяина
-const wrongHost = await api(`/api/rooms/${room.roomId}/invite/rotate`, { method: 'POST', headers: { authorization: 'Bearer wrongwrongwrongwrongwrong' } });
-check(wrongHost.status === 401, 'wrong host token rejected');
+const wrongHostApi = await api(`/api/rooms/${room.roomId}/invite/rotate`, { method: 'POST', headers: { authorization: 'Bearer wrongwrongwrongwrongwrong' } });
+check(wrongHostApi.status === 401, 'wrong host token rejected');
 
 console.log(`\nВсе проверки пройдены: ${passed}`);
-for (const c of [host, viewer, second, rejoin, bad, noTok, oldInvite, third]) { try { c.ws.close(); } catch { /* уже */ } }
+for (const c of [host, host2, viewer, second, rejoin, bad, noTok, oldInvite, third, wrongHost, badRole]) { try { c.ws.close(); } catch { /* уже */ } }
 process.exit(0);
