@@ -31,6 +31,7 @@ import {
   WORKFLOW_SIGNALING, WORKFLOW_WEB, WORKFLOW_RELEASE,
   isAccountId, isValidRepo, normalizeRepo, readWorkerName, readPagesProject,
   normalizeWorkerSubdomain, normalizePagesHost, buildWorkerUrl, buildViewerUrl, cloudflareErrorText,
+  isWorkersSubdomainTaken, suggestWorkersSubdomain, workersSubdomainCandidates,
 } from '../shared/setup/cloudflare.js';
 
 export {
@@ -38,6 +39,7 @@ export {
   WORKFLOW_SIGNALING, WORKFLOW_WEB, WORKFLOW_RELEASE,
   isAccountId, isValidRepo, normalizeRepo, readWorkerName, readPagesProject,
   normalizeWorkerSubdomain, normalizePagesHost, buildWorkerUrl, buildViewerUrl, cloudflareErrorText,
+  isWorkersSubdomainTaken, suggestWorkersSubdomain, workersSubdomainCandidates,
 };
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -473,21 +475,49 @@ async function ensurePagesProject(token, accountId, projectName) {
   return { created, host, name: result.name || projectName };
 }
 
-async function resolveWorkersSubdomain(token, accountId, ui) {
+async function resolveWorkersSubdomain(token, account, ui) {
+  const accountId = typeof account === 'string' ? account : account.id;
   const res = await cfRequest(token, `/accounts/${accountId}/workers/subdomain`);
   const auto = res.ok && res.data && res.data.result
     ? normalizeWorkerSubdomain(res.data.result.subdomain || '')
     : '';
   if (auto) return auto;
 
-  ui.warn('Не удалось автоматически узнать workers.dev-поддомен аккаунта'
-    + (res.ok ? ' (он ещё не задан в аккаунте)' : `: ${cloudflareErrorText(res)}`) + '.');
+  // В новом аккаунте workers.dev-поддомен ещё не создан (код 10007).
+  // Создаём его через API; при занятом имени пробуем вариант со случайным суффиксом.
+  ui.info('workers.dev-поддомен ещё не создан — создаём автоматически…');
+  const candidates = workersSubdomainCandidates(typeof account === 'string' ? { id: account } : account);
+  let last = null;
+  for (const candidate of candidates) {
+    const created = await cfRequest(token, `/accounts/${accountId}/workers/subdomain`, {
+      method: 'PUT',
+      body: { subdomain: candidate },
+    });
+    last = created;
+    const sub = created.ok && created.data && created.data.result
+      ? normalizeWorkerSubdomain(created.data.result.subdomain || candidate)
+      : '';
+    if (sub) {
+      ui.ok(`Создан workers.dev-поддомен: ${sub}`);
+      return sub;
+    }
+    if (!isWorkersSubdomainTaken(created)) break;
+    ui.info(`Поддомен «${candidate}» уже занят, пробуем другой…`);
+  }
+
+  const reason = cloudflareErrorText(last || res);
+  const permission = last && (last.status === 403
+    || /permission|not authorized|unauthorized|authentication|forbidden/i.test(cloudflareErrorText(last)));
+  ui.warn(`Не удалось определить или создать workers.dev-поддомен: ${reason}.`);
   ui.info('Поддомен виден в Cloudflare: Workers & Pages → «Your subdomain is …».');
   ui.info('Страница: ' + WORKERS_PAGE_URL);
   if (!ui.interactive) {
-    throw new SetupError('Не удалось определить workers.dev-поддомен.', [
-      'Откройте Workers & Pages в Cloudflare, при необходимости задайте поддомен и повторите запуск.',
+    throw new SetupError(`Не удалось определить или создать workers.dev-поддомен (${reason}).`, [
+      permission
+        ? 'Нужно право Account → Workers Scripts → Edit (Workers Scripts: Write).'
+        : 'Откройте Workers & Pages в Cloudflare — при первом открытии поддомен создаётся сам, — и повторите запуск.',
       'Либо запустите скрипт в интерактивном терминале — он спросит поддомен.',
+      `Проверьте права токена: ${TOKEN_PAGE_URL}`,
     ]);
   }
   while (true) {
@@ -661,7 +691,7 @@ async function main() {
 
     // 3. Адрес Worker
     ui.step(4, totalSteps, 'Адрес сервера сигнализации');
-    const workersSub = await resolveWorkersSubdomain(token, account.id, ui);
+    const workersSub = await resolveWorkersSubdomain(token, account, ui);
     const signalingUrl = buildWorkerUrl(workerName, workersSub);
     if (!signalingUrl) throw new SetupError('Не удалось собрать адрес Worker.');
     ui.ok(`Сервер сигнализации: ${signalingUrl}`);

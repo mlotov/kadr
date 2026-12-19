@@ -16,6 +16,9 @@ import {
   parseArgs,
   readPagesProject,
   readWorkerName,
+  isWorkersSubdomainTaken,
+  suggestWorkersSubdomain,
+  workersSubdomainCandidates,
 } from '../scripts/setup-cloudflare.mjs';
 
 const here = fileURLToPath(new URL('.', import.meta.url));
@@ -86,4 +89,20 @@ test('настройка: текст ошибки Cloudflare', () => {
   assert.equal(cloudflareErrorText({ errors: [{ code: 1000, message: 'Invalid API Token' }] }), 'Invalid API Token (код 1000)');
   assert.equal(cloudflareErrorText({ status: 403, errors: [] }), 'HTTP 403');
   assert.equal(cloudflareErrorText({}), 'неизвестная ошибка');
+});
+
+test('настройка: workers.dev-поддомен из имени аккаунта и варианты при занятом имени', () => {
+  const account = { id: '8ba5e5d07bb1206513039b94b783d410', name: "Daglydagly@yandex.ru's Account" };
+  assert.equal(suggestWorkersSubdomain(account), 'daglydagly');
+  assert.equal(suggestWorkersSubdomain({ id: '8ba5e5d07bb1206513039b94b783d410', name: 'Иван' }), 'kadr-8ba5e5d0');
+  assert.equal(suggestWorkersSubdomain({ id: '', name: 'a' }), 'kadr-screen-share');
+
+  const candidates = workersSubdomainCandidates(account, 3, () => 'ab12');
+  assert.deepEqual(candidates.slice(0, 2), ['daglydagly', 'daglydagly-ab12']);
+  assert.equal(workersSubdomainCandidates({ id: '', name: 'x'.repeat(80) }, 1, () => 'cd34')[0].length <= 40, true);
+
+  assert.equal(isWorkersSubdomainTaken({ status: 409 }), true);
+  assert.equal(isWorkersSubdomainTaken({ status: 400, errors: [{ code: 10029, message: 'workers.dev subdomain is already taken' }] }), true);
+  assert.equal(isWorkersSubdomainTaken({ status: 403, errors: [{ code: 10000, message: 'Authentication error' }] }), false);
+  assert.equal(isWorkersSubdomainTaken({ status: 400, errors: [{ code: 10007, message: 'You do not have a workers.dev subdomain.' }] }), false);
 });

@@ -11,11 +11,12 @@ function makeFakes(over = {}) {
   const calls = { cf: [], gh: [], secrets: {}, variables: {}, logs: [], onUrls: [] };
   const dispatched = new Set();
   const projects = { exists: over.projectExists ?? false };
+  let workersSubdomain = over.workersSubdomain !== undefined ? over.workersSubdomain : 'myname';
 
-  const cf = async ({ method, path, token }) => {
-    calls.cf.push({ method, path });
+  const cf = async ({ method, path, token, body }) => {
+    calls.cf.push({ method, path, body });
     if (over.cf) {
-      const custom = await over.cf({ method, path, token });
+      const custom = await over.cf({ method, path, token, body });
       if (custom) return custom;
     }
     if (path === '/user/tokens/verify') {
@@ -35,8 +36,19 @@ function makeFakes(over = {}) {
       projects.exists = true;
       return { status: 200, ok: true, data: { success: true, result: { name: 'screen-share', subdomain: 'screen-share.pages.dev' } } };
     }
-    if (path === `/accounts/${ACCOUNT}/workers/subdomain`) {
-      return { status: 200, ok: true, data: { success: true, result: { subdomain: over.workersSubdomain ?? 'myname' } } };
+    if (path === `/accounts/${ACCOUNT}/workers/subdomain` && method === 'GET') {
+      if (!workersSubdomain) {
+        return { status: 400, ok: false, data: { success: false, errors: [{ code: 10007, message: 'You do not have a workers.dev subdomain.' }] } };
+      }
+      return { status: 200, ok: true, data: { success: true, result: { subdomain: workersSubdomain } } };
+    }
+    if (path === `/accounts/${ACCOUNT}/workers/subdomain` && method === 'PUT') {
+      const requested = String((body && body.subdomain) || '');
+      if ((over.takenSubdomains || []).includes(requested)) {
+        return { status: 409, ok: false, data: { success: false, errors: [{ code: 10029, message: 'workers.dev subdomain is already taken' }] } };
+      }
+      workersSubdomain = requested;
+      return { status: 200, ok: true, data: { success: true, result: { subdomain: requested } } };
     }
     return { status: 404, ok: false, data: { success: false, errors: [{ code: 9999, message: 'unexpected ' + method + ' ' + path }] } };
   };
@@ -186,12 +198,62 @@ test('приложение: несколько аккаунтов и ручно�
   assert.ok(fake.calls.cf.some((c) => c.path.startsWith(`/accounts/${second}/`)));
 });
 
-test('приложение: workers.dev-поддомен не задан', async () => {
-  const { opts } = makeFakes({ workersSubdomain: '' });
+test('приложение: workers.dev-поддомен создаётся сам, если его ещё нет (код 10007)', async () => {
+  const { opts, calls } = makeFakes({ workersSubdomain: '' });
+  const result = await runCloudflareSetup(opts);
+  assert.equal(result.signalingUrl, 'https://screen-share-signaling.test-account.workers.dev');
+  const put = calls.cf.find((c) => c.method === 'PUT' && c.path === `/accounts/${ACCOUNT}/workers/subdomain`);
+  assert.deepEqual(put.body, { subdomain: 'test-account' });
+  assert.ok(calls.logs.some((l) => l.kind === 'ok' && l.text.includes('Создан workers.dev-поддомен: test-account')));
+  assert.equal(calls.variables.SS_SIGNALING_URL, 'https://screen-share-signaling.test-account.workers.dev');
+});
+
+test('приложение: занятый workers.dev-поддомен — пробуем со случайным суффиксом', async () => {
+  const { opts, calls } = makeFakes({
+    workersSubdomain: '',
+    takenSubdomains: ['test-account'],
+    runOpts: { randomHex: () => 'ab12' },
+  });
+  const result = await runCloudflareSetup(opts);
+  assert.equal(result.signalingUrl, 'https://screen-share-signaling.test-account-ab12.workers.dev');
+  const puts = calls.cf.filter((c) => c.method === 'PUT' && c.path === `/accounts/${ACCOUNT}/workers/subdomain`);
+  assert.deepEqual(puts.map((p) => p.body.subdomain), ['test-account', 'test-account-ab12']);
+  assert.ok(calls.logs.some((l) => l.text.includes('уже занят')));
+});
+
+test('приложение: не удалось создать workers.dev-поддомен (нет права)', async () => {
+  const { opts } = makeFakes({
+    workersSubdomain: '',
+    cf: async ({ method, path }) => {
+      if (method === 'PUT' && path === `/accounts/${ACCOUNT}/workers/subdomain`) {
+        return { status: 403, ok: false, data: { success: false, errors: [{ code: 10000, message: 'Authentication error' }] } };
+      }
+      return null;
+    },
+  });
   await assert.rejects(
     () => runCloudflareSetup(opts),
-    (e) => e instanceof SetupError && /workers\.dev-поддомен/.test(e.message) && e.hints.some((h) => h.includes('workers-and-pages')),
+    (e) => e instanceof SetupError
+      && /Не удалось определить или создать workers\.dev-поддомен/.test(e.message)
+      && e.hints.some((h) => h.includes('Workers Scripts')),
   );
+});
+
+test('приложение: прочие ошибки создания поддомена не зацикливают попытки', async () => {
+  const { opts, calls } = makeFakes({
+    workersSubdomain: '',
+    cf: async ({ method, path }) => {
+      if (method === 'PUT' && path === `/accounts/${ACCOUNT}/workers/subdomain`) {
+        return { status: 500, ok: false, data: { success: false, errors: [{ code: 10001, message: 'Внутренняя ошибка' }] } };
+      }
+      return null;
+    },
+  });
+  await assert.rejects(
+    () => runCloudflareSetup(opts),
+    (e) => e instanceof SetupError && /Внутренняя ошибка/.test(e.message) && e.hints.some((h) => h.includes('workers-and-pages')),
+  );
+  assert.equal(calls.cf.filter((c) => c.method === 'PUT' && c.path === `/accounts/${ACCOUNT}/workers/subdomain`).length, 1);
 });
 
 test('приложение: gh не найден или не авторизован', async () => {

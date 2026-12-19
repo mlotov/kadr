@@ -1,6 +1,6 @@
 [package]
 name = "screen-share"
-version = "3.0.2"
+version = "3.0.3"
 description = "Screen Share Desktop — демонстрация экрана с передачей видео и звука по WebRTC P2P"
 authors = ["Screen Share"]
 license = "MIT"

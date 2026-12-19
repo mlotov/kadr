@@ -67,6 +67,54 @@ export function buildViewerUrl(pagesHost) {
   return host ? `https://${host}` : '';
 }
 
+/* Черновик workers.dev-поддомена по имени аккаунта.
+   Cloudflare выдаёт поддомен только при первом открытии Workers & Pages;
+   API умеет создать его сам через PUT /accounts/{id}/workers/subdomain. */
+export function suggestWorkersSubdomain(account) {
+  const name = String((account && account.name) || '').toLowerCase();
+  const local = name.split('@')[0];
+  const words = local.split(/[^a-z0-9]+/).filter(Boolean);
+  let base = words.join('-').slice(0, 40).replace(/^-+|-+$/g, '');
+  if (base.length < 3) {
+    const id = String((account && account.id) || '').toLowerCase().replace(/[^a-f0-9]/g, '');
+    base = id.length >= 6 ? `kadr-${id.slice(0, 8)}` : 'kadr-screen-share';
+  }
+  return base;
+}
+
+export function randomHex(length, getRandom = (n) => {
+  const arr = new Uint8Array(n);
+  globalThis.crypto.getRandomValues(arr);
+  return Array.from(arr, (b) => b.toString(16).padStart(2, '0')).join('');
+}) {
+  const want = Math.max(1, length);
+  let out = '';
+  for (let i = 0; i < 20 && out.length < want; i++) {
+    out += String(getRandom(want)).replace(/[^a-f0-9]/gi, '').toLowerCase();
+  }
+  return out.slice(0, want);
+}
+
+/* Варианты поддомена: сначала самый простой, затем с коротким случайным суффиксом. */
+export function workersSubdomainCandidates(account, attempts = 5, getRandom) {
+  const base = suggestWorkersSubdomain(account);
+  const list = [base];
+  for (let i = 0; i < attempts; i++) {
+    const suffix = randomHex(4, getRandom);
+    if (suffix.length < 4) continue;
+    const head = base.slice(0, 58 - suffix.length).replace(/-+$/g, '');
+    list.push(`${head || 'kadr'}-${suffix}`);
+  }
+  return [...new Set(list)];
+}
+
+/* Ошибка «такой поддомен уже занят другим аккаунтом» — повод попробовать другой вариант. */
+export function isWorkersSubdomainTaken(res) {
+  if (!res) return false;
+  if (res.status === 409) return true;
+  return /already (?:taken|exists|in use|registered)|is taken|not available|unavailable|someone else/i.test(cloudflareErrorText(res));
+}
+
 export function cloudflareErrorText(res) {
   const errors = (res && Array.isArray(res.errors) && res.errors) || [];
   if (errors.length) {

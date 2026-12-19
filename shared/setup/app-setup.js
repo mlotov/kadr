@@ -15,7 +15,8 @@
 import {
   DEFAULT_PAGES_PROJECT, DEFAULT_REPO, DEFAULT_WORKER_NAME, TOKEN_PAGE_URL, WORKERS_PAGE_URL,
   WORKFLOW_SIGNALING, WORKFLOW_WEB, buildViewerUrl, buildWorkerUrl, cloudflareErrorText,
-  isAccountId, normalizePagesHost, normalizeWorkerSubdomain,
+  isAccountId, isWorkersSubdomainTaken, normalizePagesHost, normalizeWorkerSubdomain,
+  workersSubdomainCandidates,
 } from './cloudflare.js';
 
 export class SetupError extends Error {
@@ -202,15 +203,44 @@ export async function runCloudflareSetup(options) {
   // 4. Адрес Worker.
   step('Адрес сервера сигнализации…');
   const subRes = await cfCall(cf, token, 'GET', `/accounts/${account.id}/workers/subdomain`);
-  const workersSub = subRes.ok && subRes.data && subRes.data.result
+  let workersSub = subRes.ok && subRes.data && subRes.data.result
     ? normalizeWorkerSubdomain(subRes.data.result.subdomain || '')
     : '';
   if (!workersSub) {
-    const reason = subRes.ok ? 'поддомен ещё не задан в аккаунте' : cloudflareErrorText(subRes);
-    throw new SetupError(`Не удалось определить workers.dev-поддомен (${reason}).`, [
-      `Откройте Workers & Pages в Cloudflare, при необходимости задайте поддомен: ${WORKERS_PAGE_URL}`,
-      'Затем повторите настройку. Нужно право Account → Workers Scripts → Edit.',
-    ]);
+    // В новом аккаунте workers.dev-поддомен ещё не создан (Cloudflare отдаёт код 10007).
+    // Создаём его через API; при занятом имени пробуем вариант со случайным суффиксом.
+    step('Создаём workers.dev-поддомен…');
+    const candidates = workersSubdomainCandidates(
+      account,
+      5,
+      typeof opts.randomHex === 'function' ? opts.randomHex : undefined,
+    );
+    let lastCreate = null;
+    for (const candidate of candidates) {
+      const createRes = await cfCall(cf, token, 'PUT', `/accounts/${account.id}/workers/subdomain`, { subdomain: candidate });
+      lastCreate = createRes;
+      const created = createRes.ok && createRes.data && createRes.data.result
+        ? normalizeWorkerSubdomain(createRes.data.result.subdomain || candidate)
+        : '';
+      if (created) {
+        workersSub = created;
+        break;
+      }
+      if (!isWorkersSubdomainTaken(createRes)) break;
+      log(`Поддомен «${candidate}» уже занят, пробуем другой…`, 'info');
+    }
+    if (!workersSub) {
+      const reason = cloudflareErrorText(lastCreate || subRes);
+      const permission = lastCreate && (lastCreate.status === 403
+        || /permission|not authorized|unauthorized|authentication|forbidden/i.test(cloudflareErrorText(lastCreate)));
+      throw new SetupError(`Не удалось определить или создать workers.dev-поддомен (${reason}).`, [
+        permission
+          ? 'Нужно право Account → Workers Scripts → Edit (Workers Scripts: Write).'
+          : `Можно создать поддомен вручную: откройте Workers & Pages в Cloudflare (${WORKERS_PAGE_URL}) — при первом открытии поддомен создаётся сам, — затем повторите настройку.`,
+        `Проверьте права токена: ${TOKEN_PAGE_URL}`,
+      ]);
+    }
+    log(`Создан workers.dev-поддомен: ${workersSub}`, 'ok');
   }
   const signalingUrl = buildWorkerUrl(workerName, workersSub);
   if (!signalingUrl) throw new SetupError('Не удалось собрать адрес Worker.');
