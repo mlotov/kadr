@@ -6,6 +6,7 @@
 //   * версию приложения.
 // Захват экрана, WebRTC, сигнализация и интерфейс — на стороне фронтенда.
 
+mod firewall;
 mod setup;
 
 use serde::Serialize;
@@ -256,7 +257,9 @@ pub fn run() {
             list_capture_sources,
             open_url,
             setup::cloudflare_request,
-            setup::gh_run
+            setup::gh_run,
+            firewall::firewall_status,
+            firewall::firewall_allow
         ])
         .run(tauri::generate_context!())
         .expect("Не удалось запустить Screen Share Desktop");

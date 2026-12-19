@@ -50,6 +50,17 @@
         </p>
         <div id="captureWarn" class="notice warn" hidden></div>
 
+        <!-- Предупреждение о брандмауэре Windows: без разрешающего правила
+             входящие подключения зрителей к WebView2 блокируются. -->
+        <div id="firewallBox" class="notice warn firewall-box" hidden>
+          <div id="firewallTitle" class="firewall-title"></div>
+          <div id="firewallText" class="firewall-text"></div>
+          <div class="btn-row firewall-actions">
+            <button id="btnFirewallAllow" class="btn primary small" type="button">Разрешить входящие подключения</button>
+            <button id="btnFirewallCheck" class="btn ghost small" type="button">Проверить снова</button>
+          </div>
+        </div>
+
         <details class="sources" id="sourcesBox">
           <summary>Мониторы и окна для подсказки <span id="sourcesCount" class="chip"></span></summary>
           <p class="hint">
@@ -186,12 +197,13 @@
           <dt>Потери</dt><dd id="diagLoss">—</dd>
           <dt>Тип соединения</dt><dd id="diagPath">—</dd>
           <dt>Кодек</dt><dd id="diagCodec">—</dd>
+          <dt>ICE-кандидаты (отпр. / получ.)</dt><dd id="diagIce">—</dd>
           <dt>Последняя ошибка</dt><dd id="diagError" class="diag-error">—</dd>
         </dl>
         <p class="hint">
           STUN помогает установить прямое соединение. Если сеть блокирует WebRTC
-          (строгий файрвол, CGNAT, запрет UDP), P2P не поднимется — приложение
-          сообщит об этом, платный TURN-ретранслятор не используется.
+          (брандмауэр Windows, строгий файрвол, CGNAT, запрет UDP), P2P не поднимется —
+          приложение сообщит об этом, платный TURN-ретранслятор не используется.
         </p>
       </div>
     </section>

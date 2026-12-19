@@ -42,6 +42,44 @@ export function iceCandidateInit(pc, candidate) {
   return { candidate: cand, sdpMid: '0', sdpMLineIndex: 0 };
 }
 
+/* Тип ICE-кандидата из строки "candidate:... typ host|srflx|prflx|relay". */
+export function candidateType(candidate) {
+  const m = /\btyp\s+([a-z0-9]+)/i.exec(String(candidate || ''));
+  return m ? m[1].toLowerCase() : '';
+}
+
+/* Счётчики кандидатов по типам для диагностики соединения. */
+export function addCandidateToCounts(counts, candidate) {
+  if (!counts) return;
+  const type = candidateType(candidate);
+  if (!type) return;
+  counts[type] = (counts[type] || 0) + 1;
+}
+
+/* Учитывает кандидатов, переданных прямо в SDP (a=candidate:...). */
+export function addSdpCandidatesToCounts(counts, sdp) {
+  if (!counts || typeof sdp !== 'string' || !sdp) return;
+  for (const raw of sdp.split(/\r?\n/)) {
+    const line = raw.trim();
+    if (line.startsWith('a=candidate:')) addCandidateToCounts(counts, line.slice(2));
+  }
+}
+
+/* Человекочитаемая сводка: "host×2, srflx×1". */
+export function formatCandidateCounts(counts) {
+  if (!counts) return '';
+  const order = ['host', 'srflx', 'prflx', 'relay'];
+  const rank = (k) => {
+    const i = order.indexOf(k);
+    return i < 0 ? order.length : i;
+  };
+  return Object.keys(counts)
+    .filter((k) => counts[k] > 0)
+    .sort((a, b) => rank(a) - rank(b) || a.localeCompare(b))
+    .map((k) => `${k}×${counts[k]}`)
+    .join(', ');
+}
+
 /* Пытается добавить кандидата, пробуя несколько допустимых вариантов.
    Возвращает true, если кандидат принят (или уже устарел — не ошибка). */
 export async function addRemoteIceCandidate(pc, candidate) {

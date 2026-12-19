@@ -83,6 +83,36 @@ export async function ghRun(args, input) {
   }
 }
 
+/* Брандмауэр Windows: состояние правила для входящих WebRTC-подключений
+   к msedgewebview2.exe и его добавление (с запросом UAC). В браузере —
+   заглушка «не поддерживается». */
+export async function firewallStatus() {
+  try {
+    const st = await invoke('firewall_status');
+    if (!st || typeof st !== 'object') return { supported: false, allowed: false, exePath: '', rules: [], detail: '' };
+    return {
+      supported: !!st.supported,
+      allowed: !!st.allowed,
+      exePath: String(st.exePath || ''),
+      rules: Array.isArray(st.rules) ? st.rules.map(String) : [],
+      detail: String(st.detail || ''),
+    };
+  } catch (e) {
+    return { supported: false, allowed: false, exePath: '', rules: [], detail: String((e && e.message) || e || '') };
+  }
+}
+
+/* Добавляет правила брандмауэра (UDP и TCP, профили Private/Public).
+   Никогда не бросает: возвращает { ok, status?, error? }. */
+export async function firewallAllow() {
+  try {
+    const st = await invoke('firewall_allow');
+    return { ok: true, status: st };
+  } catch (e) {
+    return { ok: false, error: String((e && e.message) || e || 'Не удалось добавить правило брандмауэра') };
+  }
+}
+
 /* Открыть ссылку в системном браузере. В обычном браузере — новая вкладка. */
 export async function openUrl(url) {
   const lower = String(url || '').toLowerCase();

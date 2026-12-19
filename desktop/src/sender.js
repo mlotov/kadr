@@ -19,7 +19,9 @@ import {
 import { buildInviteUrl, isValidRoomId, isValidToken } from '../shared/protocol/invite.js';
 import { normalizeSignalingBase } from '../shared/protocol/signaling.js';
 import { normalizeBaseUrl } from '../shared/protocol/invite.js';
-import { addRemoteIceCandidate } from '../shared/webrtc/ice.js';
+import {
+  addRemoteIceCandidate, addCandidateToCounts, formatCandidateCounts,
+} from '../shared/webrtc/ice.js';
 import { validateSettings } from './settings.js';
 import { acquireDisplay, acquireMic } from './capture.js';
 import {
@@ -343,6 +345,9 @@ export class HostSession {
         qualityLabel: e && e.qualityLabel ? e.qualityLabel : '',
         stats: e && e.lastStats ? e.lastStats : null,
         iceRestarts: e ? e.iceRestarts : 0,
+        iceSent: e ? formatCandidateCounts(e.sentIce) : '',
+        iceRecv: e ? formatCandidateCounts(e.recvIce) : '',
+        iceErrors: e ? e.iceErrors : 0,
       });
     }
     const order = { connected: 0, connecting: 1, new: 2 };
@@ -379,6 +384,9 @@ export class HostSession {
       remoteType: s ? s.remoteType : '',
       codec: s && s.codec ? s.codec : '',
       qualityLabel: primary ? primary.qualityLabel : '',
+      iceSent: primary ? formatCandidateCounts(primary.sentIce) : '',
+      iceRecv: primary ? formatCandidateCounts(primary.recvIce) : '',
+      iceErrors: primary ? primary.iceErrors : 0,
       lastError: this.lastError || (primary && primary.lastError) || '',
       viewers,
     };
@@ -635,14 +643,17 @@ export class HostSession {
       lastStats: null, prevStats: null, lastError: '',
       iceRestarts: 0, restartAttempts: 0, iceTimer: 0, disconnectTimer: 0, offerTimer: 0,
       videoSender: null, micSender: null, screenAudioSender: null,
+      sentIce: {}, recvIce: {}, recvIceSeen: new Set(), iceErrors: 0,
     };
     this.peers.set(viewerId, entry);
 
     pc.onicecandidate = (ev) => {
       if (entry.closed || this.peers.get(viewerId) !== entry) return;
       const candidate = ev.candidate && ev.candidate.candidate ? ev.candidate.candidate : null;
+      if (candidate) addCandidateToCounts(entry.sentIce, candidate);
       this.sendSignal(buildIce(candidate, viewerId));
     };
+    pc.onicecandidateerror = () => { entry.iceErrors++; };
 
     const dc = pc.createDataChannel('control', { ordered: true });
     entry.dc = dc;
@@ -679,7 +690,6 @@ export class HostSession {
 
     pc.onconnectionstatechange = () => this.onPeerState(entry);
     pc.oniceconnectionstatechange = () => this.onPeerState(entry);
-    pc.onicecandidateerror = () => { /* отдельные STUN-ошибки не мешают соединению */ };
 
     // Начальные параметры кодирования под выбранное качество (без уведомления:
     // зритель сам пришлёт желаемый профиль, как только откроется DataChannel).
@@ -722,7 +732,7 @@ export class HostSession {
       // пробуем начать согласование заново (новый peer + offer).
       if (this.ws && this.ws.isOpen) {
         if ((entry.offerAttempt || 0) >= 2) {
-          entry.lastError = 'Зритель не ответил на предложение соединения (возможно, сеть блокирует WebRTC).';
+          entry.lastError = 'Зритель не ответил на предложение соединения (возможно, сеть или брандмауэр Windows блокируют WebRTC).';
           this.emit('state');
           return;
         }
@@ -740,6 +750,7 @@ export class HostSession {
     try {
       if (pc.signalingState !== 'have-local-offer') return;
       await pc.setRemoteDescription({ type: 'answer', sdp });
+      this.recordRemoteSdp(entry, sdp);
       if (entry.offerTimer) { clearTimeout(entry.offerTimer); entry.offerTimer = 0; }
       const queued = entry.pendingRemoteIce.splice(0);
       for (const c of queued) await this.addRemoteIce(entry, c);
@@ -753,9 +764,28 @@ export class HostSession {
     }
   }
 
+  /* Учитывает кандидатов, пришедших в SDP ответа, без двойного счёта
+     с trickle-кандидатами (одинаковые строки пропускаем). */
+  recordRemoteSdp(entry, sdp) {
+    if (!entry || typeof sdp !== 'string' || !sdp) return;
+    for (const raw of sdp.split(/\r?\n/)) {
+      const line = raw.trim();
+      if (line.startsWith('a=candidate:')) this.recordRemoteCandidate(entry, line.slice(2));
+    }
+  }
+
+  recordRemoteCandidate(entry, candidate) {
+    if (!entry || !candidate) return;
+    const text = String(candidate).trim().replace(/^a=/, '');
+    if (!text || entry.recvIceSeen.has(text) || entry.recvIceSeen.size >= 128) return;
+    entry.recvIceSeen.add(text);
+    addCandidateToCounts(entry.recvIce, text);
+  }
+
   async onPeerRemoteIce(entry, candidate) {
     if (entry.closed) return;
     if (!candidate) return; // конец сбора кандидатов
+    this.recordRemoteCandidate(entry, candidate);
     const pc = entry.pc;
     if (!pc || !pc.remoteDescription || pc.signalingState === 'have-local-offer') {
       if (entry.pendingRemoteIce.length < 64) entry.pendingRemoteIce.push(candidate);
@@ -798,7 +828,7 @@ export class HostSession {
     }
     if (changed) {
       if (st === 'connected') this.emit('toast', { text: `${entry.name || 'Зритель'} подключился — видео идёт напрямую (P2P).`, kind: 'ok' });
-      if (st === 'failed') this.emit('toast', { text: `${entry.name || 'Зритель'}: соединение не установилось. Возможна блокировка WebRTC в сети.`, kind: 'error' });
+      if (st === 'failed') this.emit('toast', { text: `${entry.name || 'Зритель'}: соединение не установилось. Разрешите входящие подключения в брандмауэре Windows или проверьте сеть (WebRTC может блокироваться).`, kind: 'error' });
       this.emit('state');
     }
   }

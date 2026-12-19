@@ -350,7 +350,7 @@ function scheduleFreshConnection(delayMs) {
     if (st === 'connected') return;
     freshAttempts++;
     if (freshAttempts > 6) {
-      fatal('Соединение потеряно', 'Не удалось восстановить связь с отправителем. Проверьте интернет и попробуйте снова.', { kind: 'error', retry: true });
+      fatal('Соединение не установилось', 'Не удалось установить прямое соединение с отправителем. Проверьте, что на компьютере разрешены входящие подключения в брандмауэре Windows и что сеть не блокирует WebRTC (UDP). Можно переключиться на другую сеть и повторить.', { kind: 'error', retry: true });
       return;
     }
     resetPeer();

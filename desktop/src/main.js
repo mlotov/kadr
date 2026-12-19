@@ -8,7 +8,9 @@ import { normalizeBaseUrl } from '../shared/protocol/invite.js';
 import { loadSettings, saveSettings } from './settings.js';
 import { HostSession } from './sender.js';
 import { WatchSession } from './watch.js';
-import { appVersion, openUrl, isTauri, cloudflareRequest, ghRun } from './tauri.js';
+import {
+  appVersion, openUrl, isTauri, cloudflareRequest, ghRun, firewallStatus, firewallAllow,
+} from './tauri.js';
 import { runCloudflareSetup, validateSetupInput } from '../shared/setup/app-setup.js';
 import { renderQr } from './qr.js';
 import { isCaptureSupported, getSources, listAudioDevices } from './capture.js';
@@ -26,6 +28,11 @@ const el = {
   btnStart: $('btnStart'),
   btnStop: $('btnStop'),
   captureWarn: $('captureWarn'),
+  firewallBox: $('firewallBox'),
+  firewallTitle: $('firewallTitle'),
+  firewallText: $('firewallText'),
+  btnFirewallAllow: $('btnFirewallAllow'),
+  btnFirewallCheck: $('btnFirewallCheck'),
 
   sourcesBox: $('sourcesBox'),
   sourcesCount: $('sourcesCount'),
@@ -69,6 +76,7 @@ const el = {
   diagLoss: $('diagLoss'),
   diagPath: $('diagPath'),
   diagCodec: $('diagCodec'),
+  diagIce: $('diagIce'),
   diagError: $('diagError'),
 
   settingsDialog: $('settingsDialog'),
@@ -126,7 +134,7 @@ const el = {
 
 const DIAG_IDS = [
   'diagRoomState', 'diagWebrtc', 'diagResolution', 'diagFps', 'diagBitrate',
-  'diagRtt', 'diagJitter', 'diagLoss', 'diagPath', 'diagCodec', 'diagError',
+  'diagRtt', 'diagJitter', 'diagLoss', 'diagPath', 'diagCodec', 'diagIce', 'diagError',
 ];
 
 let settings = loadSettings(BUILD_CONFIG);
@@ -328,6 +336,9 @@ function formatDiag(d) {
       ? (s.path === 'TURN' ? 'TURN (ретранслятор)' : `P2P (${s.localType || '?'} → ${s.remoteType || '?'})`)
       : '—',
     diagCodec: s.codec || '—',
+    diagIce: (s.iceSent || s.iceRecv || s.iceErrors)
+      ? `отпр.: ${s.iceSent || '—'} · получ.: ${s.iceRecv || '—'}${s.iceErrors ? ` · ошибок STUN: ${s.iceErrors}` : ''}`
+      : '—',
     diagError: s.lastError || '—',
   };
 }
@@ -385,6 +396,9 @@ function renderViewers(list, maxViewers) {
       if (v.stats.path) parts.push(v.stats.path);
     }
     if (v.iceRestarts > 0) parts.push(`ICE-рестартов: ${v.iceRestarts}`);
+    if (v.state !== 'connected' && (v.iceSent || v.iceRecv)) {
+      parts.push(`ICE отпр.: ${v.iceSent || '—'} / получ.: ${v.iceRecv || '—'}${v.iceErrors ? ` (ошибок STUN: ${v.iceErrors})` : ''}`);
+    }
     sub.textContent = parts.join(' · ');
     info.appendChild(sub);
     item.appendChild(info);
@@ -466,6 +480,7 @@ function onHostEvent(type, payload) {
   switch (type) {
     case 'state':
       renderHost();
+      if (host.active && host.getViewers().some((v) => v.state === 'failed')) maybeRefreshFirewallForFailed();
       break;
     case 'status':
       if (payload) setHostStatus(payload.text || '', payload.kind || 'work');
@@ -508,6 +523,115 @@ const host = new HostSession({
   getSettings: () => settings,
   getSources: () => sources,
 });
+
+/* ------------------------- Брандмауэр Windows ------------------------- */
+/* Без разрешающего правила брандмауэра входящие UDP/TCP-подключения
+   зрителей к msedgewebview2.exe блокируются (особенно в общедоступной
+   сети Wi-Fi). Правило добавляется только по кнопке и с подтверждением
+   администратора Windows. */
+
+let firewallState = {
+  supported: false, allowed: false, failed: false, busy: false, loading: false,
+  detail: '', allowError: '', checkedAt: 0,
+};
+let firewallCheckToken = 0;
+
+function renderFirewall() {
+  const box = el.firewallBox;
+  if (!box) return;
+  const st = firewallState;
+  if (!st.supported) { box.hidden = true; return; }
+  if (!st.busy && st.allowed && !st.allowError) { box.hidden = true; return; }
+  box.hidden = false;
+  box.className = 'notice firewall-box ' + (st.failed || st.allowError ? 'error' : 'warn');
+  el.btnFirewallAllow.hidden = false;
+  el.btnFirewallCheck.hidden = false;
+  el.btnFirewallAllow.disabled = st.busy || st.loading;
+  el.btnFirewallCheck.disabled = st.busy || st.loading;
+  if (st.busy) {
+    el.firewallTitle.textContent = 'Ожидание подтверждения администратора…';
+    el.firewallText.textContent = 'Подтвердите запрос Windows (UAC), чтобы разрешить входящие подключения для WebView2. Если окно запроса не появилось — проверьте панель задач.';
+    el.btnFirewallAllow.textContent = 'Ожидание…';
+    return;
+  }
+  el.btnFirewallAllow.textContent = 'Разрешить входящие подключения';
+  if (st.allowError) {
+    el.firewallTitle.textContent = 'Входящие подключения пока заблокированы';
+    el.firewallText.textContent = `${st.allowError} Без разрешающего правила брандмауэра зрители с других устройств подключиться не смогут.`;
+    return;
+  }
+  if (st.failed) {
+    el.firewallTitle.textContent = 'Не удалось проверить брандмауэр Windows';
+    el.firewallText.textContent = `${st.detail || 'Проверка недоступна.'} Можно всё равно попробовать разрешить входящие подключения.`;
+    return;
+  }
+  el.firewallTitle.textContent = 'Брандмауэр Windows блокирует входящие подключения';
+  el.firewallText.textContent = 'Зрители на телефоне или другом компьютере не смогут подключиться, пока Windows не пропускает входящие UDP/TCP к WebView2. Нажмите кнопку и подтвердите запрос администратора — правило затронет только msedgewebview2.exe этого приложения.';
+}
+
+async function refreshFirewallStatus({ silent = false } = {}) {
+  if (firewallState.busy) return firewallState;
+  const token = ++firewallCheckToken;
+  firewallState.loading = true;
+  renderFirewall();
+  const st = await firewallStatus();
+  if (token !== firewallCheckToken) return firewallState;
+  const wasAllowed = firewallState.allowed;
+  firewallState = {
+    ...firewallState,
+    loading: false,
+    supported: st.supported,
+    allowed: st.allowed,
+    failed: st.supported && !st.allowed && !!st.detail,
+    detail: st.detail,
+    allowError: st.allowed ? '' : firewallState.allowError,
+    checkedAt: Date.now(),
+  };
+  renderFirewall();
+  if (!silent && st.supported) {
+    if (st.allowed && !wasAllowed) showToast('Входящие подключения для WebView2 разрешены в брандмауэре Windows.', 'ok', 4000);
+    else if (st.allowed) showToast('Правило брандмауэра Windows на месте: входящие подключения разрешены.', 'ok', 3000);
+    else if (!firewallState.failed) showToast('Брандмауэр Windows всё ещё блокирует входящие подключения.', 'info', 3500);
+  }
+  return firewallState;
+}
+
+async function allowFirewall() {
+  if (firewallState.busy) return;
+  firewallState.busy = true;
+  firewallState.allowError = '';
+  renderFirewall();
+  const res = await firewallAllow();
+  firewallState.busy = false;
+  if (res.ok && res.status) {
+    firewallState = {
+      supported: true,
+      allowed: !!res.status.allowed,
+      failed: false,
+      busy: false,
+      loading: false,
+      detail: String(res.status.detail || ''),
+      allowError: '',
+      checkedAt: Date.now(),
+    };
+    renderFirewall();
+    if (firewallState.allowed) {
+      showToast('Готово: входящие подключения для WebView2 разрешены в брандмауэре Windows. Теперь зритель может подключиться.', 'ok', 6000);
+    } else {
+      showToast('Правило добавлено, но Windows его пока не видит. Нажмите «Проверить снова».', 'info', 5000);
+    }
+  } else {
+    firewallState.allowError = res.error || 'Не удалось добавить правило брандмауэра.';
+    renderFirewall();
+  }
+}
+
+function maybeRefreshFirewallForFailed() {
+  if (firewallState.busy || firewallState.loading) return;
+  if (!firewallState.supported) return;
+  if (Date.now() - firewallState.checkedAt < 8000) return;
+  refreshFirewallStatus({ silent: true });
+}
 
 /* ------------------------- Приглашение ------------------------- */
 
@@ -1017,8 +1141,16 @@ async function toggleWatchFullscreen() {
 
 function bind() {
   // Запуск и остановка трансляции.
-  el.btnStart.addEventListener('click', () => { host.start(); });
+  el.btnStart.addEventListener('click', () => {
+    host.start();
+    // Перепроверяем брандмауэр при каждом запуске: после обновления
+    // WebView2 путь к msedgewebview2.exe меняется, и старое правило
+    // перестаёт действовать.
+    refreshFirewallStatus({ silent: true });
+  });
   el.btnStop.addEventListener('click', () => { host.stop('user'); });
+  el.btnFirewallAllow.addEventListener('click', () => { allowFirewall(); });
+  el.btnFirewallCheck.addEventListener('click', () => { refreshFirewallStatus(); });
 
   el.btnRefreshSources.addEventListener('click', () => { refreshSources(); });
   el.btnRefreshDevices.addEventListener('click', async () => { await refreshDevices(); showToast('Список устройств обновлён.', 'info', 2500); });
@@ -1160,6 +1292,8 @@ async function init() {
   // Список источников и устройств подгружаем параллельно.
   refreshSources();
   refreshDevices();
+  // Проверка брандмауэра Windows (в браузере/не-Windows — не поддерживается).
+  refreshFirewallStatus({ silent: true });
 }
 
 init();

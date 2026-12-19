@@ -6,7 +6,9 @@ import {
   parseControlMessage, buildQualityRequest, buildHello,
 } from '../shared/protocol/control.js';
 import { PROTOCOL_VERSION, DEFAULT_STUN } from '../shared/constants/index.js';
-import { addRemoteIceCandidate } from '../shared/webrtc/ice.js';
+import {
+  addRemoteIceCandidate, addCandidateToCounts, formatCandidateCounts,
+} from '../shared/webrtc/ice.js';
 
 export function pcState(pc) {
   if (!pc) return 'closed';
@@ -39,6 +41,41 @@ export class ViewerPeer {
     this.lastStats = null;
     this.prev = null;
     this.closed = false;
+    this.ice = { local: {}, remote: {}, remoteSeen: new Set(), errors: [] };
+  }
+
+  recordLocalCandidate(candidate) {
+    if (!candidate) return;
+    addCandidateToCounts(this.ice.local, candidate);
+  }
+
+  recordRemoteCandidate(candidate) {
+    if (!candidate) return;
+    const text = String(candidate).trim().replace(/^a=/, '');
+    if (!text || this.ice.remoteSeen.has(text)) return;
+    if (this.ice.remoteSeen.size >= 128) return;
+    this.ice.remoteSeen.add(text);
+    addCandidateToCounts(this.ice.remote, text);
+  }
+
+  recordRemoteSdp(sdp) {
+    if (typeof sdp !== 'string' || !sdp) return;
+    for (const raw of sdp.split(/\r?\n/)) {
+      const line = raw.trim();
+      if (line.startsWith('a=candidate:')) this.recordRemoteCandidate(line.slice(2));
+    }
+  }
+
+  /* Сводка ICE для диагностики: какие кандидаты собраны и получены,
+     были ли ошибки сбора (например, STUN недоступен в сети). */
+  iceDiagnostics() {
+    const errors = this.ice.errors.slice(0, 8);
+    return {
+      local: formatCandidateCounts(this.ice.local),
+      remote: formatCandidateCounts(this.ice.remote),
+      errors,
+      text: `локальные: ${formatCandidateCounts(this.ice.local) || '—'}; удалённые: ${formatCandidateCounts(this.ice.remote) || '—'}${errors.length ? `; ошибок сбора: ${this.ice.errors.length}` : ''}`,
+    };
   }
 
   ensurePc() {
@@ -51,10 +88,23 @@ export class ViewerPeer {
     this.pc = pc;
     this.pendingIce = [];
     this.prev = null;
+    this.ice = { local: {}, remote: {}, remoteSeen: new Set(), errors: [] };
 
     pc.onicecandidate = (ev) => {
       if (this.pc !== pc) return;
-      this.sendIce(ev.candidate && ev.candidate.candidate ? ev.candidate.candidate : null);
+      const candidate = ev.candidate && ev.candidate.candidate ? ev.candidate.candidate : null;
+      this.recordLocalCandidate(candidate);
+      this.sendIce(candidate);
+    };
+    pc.onicecandidateerror = (ev) => {
+      if (this.pc !== pc) return;
+      if (this.ice.errors.length >= 8) return;
+      this.ice.errors.push({
+        errorCode: Number(ev && ev.errorCode) || 0,
+        errorText: String((ev && ev.errorText) || ''),
+        url: String((ev && ev.url) || ''),
+        hostCandidate: String((ev && ev.hostCandidate) || ''),
+      });
     };
     pc.ontrack = (ev) => {
       if (this.pc !== pc) return;
@@ -103,10 +153,14 @@ export class ViewerPeer {
     const pc = this.ensurePc();
     try {
       await pc.setRemoteDescription({ type: 'offer', sdp });
-      await this.flushIce();
+      this.recordRemoteSdp(sdp);
       const answer = await pc.createAnswer();
       await pc.setLocalDescription(answer);
       this.sendAnswer(pc.localDescription.sdp);
+      // Кандидаты, пришедшие раньше offer, добавляем только после того,
+      // как установлено и удалённое, и локальное описание (так безопаснее
+      // для Safari/WebKit: addIceCandidate не вызывается до setLocalDescription).
+      await this.flushIce();
     } catch (err) {
       // Например, пришёл offer для нового соединения, а старое ещё живо.
       if (pc.signalingState !== 'stable') {
@@ -121,14 +175,16 @@ export class ViewerPeer {
   async handleOfferFresh(sdp) {
     const pc = this.ensurePc();
     await pc.setRemoteDescription({ type: 'offer', sdp });
-    await this.flushIce();
+    this.recordRemoteSdp(sdp);
     const answer = await pc.createAnswer();
     await pc.setLocalDescription(answer);
     this.sendAnswer(pc.localDescription.sdp);
+    await this.flushIce();
   }
 
   async handleIce(candidate) {
     if (!candidate) return; // end-of-candidates
+    this.recordRemoteCandidate(candidate);
     const pc = this.pc;
     if (!pc || !pc.remoteDescription) {
       if (this.pendingIce.length < 64) this.pendingIce.push(candidate);

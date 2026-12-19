@@ -166,6 +166,11 @@ input[type="checkbox"] { accent-color: var(--accent); width: 16px; height: 16px;
 .notice.ok { background: #0f2e2a; border: 1px solid #1f6b57; color: #b6f5e3; }
 .notice.error { background: #35161f; border: 1px solid #843344; color: #ffd0d8; }
 
+.firewall-box { display: flex; flex-direction: column; gap: 8px; }
+.firewall-title { font-weight: 700; }
+.firewall-text { color: inherit; opacity: 0.94; }
+.firewall-actions { margin-top: 2px; }
+
 .chip {
   display: inline-flex; align-items: center; gap: 4px;
   font-size: 11.5px; font-weight: 700; letter-spacing: 0.05em;
