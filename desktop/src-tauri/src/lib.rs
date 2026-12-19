@@ -6,6 +6,8 @@
 //   * версию приложения.
 // Захват экрана, WebRTC, сигнализация и интерфейс — на стороне фронтенда.
 
+mod setup;
+
 use serde::Serialize;
 use tauri::WebviewWindow;
 
@@ -249,7 +251,13 @@ fn collect_windows() -> Vec<CaptureSource> {
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
-        .invoke_handler(tauri::generate_handler![app_version, list_capture_sources, open_url])
+        .invoke_handler(tauri::generate_handler![
+            app_version,
+            list_capture_sources,
+            open_url,
+            setup::cloudflare_request,
+            setup::gh_run
+        ])
         .run(tauri::generate_context!())
         .expect("Не удалось запустить Screen Share Desktop");
 }

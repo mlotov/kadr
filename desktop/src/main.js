@@ -8,7 +8,8 @@ import { normalizeBaseUrl } from '../shared/protocol/invite.js';
 import { loadSettings, saveSettings } from './settings.js';
 import { HostSession } from './sender.js';
 import { WatchSession } from './watch.js';
-import { appVersion, openUrl } from './tauri.js';
+import { appVersion, openUrl, isTauri, cloudflareRequest, ghRun } from './tauri.js';
+import { runCloudflareSetup, validateSetupInput } from '../shared/setup/app-setup.js';
 import { renderQr } from './qr.js';
 import { isCaptureSupported, getSources, listAudioDevices } from './capture.js';
 
@@ -83,6 +84,13 @@ const el = {
   btnHelpReadme: $('btnHelpReadme'),
   btnCheckConnection: $('btnCheckConnection'),
   settingsCheckResult: $('settingsCheckResult'),
+  setCfToken: $('setCfToken'),
+  setCfAccount: $('setCfAccount'),
+  btnAppSetup: $('btnAppSetup'),
+  btnHelpGh: $('btnHelpGh'),
+  settingsSetupStatus: $('settingsSetupStatus'),
+  setupRepoName: $('setupRepoName'),
+  btnSettingsSave: $('btnSettingsSave'),
 
   watchScreen: $('watchScreen'),
   watchVideo: $('watchVideo'),
@@ -522,12 +530,18 @@ async function copyText(text, input) {
 
 /* ------------------------- Настройки ------------------------- */
 
+let appSetupBusy = false;
+
 function openSettings() {
   el.setSignaling.value = settings.signalingBaseUrl || '';
   el.setViewer.value = settings.viewerBaseUrl || '';
+  el.setCfToken.value = '';
+  el.setCfAccount.value = '';
+  el.setupRepoName.textContent = settingsRepo();
   el.settingsError.hidden = true;
   el.settingsError.textContent = '';
   setCheckResult('', '');
+  if (!appSetupBusy) setupStatusReset();
   if (typeof el.settingsDialog.showModal === 'function') {
     if (!el.settingsDialog.open) el.settingsDialog.showModal();
   } else {
@@ -536,6 +550,7 @@ function openSettings() {
 }
 
 function closeSettings() {
+  if (appSetupBusy) return;
   if (typeof el.settingsDialog.close === 'function') el.settingsDialog.close();
   else el.settingsDialog.removeAttribute('open');
 }
@@ -587,6 +602,7 @@ function settingsHelpUrls() {
     secrets: `https://github.com/${repo}/settings/secrets/actions`,
     variables: `https://github.com/${repo}/settings/variables/actions`,
     readme: `https://github.com/${repo}/blob/main/README.md`,
+    gh: 'https://cli.github.com/',
   };
 }
 
@@ -689,6 +705,112 @@ async function checkConnectionFromDialog() {
   } finally {
     el.btnCheckConnection.disabled = false;
     el.btnCheckConnection.textContent = label || 'Проверить подключение';
+  }
+}
+
+/* ------------------------- Автоматическая настройка Cloudflare/GitHub ------------------------- */
+
+function setupStatusReset() {
+  el.settingsSetupStatus.hidden = true;
+  el.settingsSetupStatus.textContent = '';
+  el.settingsSetupStatus.className = 'setup-status';
+}
+
+function setupStatusLine(text, kind = '') {
+  const prefixes = { ok: '✓ ', warn: '! ', error: '✗ ', hint: '   ', info: '• ', step: '' };
+  const prefix = Object.prototype.hasOwnProperty.call(prefixes, kind) ? prefixes[kind] : '• ';
+  const line = prefix + String(text || '');
+  let next = el.settingsSetupStatus.textContent;
+  if (kind === 'step' && next) next += '\n';
+  next += line + '\n';
+  el.settingsSetupStatus.textContent = next;
+  el.settingsSetupStatus.hidden = false;
+  el.settingsSetupStatus.className = 'setup-status' + (kind === 'error' ? ' error' : '');
+  el.settingsSetupStatus.scrollTop = el.settingsSetupStatus.scrollHeight;
+}
+
+function setAppSetupBusy(busy) {
+  appSetupBusy = busy;
+  el.btnAppSetup.disabled = busy;
+  el.btnAppSetup.textContent = busy ? 'Настраиваем…' : 'Настроить автоматически';
+  el.setCfToken.disabled = busy;
+  el.setCfAccount.disabled = busy;
+  el.btnSettingsCancel.disabled = busy;
+  el.btnSettingsSave.disabled = busy;
+}
+
+function applySetupUrls(signalingUrl, viewerUrl) {
+  const sig = normalizeSignalingBase(signalingUrl);
+  const viewer = normalizeBaseUrl(viewerUrl);
+  if (!sig || !viewer) return false;
+  const sigChanged = sig !== settings.signalingBaseUrl;
+  settings.signalingBaseUrl = sig;
+  settings.viewerBaseUrl = viewer;
+  persist();
+  if (sigChanged && host.active) {
+    showToast('Новый адрес сервера сигнализации начнёт действовать со следующей трансляции.', 'info', 5000);
+    host.rebuildInvite && host.rebuildInvite();
+  }
+  return true;
+}
+
+async function runAppSetup() {
+  if (appSetupBusy) return;
+  el.settingsError.hidden = true;
+  el.settingsError.textContent = '';
+  if (!isTauri()) {
+    el.settingsError.textContent = 'Автоматическая настройка работает только в приложении Screen Share Desktop (не в браузере).';
+    el.settingsError.hidden = false;
+    return;
+  }
+  const token = el.setCfToken.value.trim();
+  const accountId = el.setCfAccount.value.trim();
+  const inputError = validateSetupInput(token, accountId);
+  if (inputError) {
+    el.settingsError.textContent = inputError;
+    el.settingsError.hidden = false;
+    return;
+  }
+
+  setupStatusReset();
+  setCheckResult('', '');
+  setAppSetupBusy(true);
+  try {
+    const result = await runCloudflareSetup({
+      token,
+      accountId,
+      repo: settingsRepo(),
+      cf: (args) => cloudflareRequest(args),
+      gh: (args, input) => ghRun(args, input),
+      log: (text, kind) => setupStatusLine(text, kind),
+      checkSignaling: checkSignalingUrl,
+      checkViewer: checkViewerUrl,
+      onUrls: ({ signalingUrl, viewerUrl }) => {
+        el.setSignaling.value = signalingUrl;
+        el.setViewer.value = viewerUrl;
+      },
+    });
+    el.setSignaling.value = result.signalingUrl;
+    el.setViewer.value = result.viewerUrl;
+    applySetupUrls(result.signalingUrl, result.viewerUrl);
+    el.setCfToken.value = '';
+    el.setCfAccount.value = '';
+    if (result.warnings.length) {
+      setupStatusLine('Готово! Адреса вписаны в настройки и сохранены. Есть предупреждения — смотрите выше.', 'warn');
+      showToast('Настройка завершена с предупреждениями — адреса сохранены.', 'info', 6000);
+    } else {
+      setupStatusLine('Готово! Адреса вписаны в настройки и сохранены.', 'ok');
+      showToast('Cloudflare и GitHub настроены — адреса сохранены.', 'ok', 6000);
+    }
+  } catch (e) {
+    const message = e && e.message ? e.message : String(e || 'неизвестная ошибка');
+    setupStatusLine(message, 'error');
+    const hints = e && Array.isArray(e.hints) ? e.hints : [];
+    for (const hint of hints) setupStatusLine(hint, 'hint');
+    el.settingsSetupStatus.className = 'setup-status error';
+    el.settingsSetupStatus.scrollTop = el.settingsSetupStatus.scrollHeight;
+  } finally {
+    setAppSetupBusy(false);
   }
 }
 
@@ -910,7 +1032,10 @@ function bind() {
   el.btnHelpSecrets.addEventListener('click', () => { openHelpPage(settingsHelpUrls().secrets); });
   el.btnHelpVariables.addEventListener('click', () => { openHelpPage(settingsHelpUrls().variables); });
   el.btnHelpReadme.addEventListener('click', () => { openHelpPage(settingsHelpUrls().readme); });
+  el.btnHelpGh.addEventListener('click', () => { openHelpPage(settingsHelpUrls().gh); });
   el.btnCheckConnection.addEventListener('click', () => { checkConnectionFromDialog(); });
+  el.btnAppSetup.addEventListener('click', () => { runAppSetup(); });
+  el.settingsDialog.addEventListener('cancel', (e) => { if (appSetupBusy) e.preventDefault(); });
 
   el.btnCheckUpdate.addEventListener('click', () => { checkForUpdates(); });
 

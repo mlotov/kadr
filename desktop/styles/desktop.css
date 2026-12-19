@@ -267,6 +267,16 @@ input[type="checkbox"] { accent-color: var(--accent); width: 16px; height: 16px;
 #settingsCheckResult { align-self: center; }
 .hint.ok { color: #9ff0e2; }
 
+.setup-status {
+  max-height: 190px; overflow-y: auto;
+  padding: 8px 10px; border: 1px solid #2a3765; border-radius: 10px;
+  background: #0a1026; color: #c9d4f5;
+  font-size: 12px; line-height: 1.45;
+  white-space: pre-wrap; overflow-wrap: anywhere;
+}
+.setup-status.error { border-color: #843344; }
+.setup-help code { color: #cfe0ff; }
+
 /* ---------- Экран просмотра ---------- */
 
 .watch {

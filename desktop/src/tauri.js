@@ -53,6 +53,36 @@ export async function listCaptureSources() {
   }
 }
 
+/* Запрос к Cloudflare API через Rust (у api.cloudflare.com нет CORS-заголовков).
+   Возвращает { status, ok, data, networkError }. Токен передаётся только в памяти. */
+export async function cloudflareRequest({ token, method, path, body }) {
+  return invoke('cloudflare_request', {
+    token: String(token || ''),
+    method: String(method || 'GET'),
+    path: String(path || ''),
+    body: body === undefined ? null : body,
+  });
+}
+
+/* Запуск локального GitHub CLI (gh) через Rust. Никогда не бросает:
+   ошибка запуска возвращается как { ok: false, spawnError: true, stderr }. */
+export async function ghRun(args, input) {
+  try {
+    return await invoke('gh_run', {
+      args: Array.isArray(args) ? args.map(String) : [],
+      input: input === undefined || input === null ? null : String(input),
+    });
+  } catch (e) {
+    return {
+      ok: false,
+      status: -1,
+      stdout: '',
+      stderr: String((e && e.message) || e || 'не удалось запустить gh'),
+      spawnError: true,
+    };
+  }
+}
+
 /* Открыть ссылку в системном браузере. В обычном браузере — новая вкладка. */
 export async function openUrl(url) {
   const lower = String(url || '').toLowerCase();

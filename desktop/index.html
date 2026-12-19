@@ -216,11 +216,36 @@
     </label>
 
     <div class="setup-help">
-      <h3>Где взять адреса</h3>
+      <h3>Автоматическая настройка из приложения</h3>
       <p class="hint">
-        Сервер и сайт разворачиваются один раз из репозитория. Быстрее всего — скрипт
-        <code>npm run setup:cloudflare</code>: он создаст проект Pages, запишет секреты в GitHub,
-        опубликует Worker и сайт и покажет готовые адреса.
+        Вставьте API-токен Cloudflare — приложение проверит его, создаст проект Pages,
+        запишет секреты и переменные в GitHub-репозиторий <code id="setupRepoName">mlotov/kadr</code>,
+        запустит публикацию и впишет готовые адреса в поля выше. Токен не сохраняется на диск.
+        Нужен установленный и авторизованный GitHub CLI (<code>gh auth login</code>).
+      </p>
+      <label class="field">
+        <span>API-токен Cloudflare (не сохраняется)</span>
+        <input id="setCfToken" type="password" placeholder="cfut_…" autocomplete="off" spellcheck="false">
+      </label>
+      <label class="field">
+        <span>Account ID (необязательно)</span>
+        <input id="setCfAccount" type="text" placeholder="определится автоматически" autocomplete="off" spellcheck="false" maxlength="32">
+      </label>
+      <div class="btn-row">
+        <button id="btnAppSetup" class="btn primary" type="button">Настроить автоматически</button>
+        <button id="btnHelpGh" class="btn ghost small" type="button">GitHub CLI (gh)</button>
+      </div>
+      <div id="settingsSetupStatus" class="setup-status" hidden></div>
+    </div>
+
+    <div class="setup-help">
+      <h3>Где взять токен и адреса</h3>
+      <p class="hint">
+        Токен создаётся в Cloudflare: <b>Create Token → Start from scratch</b> (или шаблон
+        «Edit Cloudflare Workers»), затем в блоке <b>Edit Account policy</b> в поиске прав выберите
+        <code>Workers Scripts: Edit</code>, <code>Cloudflare Pages: Edit</code>,
+        <code>Account Settings: Read</code>. Без приложения то же самое делает скрипт
+        <code>npm run setup:cloudflare</code>.
       </p>
       <div class="btn-row">
         <button id="btnHelpToken" class="btn ghost small" type="button">Cloudflare: API-токен</button>
