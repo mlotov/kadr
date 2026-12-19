@@ -509,13 +509,14 @@ async function ensurePagesProject(token, accountId, projectName) {
   const base = `/accounts/${accountId}/pages/projects`;
   let res = await cfRequest(token, `${base}/${projectName}`);
   let created = false;
-  if (!res.ok && res.status === 404) {
+  const isNotFound = !res.ok && (res.status === 404 || /not found|does not exist|no such/i.test(cloudflareErrorText(res)));
+  if (isNotFound) {
     res = await cfRequest(token, base, {
       method: 'POST',
       body: { name: projectName, production_branch: 'main' },
     });
     created = res.ok;
-    if (!res.ok && /already exists|already have/i.test(cloudflareErrorText(res))) {
+    if (!res.ok && /already exists|already have|already in use/i.test(cloudflareErrorText(res))) {
       res = await cfRequest(token, `${base}/${projectName}`);
       created = false;
     }
