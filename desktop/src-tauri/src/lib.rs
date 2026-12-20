@@ -59,7 +59,10 @@ fn status_snapshot(state: &Arc<Mutex<AudioState>>) -> SystemAudioStatus {
         active: st.active,
         format: audio_loopback::format_description().to_string(),
         source: if st.target_pid > 0 {
-            format!("WASAPI process loopback, исключение Kadr/WebView2 (PID {})", st.target_pid)
+            format!(
+                "WASAPI process loopback, исключение Kadr/WebView2 (PID {})",
+                st.target_pid
+            )
         } else {
             "WASAPI process loopback, исключение Kadr/WebView2".to_string()
         },
@@ -110,7 +113,9 @@ fn start_blocking(
     }
 
     let (state_arc, stop_flag) = {
-        let mut rt = runtime.lock().map_err(|_| "Состояние захвата звука недоступно".to_string())?;
+        let mut rt = runtime
+            .lock()
+            .map_err(|_| "Состояние захвата звука недоступно".to_string())?;
         stop_runtime(&mut rt);
         let state = Arc::new(Mutex::new(AudioState {
             active: false,
@@ -134,7 +139,9 @@ fn start_blocking(
                 let _ = ready_tx.send(res);
             };
             let mut on_chunk_fn = |data: &[u8]| -> bool {
-                on_chunk.send(InvokeResponseBody::Raw(data.to_vec())).is_ok()
+                on_chunk
+                    .send(InvokeResponseBody::Raw(data.to_vec()))
+                    .is_ok()
             };
             let mut on_reconnect = |count: u32, reason: &str| {
                 if let Ok(mut st) = worker_state.lock() {
@@ -167,7 +174,9 @@ fn start_blocking(
         .map_err(|e| format!("Не удалось запустить поток захвата звука: {e}"))?;
 
     {
-        let mut rt = runtime.lock().map_err(|_| "Состояние захвата звука недоступно".to_string())?;
+        let mut rt = runtime
+            .lock()
+            .map_err(|_| "Состояние захвата звука недоступно".to_string())?;
         rt.stop = Some(stop_flag.clone());
         rt.join = Some(join);
     }
@@ -277,7 +286,10 @@ fn open_in_browser(url: &str) -> Result<(), String> {
     use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 
     fn wide(s: &str) -> Vec<u16> {
-        OsStr::new(s).encode_wide().chain(std::iter::once(0)).collect()
+        OsStr::new(s)
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect()
     }
 
     let verb = wide("open");
@@ -417,7 +429,12 @@ fn collect_windows() -> Vec<CaptureSource> {
         if title.is_empty() {
             return 1;
         }
-        let mut rect = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+        let mut rect = RECT {
+            left: 0,
+            top: 0,
+            right: 0,
+            bottom: 0,
+        };
         if GetWindowRect(hwnd, &mut rect) == 0 {
             return 1;
         }
@@ -457,18 +474,29 @@ fn collect_windows() -> Vec<CaptureSource> {
             if ok == 0 || size == 0 {
                 return None;
             }
-            let path = OsString::from_wide(&buf[..size as usize]).to_string_lossy().to_string();
+            let path = OsString::from_wide(&buf[..size as usize])
+                .to_string_lossy()
+                .to_string();
             path.rsplit(['\\', '/']).next().map(|s| s.to_string())
         }
     }
 
-    let mut ctx = Ctx { own_pid: std::process::id(), out: Vec::new() };
+    let mut ctx = Ctx {
+        own_pid: std::process::id(),
+        out: Vec::new(),
+    };
     // SAFETY: указатель на ctx валиден на время вызова EnumWindows.
     unsafe {
         EnumWindows(Some(enum_proc), &mut ctx as *mut Ctx as LPARAM);
     }
-    ctx.out.sort_by(|a, b| a.app.to_lowercase().cmp(&b.app.to_lowercase()).then(a.title.to_lowercase().cmp(&b.title.to_lowercase())));
-    ctx.out.dedup_by(|a, b| a.title == b.title && a.app == b.app);
+    ctx.out.sort_by(|a, b| {
+        a.app
+            .to_lowercase()
+            .cmp(&b.app.to_lowercase())
+            .then(a.title.to_lowercase().cmp(&b.title.to_lowercase()))
+    });
+    ctx.out
+        .dedup_by(|a, b| a.title == b.title && a.app == b.app);
     ctx.out
 }
 

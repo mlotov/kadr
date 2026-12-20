@@ -61,15 +61,26 @@ fn base64_encode(data: &[u8]) -> String {
         let n = (b0 << 16) | (b1 << 8) | b2;
         out.push(TABLE[((n >> 18) & 63) as usize] as char);
         out.push(TABLE[((n >> 12) & 63) as usize] as char);
-        out.push(if chunk.len() > 1 { TABLE[((n >> 6) & 63) as usize] as char } else { '=' });
-        out.push(if chunk.len() > 2 { TABLE[(n & 63) as usize] as char } else { '=' });
+        out.push(if chunk.len() > 1 {
+            TABLE[((n >> 6) & 63) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            TABLE[(n & 63) as usize] as char
+        } else {
+            '='
+        });
     }
     out
 }
 
 /* PowerShell -EncodedCommand принимает Base64 от UTF-16LE. */
 fn encode_ps(script: &str) -> String {
-    let bytes: Vec<u8> = script.encode_utf16().flat_map(|u| u.to_le_bytes()).collect();
+    let bytes: Vec<u8> = script
+        .encode_utf16()
+        .flat_map(|u| u.to_le_bytes())
+        .collect();
     base64_encode(&bytes)
 }
 
@@ -139,8 +150,12 @@ fn run_powershell(script: &str, timeout: Duration) -> Result<(i32, String, Strin
             Err(_) => break None,
         }
     };
-    let stdout = String::from_utf8_lossy(&out_thread.join().unwrap_or_default()).trim().to_string();
-    let stderr = String::from_utf8_lossy(&err_thread.join().unwrap_or_default()).trim().to_string();
+    let stdout = String::from_utf8_lossy(&out_thread.join().unwrap_or_default())
+        .trim()
+        .to_string();
+    let stderr = String::from_utf8_lossy(&err_thread.join().unwrap_or_default())
+        .trim()
+        .to_string();
     match status {
         Some(st) => Ok((st.code().unwrap_or(-1), stdout, stderr)),
         None => Err("PowerShell не ответил вовремя".to_string()),
@@ -159,7 +174,10 @@ fn is_webview2_target_path(path: &Path) -> bool {
     if !name_ok {
         return false;
     }
-    let text = path.to_string_lossy().replace('/', "\\").to_ascii_lowercase();
+    let text = path
+        .to_string_lossy()
+        .replace('/', "\\")
+        .to_ascii_lowercase();
     text.contains("\\microsoft\\edgewebview\\application\\")
 }
 
@@ -180,15 +198,26 @@ fn find_installed_webview2() -> Option<PathBuf> {
     for var in ["ProgramFiles(x86)", "ProgramFiles"] {
         if let Ok(dir) = std::env::var(var) {
             if !dir.trim().is_empty() {
-                roots.push(PathBuf::from(dir).join("Microsoft").join("EdgeWebView").join("Application"));
+                roots.push(
+                    PathBuf::from(dir)
+                        .join("Microsoft")
+                        .join("EdgeWebView")
+                        .join("Application"),
+                );
             }
         }
     }
-    roots.push(PathBuf::from(r"C:\Program Files (x86)\Microsoft\EdgeWebView\Application"));
-    roots.push(PathBuf::from(r"C:\Program Files\Microsoft\EdgeWebView\Application"));
+    roots.push(PathBuf::from(
+        r"C:\Program Files (x86)\Microsoft\EdgeWebView\Application",
+    ));
+    roots.push(PathBuf::from(
+        r"C:\Program Files\Microsoft\EdgeWebView\Application",
+    ));
     let mut best: Option<(Vec<u64>, PathBuf)> = None;
     for root in roots {
-        let Ok(entries) = std::fs::read_dir(&root) else { continue };
+        let Ok(entries) = std::fs::read_dir(&root) else {
+            continue;
+        };
         for entry in entries.flatten() {
             let dir = entry.path();
             let exe = dir.join("msedgewebview2.exe");
@@ -214,7 +243,8 @@ fn find_child_webview2() -> Option<PathBuf> {
     use std::os::windows::ffi::OsStringExt;
     use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
     use windows_sys::Win32::System::Diagnostics::ToolHelp::{
-        CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
+        CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
+        TH32CS_SNAPPROCESS,
     };
     use windows_sys::Win32::System::Threading::{
         OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION,
@@ -241,11 +271,15 @@ fn find_child_webview2() -> Option<PathBuf> {
                         .unwrap_or(entry.szExeFile.len());
                     let name = String::from_utf16_lossy(&entry.szExeFile[..end]);
                     if name.eq_ignore_ascii_case("msedgewebview2.exe") {
-                        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, entry.th32ProcessID);
+                        let handle =
+                            OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, entry.th32ProcessID);
                         if !handle.is_null() {
                             let mut buf = vec![0u16; 1024];
                             let mut len = buf.len() as u32;
-                            if QueryFullProcessImageNameW(handle, 0, buf.as_mut_ptr(), &mut len) != 0 && len > 0 {
+                            if QueryFullProcessImageNameW(handle, 0, buf.as_mut_ptr(), &mut len)
+                                != 0
+                                && len > 0
+                            {
                                 let path = PathBuf::from(OsString::from_wide(&buf[..len as usize]));
                                 if is_valid_target(&path) {
                                     found = Some(path);
@@ -335,11 +369,19 @@ fn query_rules(exe: &Path) -> Result<Vec<String>, String> {
     if let Some(line) = error_line {
         return Err(line["QUERY_ERROR:".len()..].trim().to_string());
     }
-    let detail = if !stderr.is_empty() { first_line(&stderr) } else { first_line(&stdout) };
-    if detail.is_empty() {
-        Err(format!("Не удалось проверить правила брандмауэра Windows (код {code})"))
+    let detail = if !stderr.is_empty() {
+        first_line(&stderr)
     } else {
-        Err(format!("Не удалось проверить правила брандмауэра Windows: {detail}"))
+        first_line(&stdout)
+    };
+    if detail.is_empty() {
+        Err(format!(
+            "Не удалось проверить правила брандмауэра Windows (код {code})"
+        ))
+    } else {
+        Err(format!(
+            "Не удалось проверить правила брандмауэра Windows: {detail}"
+        ))
     }
 }
 
@@ -350,8 +392,15 @@ pub fn firewall_status_sync() -> FirewallStatus {
     let exe_path = exe.display().to_string();
     match query_rules(&exe) {
         Ok(rules) => {
-            let allowed = rules.iter().any(|r| r == RULE_UDP) && rules.iter().any(|r| r == RULE_TCP);
-            FirewallStatus { supported: true, allowed, exe_path, rules, detail: String::new() }
+            let allowed =
+                rules.iter().any(|r| r == RULE_UDP) && rules.iter().any(|r| r == RULE_TCP);
+            FirewallStatus {
+                supported: true,
+                allowed,
+                exe_path,
+                rules,
+                detail: String::new(),
+            }
         }
         Err(detail) => FirewallStatus {
             supported: true,
@@ -417,7 +466,10 @@ pub fn firewall_allow_sync() -> Result<FirewallStatus, String> {
         if code != 0 {
             let text = format!("{stdout} {stderr}");
             if is_cancel_text(&text) {
-                return Err("Добавление правила отменено: запрос администратора Windows не подтверждён.".to_string());
+                return Err(
+                    "Добавление правила отменено: запрос администратора Windows не подтверждён."
+                        .to_string(),
+                );
             }
             let detail = first_line(&text);
             return Err(if detail.is_empty() {
@@ -430,7 +482,10 @@ pub fn firewall_allow_sync() -> Result<FirewallStatus, String> {
         if status.allowed {
             Ok(status)
         } else if !status.detail.is_empty() {
-            Err(format!("Правило добавлено, но проверка не удалась: {}", status.detail))
+            Err(format!(
+                "Правило добавлено, но проверка не удалась: {}",
+                status.detail
+            ))
         } else {
             Err("Правило добавлено, но Windows его не видит. Попробуйте ещё раз.".to_string())
         }
@@ -459,7 +514,10 @@ mod tests {
 
     #[test]
     fn ps_quotes_are_escaped() {
-        assert_eq!(ps_quote(r"C:\Program Files\O'Brien\msedgewebview2.exe"), r"C:\Program Files\O''Brien\msedgewebview2.exe");
+        assert_eq!(
+            ps_quote(r"C:\Program Files\O'Brien\msedgewebview2.exe"),
+            r"C:\Program Files\O''Brien\msedgewebview2.exe"
+        );
         let script = allow_script(Path::new(r"C:\x'file\msedgewebview2.exe"));
         assert!(!script.is_empty());
     }
@@ -475,11 +533,15 @@ mod tests {
         assert!(is_webview2_target_path(Path::new(
             r"C:\Program Files (x86)\Microsoft\EdgeWebView\Application\159.0.4402.55\msedgewebview2.exe"
         )));
-        assert!(!is_webview2_target_path(Path::new(r"C:\Windows\System32\msedgewebview2.exe")));
+        assert!(!is_webview2_target_path(Path::new(
+            r"C:\Windows\System32\msedgewebview2.exe"
+        )));
         assert!(!is_webview2_target_path(Path::new(
             r"C:\Program Files (x86)\Microsoft\EdgeWebView\Application\159.0.4402.55\evil.exe"
         )));
-        assert!(!is_webview2_target_path(Path::new(r"C:\Temp\msedgewebview2.exe")));
+        assert!(!is_webview2_target_path(Path::new(
+            r"C:\Temp\msedgewebview2.exe"
+        )));
     }
 
     #[test]
@@ -491,18 +553,23 @@ mod tests {
 
     #[test]
     fn cancel_detection() {
-        assert!(is_cancel_text("RUNAS_ERROR: The operation was canceled by the user"));
+        assert!(is_cancel_text(
+            "RUNAS_ERROR: The operation was canceled by the user"
+        ));
         assert!(is_cancel_text("Операция была отменена пользователем"));
         assert!(!is_cancel_text("Access is denied"));
     }
 
     /* Живая проверка на Windows (запускать вручную):
-       cargo test --lib live_firewall_status -- --ignored --nocapture */
+    cargo test --lib live_firewall_status -- --ignored --nocapture */
     #[test]
     #[ignore]
     fn live_firewall_status() {
         let st = firewall_status_sync();
         eprintln!("firewall status: {st:?}");
-        assert!(st.supported, "WebView2 runtime must be found on this machine");
+        assert!(
+            st.supported,
+            "WebView2 runtime must be found on this machine"
+        );
     }
 }

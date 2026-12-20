@@ -49,7 +49,10 @@ fn cloudflare_request_sync(
 ) -> Result<CfResponse, String> {
     let method = validate_cf_method(&method)?;
     let path = validate_cf_path(&path)?;
-    if token.is_empty() || token.len() > 512 || token.chars().any(|c| c.is_control() || c.is_whitespace()) {
+    if token.is_empty()
+        || token.len() > 512
+        || token.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
         return Err("Некорректный API-токен Cloudflare".to_string());
     }
     let url = format!("{CF_BASE}{path}");
@@ -68,7 +71,8 @@ fn cloudflare_request_sync(
         .set("accept", "application/json");
     let payload = match body {
         Some(value) => {
-            let text = serde_json::to_string(&value).map_err(|e| format!("Не удалось собрать запрос: {e}"))?;
+            let text = serde_json::to_string(&value)
+                .map_err(|e| format!("Не удалось собрать запрос: {e}"))?;
             Some(text)
         }
         None => None,
@@ -104,7 +108,12 @@ fn cloudflare_request_sync(
             .as_ref()
             .map(|d| d.get("success").and_then(|v| v.as_bool()) != Some(false))
             .unwrap_or(false);
-    Ok(CfResponse { status, ok, data, network_error: None })
+    Ok(CfResponse {
+        status,
+        ok,
+        data,
+        network_error: None,
+    })
 }
 
 #[tauri::command]
@@ -128,7 +137,9 @@ pub struct GhResult {
     stderr: String,
 }
 
-const GH_ALLOWED_GROUPS: &[&str] = &["auth", "repo", "secret", "variable", "workflow", "run", "api"];
+const GH_ALLOWED_GROUPS: &[&str] = &[
+    "auth", "repo", "secret", "variable", "workflow", "run", "api",
+];
 
 fn validate_gh_args(args: &[String]) -> Result<(), String> {
     let first = args
@@ -138,7 +149,10 @@ fn validate_gh_args(args: &[String]) -> Result<(), String> {
     if !GH_ALLOWED_GROUPS.contains(&first) {
         return Err(format!("Команда gh «{first}» не разрешена"));
     }
-    if args.iter().any(|a| a.len() > 4096 || a.chars().any(|c| c.is_control())) {
+    if args
+        .iter()
+        .any(|a| a.len() > 4096 || a.chars().any(|c| c.is_control()))
+    {
         return Err("Недопустимые аргументы команды gh".to_string());
     }
     Ok(())
@@ -154,7 +168,11 @@ fn gh_run_sync(args: Vec<String>, input: Option<String>) -> Result<GhResult, Str
 
     let mut cmd = Command::new("gh");
     cmd.args(&args)
-        .stdin(if input.is_some() { Stdio::piped() } else { Stdio::null() })
+        .stdin(if input.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     #[cfg(windows)]
@@ -167,7 +185,9 @@ fn gh_run_sync(args: Vec<String>, input: Option<String>) -> Result<GhResult, Str
     let mut child = match cmd.spawn() {
         Ok(child) => child,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            return Err("Не найден GitHub CLI (gh). Установите его: https://cli.github.com/".to_string());
+            return Err(
+                "Не найден GitHub CLI (gh). Установите его: https://cli.github.com/".to_string(),
+            );
         }
         Err(err) => return Err(format!("Не удалось запустить gh: {err}")),
     };
@@ -209,8 +229,12 @@ fn gh_run_sync(args: Vec<String>, input: Option<String>) -> Result<GhResult, Str
             Err(_) => break None,
         }
     };
-    let stdout = String::from_utf8_lossy(&out_thread.join().unwrap_or_default()).trim().to_string();
-    let stderr = String::from_utf8_lossy(&err_thread.join().unwrap_or_default()).trim().to_string();
+    let stdout = String::from_utf8_lossy(&out_thread.join().unwrap_or_default())
+        .trim()
+        .to_string();
+    let stderr = String::from_utf8_lossy(&err_thread.join().unwrap_or_default())
+        .trim()
+        .to_string();
     match status {
         Some(st) => Ok(GhResult {
             ok: st.success(),

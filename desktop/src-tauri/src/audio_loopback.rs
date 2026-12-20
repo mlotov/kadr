@@ -26,19 +26,17 @@ use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0, WAIT_TIMEOU
 use windows::Win32::Media::Audio::{
     ActivateAudioInterfaceAsync, IActivateAudioInterfaceAsyncOperation,
     IActivateAudioInterfaceCompletionHandler, IActivateAudioInterfaceCompletionHandler_Impl,
-    IAudioCaptureClient, IAudioClient, AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM,
-    AUDCLNT_STREAMFLAGS_EVENTCALLBACK, AUDCLNT_STREAMFLAGS_LOOPBACK,
-    AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY, AUDCLNT_BUFFERFLAGS_SILENT,
+    IAudioCaptureClient, IAudioClient, AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_SHAREMODE_SHARED,
+    AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM, AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
+    AUDCLNT_STREAMFLAGS_LOOPBACK, AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,
     AUDIOCLIENT_ACTIVATION_PARAMS, AUDIOCLIENT_ACTIVATION_PARAMS_0,
     AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK, AUDIOCLIENT_PROCESS_LOOPBACK_PARAMS,
     PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE,
     PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE, VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK,
-    WAVE_FORMAT_PCM, WAVEFORMATEX,
-};
-use windows::Win32::System::Com::{
-    CoInitializeEx, CoUninitialize, BLOB, COINIT_MULTITHREADED,
+    WAVEFORMATEX, WAVE_FORMAT_PCM,
 };
 use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
+use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, BLOB, COINIT_MULTITHREADED};
 use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
 use windows::Win32::System::Variant::VT_BLOB;
@@ -134,7 +132,8 @@ impl IActivateAudioInterfaceCompletionHandler_Impl for ActivationHandler_Impl {
             if hr.is_err() {
                 return Err(format_hr("активация process loopback", hr));
             }
-            let unknown = unknown.ok_or_else(|| "активация вернула пустой интерфейс".to_string())?;
+            let unknown =
+                unknown.ok_or_else(|| "активация вернула пустой интерфейс".to_string())?;
             let client: IAudioClient = unknown
                 .cast()
                 .map_err(|e| format!("не удалось получить IAudioClient: {e}"))?;
@@ -310,8 +309,7 @@ fn open_session(target_pid: u32, exclude_tree: bool) -> Result<Session, String> 
         event,
     };
     // SAFETY: клиент инициализирован.
-    unsafe { session.client.Start() }
-        .map_err(|e| format!("не удалось запустить захват: {e}"))?;
+    unsafe { session.client.Start() }.map_err(|e| format!("не удалось запустить захват: {e}"))?;
     Ok(session)
 }
 
@@ -348,7 +346,9 @@ pub fn select_webview2_root(current_pid: u32, procs: &[ProcEntry]) -> Option<u32
     queue.push_back((current_pid, 0));
     let mut candidates: Vec<(usize, u32)> = Vec::new();
     while let Some((pid, depth)) = queue.pop_front() {
-        let Some(list) = children.get(&pid) else { continue };
+        let Some(list) = children.get(&pid) else {
+            continue;
+        };
         for &idx in list {
             let p = &procs[idx];
             if p.pid == current_pid || !visited.insert(p.pid) {
@@ -380,7 +380,9 @@ pub fn select_webview2_root(current_pid: u32, procs: &[ProcEntry]) -> Option<u32
         q.push_back(pid);
         let mut count = 0usize;
         while let Some(cur) = q.pop_front() {
-            let Some(list) = children.get(&cur) else { continue };
+            let Some(list) = children.get(&cur) else {
+                continue;
+            };
             for &idx in list {
                 let child = procs[idx].pid;
                 if seen.insert(child) {
@@ -401,7 +403,8 @@ pub fn select_webview2_root(current_pid: u32, procs: &[ProcEntry]) -> Option<u32
 fn read_process_table() -> Result<Vec<ProcEntry>, String> {
     use windows::Win32::Foundation::CloseHandle;
     use windows::Win32::System::Diagnostics::ToolHelp::{
-        CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
+        CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
+        TH32CS_SNAPPROCESS,
     };
 
     let mut out = Vec::new();
@@ -499,7 +502,10 @@ fn pump(session: &Session, chunker: &mut Chunker<'_>) -> Result<(), String> {
         }
         let wait = unsafe { WaitForSingleObject(session.event, 10) };
         if wait != WAIT_OBJECT_0 && wait != WAIT_TIMEOUT {
-            return Err(format!("ожидание события захвата завершилось с кодом {}", wait.0));
+            return Err(format!(
+                "ожидание события захвата завершилось с кодом {}",
+                wait.0
+            ));
         }
         loop {
             if chunker.stop() {
@@ -548,7 +554,10 @@ fn pump(session: &Session, chunker: &mut Chunker<'_>) -> Result<(), String> {
 fn hr_error(context: &str, e: windows::core::Error) -> String {
     let code = e.code();
     if code.0 == AUDCLNT_E_DEVICE_INVALIDATED {
-        return format!("{context}: устройство вывода изменилось (0x{:08X})", code.0 as u32);
+        return format!(
+            "{context}: устройство вывода изменилось (0x{:08X})",
+            code.0 as u32
+        );
     }
     format!("{context}: ошибка 0x{:08X} ({e})", code.0 as u32)
 }
@@ -569,7 +578,14 @@ pub fn run_loopback(
     on_reconnect: &mut dyn FnMut(u32, &str),
 ) {
     let mut resolve = move || Ok(target_pid);
-    run_loopback_resolved(stop, exclude_tree, &mut resolve, ready, on_chunk, on_reconnect);
+    run_loopback_resolved(
+        stop,
+        exclude_tree,
+        &mut resolve,
+        ready,
+        on_chunk,
+        on_reconnect,
+    );
 }
 
 /// То же, что `run_loopback`, но PID цели исключения определяется перед
@@ -667,7 +683,11 @@ mod tests {
     use super::*;
 
     fn proc(pid: u32, ppid: u32, name: &str) -> ProcEntry {
-        ProcEntry { pid, ppid, name: name.to_string() }
+        ProcEntry {
+            pid,
+            ppid,
+            name: name.to_string(),
+        }
     }
 
     #[test]
@@ -730,4 +750,3 @@ mod tests {
         assert_eq!(select_webview2_root(100, &procs), None);
     }
 }
-
