@@ -104,7 +104,19 @@ non-default manifests` — только warning. `rustfmt --check` по всем
 | `node scripts/build-desktop.mjs` | OK, 48 файлов, 661.9 КБ |
 | `node --check` изменённых JS | OK |
 | `cargo test --locked` | 12 passed, 1 ignored |
-| `npx --no-install tauri build --bundles nsis` | OK, ~1.4 мин (инкрементальная сборка); установщик `KADR_4.0.6_x64-setup.exe` 1 573 043 байта (см. `RELEASE_CHECKLIST.md`) |
+| npx --no-install tauri build --bundles nsis | OK, ~1.4 мин (инкрементальная сборка); установщик `KADR_4.0.6_x64-setup.exe` 1 573 043 байта (см. `RELEASE_CHECKLIST.md`) |
+
+## CI и публикация 4.0.6 (20.12.2026)
+
+| Проверка | Результат |
+|----------|-----------|
+| CI GitHub Actions на `359114e` (run 50635542855) | success: JS-тесты и сборки фронтендов, Worker dry-run, `cargo check`, `cargo test`, `cargo fmt --check` |
+| Deploy Web Viewer, push `359114e` (run 50635542622) | success |
+| Deploy Signaling Server, push `359114e` (run 50635542800) | success |
+| Живой Web Viewer https://screen-share-bax.pages.dev | Отдаёт сборку 4.0.6: `/src/viewer.js` содержит `kadr-viewer-mic-audio-v2`, `createSoftwareMicChain`, `buildRawMicConstraints`; HTML — `micEchoCancellation` без `checked` |
+| Живой Worker https://screen-share-signaling.daglydagly.workers.dev/health | HTTP 200, `{"ok":true,"service":"screen-share-signaling","protocol":2}` |
+| GitHub Release v4.0.6 | Не draft, не prerelease, latest; установщик, SHA256SUMS, CHANGELOG загружены; скачанный установщик совпал по SHA-256 |
+| Живая проверка звука на телефонах Android/iOS | NOT TESTED (нет устройств) |
 
 ### Важно: окружение Rust
 

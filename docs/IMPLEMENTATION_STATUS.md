@@ -115,6 +115,8 @@ NOT TESTED, NOT IMPLEMENTED.
 | `node --test --test-reporter=tap "tests/*.test.mjs"` | DONE — 196/196 |
 | `cargo test --locked` | DONE — 12 passed, 1 ignored |
 | `rustfmt --check` | DONE |
-| Windows installer NSIS | DONE — см. `RELEASE_CHECKLIST.md` |
-| GitHub Release v4.0.6 | см. `RELEASE_CHECKLIST.md` |
-| Публикация Web Viewer через CI | см. `RELEASE_CHECKLIST.md` |
+| Windows installer NSIS | DONE — `KADR_4.0.6_x64-setup.exe`, 1 573 043 байта; см. `RELEASE_CHECKLIST.md` |
+| GitHub Release v4.0.6 | DONE — https://github.com/mlotov/kadr2/releases/tag/v4.0.6 (установщик, SHA256SUMS, CHANGELOG; скачанный файл совпал по SHA-256) |
+| CI на коммите 4.0.6 | DONE — success (JS-тесты, сборки, Worker dry-run, `cargo check`, `cargo test`, `cargo fmt --check`) |
+| Публикация Web Viewer и Worker через CI | DONE — workflow success; живой `viewer.js` содержит код 4.0.6, `/health` Worker отвечает HTTP 200 |
+| Живая проверка микрофона зрителя на Android/iOS | NOT TESTED — нет устройств; на iOS ограничение WebKit 311451 |

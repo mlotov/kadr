@@ -75,6 +75,9 @@ NOT IMPLEMENTED / PARTIAL / NOT TESTED в `IMPLEMENTATION_STATUS.md`.
 - `node scripts/build-web.mjs`, `node scripts/build-desktop.mjs` — OK.
 - `cargo test --locked` — 12 passed, 1 ignored; `rustfmt --check` — OK.
 - `npx tauri build --bundles nsis` — установщик 4.0.6 собран
-  (см. `RELEASE_CHECKLIST.md`).
+  (1 573 043 байта, SHA-256 `2ff57c18…021f4`), GitHub Release v4.0.6
+  опубликован, скачанный установщик совпал по SHA-256 (см. `RELEASE_CHECKLIST.md`).
+- CI GitHub Actions на коммите 4.0.6 — success; Deploy Web Viewer и
+  Deploy Signaling Server — success; живой Web Viewer отдаёт код 4.0.6.
 - Реальный прогон между двумя устройствами и на телефонах не выполнялся
   (NOT TESTED).

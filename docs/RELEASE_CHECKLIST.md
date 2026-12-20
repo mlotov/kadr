@@ -50,15 +50,30 @@
 
 ## Публикация
 
-- [ ] Коммит кода и документации 4.0.6 в `main`
-- [ ] Тег `v4.0.6`
-- [ ] Push в `mlotov/kadr2` (ветка `main` и тег `v4.0.6`)
-- [ ] GitHub Release `v4.0.6` (не draft, не prerelease, latest) с
+- [x] Коммит кода и документации 4.0.6 в `main`
+- [x] Тег `v4.0.6`
+- [x] Push в `mlotov/kadr2` (ветка `main` и тег `v4.0.6`)
+- [x] GitHub Release `v4.0.6` (не draft, не prerelease, latest) с
       установщиком, `SHA256SUMS-4.0.6.txt` и `CHANGELOG.md`
-- [ ] Скачанный с GitHub установщик совпадает по SHA-256 с исходным
-- [ ] Ссылка на скачивание проверена:
+- [x] Скачанный с GitHub установщик совпадает по SHA-256 с исходным
+- [x] Ссылка на скачивание проверена:
       https://github.com/mlotov/kadr2/releases/download/v4.0.6/KADR_4.0.6_x64-setup.exe
-- [ ] Старый репозиторий `mlotov/kadr` не изменён
+- [x] Старый репозиторий `mlotov/kadr` не изменён (push выполнялся только
+      в `mlotov/kadr2`)
+
+Фактические результаты на 20.12.2026:
+
+- коммиты: `7062b09` (rustfmt), `3b77bbe` (код и тесты 4.0.6),
+  `359114e` (документация 4.0.6); тег `v4.0.6` на `359114e`;
+- Release: https://github.com/mlotov/kadr2/releases/tag/v4.0.6 —
+  `KADR_4.0.6_x64-setup.exe` 1 573 043 байта, `SHA256SUMS-4.0.6.txt`,
+  `CHANGELOG.md`; `isDraft: false`, `isPrerelease: false`, latest;
+- скачанный через `releases/download` установщик: 1 573 043 байта,
+  SHA-256 `2ff57c18798226739ef7e431e90edd817495ab512e9b52573861a5ab0db021f4`
+  — совпадает с локальным;
+- CI (run 50635542855, коммит `359114e`): success — JS-тесты и сборки
+  фронтендов, проверка Worker, `cargo check`, `cargo test`,
+  `cargo fmt --check`.
 
 ## Публикация Web Viewer и сигнализации
 
@@ -67,10 +82,24 @@
 в репозитории). Адреса: https://screen-share-bax.pages.dev и
 https://screen-share-signaling.daglydagly.workers.dev.
 
-- [ ] Workflow `Deploy Web Viewer` завершился успешно после push 4.0.6
-- [ ] Workflow `Deploy Signaling Server` завершился успешно
-- [ ] Опубликованный `viewer.js` содержит код 4.0.6 (`kadr-viewer-mic-audio-v2`,
+- [x] Workflow `Deploy Web Viewer` завершился успешно после push 4.0.6
+- [x] Workflow `Deploy Signaling Server` завершился успешно
+- [x] Опубликованный `viewer.js` содержит код 4.0.6 (`kadr-viewer-mic-audio-v2`,
       `createSoftwareMicChain`), а не прежнюю сборку
+
+Фактические результаты:
+
+- `Deploy Web Viewer` (run 50635542622) и `Deploy Signaling Server`
+  (run 50635542800) для push `359114e` — success;
+- живой https://screen-share-bax.pages.dev отдаёт HTML с выключенным
+  `micEchoCancellation` и `/src/viewer.js` (41 178 байт), содержащий
+  `kadr-viewer-mic-audio-v2`, `createSoftwareMicChain`,
+  `buildRawMicConstraints` и не содержащий вызовов `buildMicConstraints(`;
+  `/src/mic-chain.js` (HTTP 200) содержит `kadr-mic` и
+  `primeMicAudioContext`; `/shared/audio/software-mic-processing.js`
+  (HTTP 200) содержит `buildRawMicConstraints`;
+- `GET https://screen-share-signaling.daglydagly.workers.dev/health` —
+  HTTP 200, `{"ok":true,"service":"screen-share-signaling","protocol":2}`.
 
 ## Известные ограничения релиза
 
