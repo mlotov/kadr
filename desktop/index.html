@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="dark">
-  <title>Кадр — демонстрация экрана</title>
+  <title>КАДР — демонстрация экрана</title>
   <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%236c8cff'/%3E%3Crect x='12' y='16' width='40' height='26' rx='4' fill='none' stroke='%23fff' stroke-width='4'/%3E%3Cpath d='M24 50h16M32 42v8' stroke='%23fff' stroke-width='4' stroke-linecap='round'/%3E%3C/svg%3E">
   <link rel="stylesheet" href="./styles/desktop.css">
 </head>
@@ -13,7 +13,7 @@
   <header class="topbar">
     <div class="brand">
       <span class="brand-mark" aria-hidden="true"></span>
-      <span class="brand-name">Кадр</span>
+                  <span class="brand-name">КАДР</span>
       <span class="ver" id="appVersion" hidden></span>
     </div>
     <div class="top-actions">
@@ -49,8 +49,16 @@
           зрителям по WebRTC P2P — видео и звук не проходят через сервер.
           Во время трансляции экран или окно можно сменить кнопкой ниже.
         </p>
+        <div id="livePreviewBox" class="live-preview" hidden>
+          <video id="livePreview" class="live-preview-video" muted playsinline autoplay></video>
+          <div class="live-preview-top">
+            <span class="live-badge"><span class="live-dot" aria-hidden="true"></span><span id="liveBadge">В эфире</span></span>
+            <span id="livePreviewLabel" class="live-preview-label"></span>
+          </div>
+        </div>
         <div class="inline-row" id="liveSourceRow" hidden>
-          <button id="btnSwitchSource" class="btn ghost" type="button">🖥 Сменить экран или окно</button>
+          <button id="btnSwitchSource" class="btn ghost" type="button">Сменить экран или окно</button>
+          <button id="btnPause" class="btn ghost" type="button" aria-pressed="false">Пауза</button>
         </div>
         <div id="startupBox" class="startup-box" hidden>
           <div id="startupError" class="notice error" hidden></div>
@@ -89,6 +97,10 @@
           <label class="field">
             <span>Название трансляции</span>
             <input id="roomName" type="text" maxlength="48" placeholder="Трансляция экрана" autocomplete="off">
+          </label>
+          <label class="field">
+            <span>Профиль</span>
+            <select id="preset"></select>
           </label>
           <label class="field">
             <span>Режим качества</span>

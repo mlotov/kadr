@@ -15,6 +15,8 @@ export const CONTROL_TYPES = Object.freeze({
   QUALITY_FAILED: 'quality-failed',
   MODE: 'mode',
   STREAM_ENDED: 'stream-ended',
+  STREAM_PAUSED: 'stream-paused',
+  STREAM_RESUMED: 'stream-resumed',
   HELLO: 'hello',
   STATS: 'stats',
   MIC_STATUS: 'mic-status',
@@ -143,6 +145,16 @@ export function buildStreamEnded() {
   return { type: CONTROL_TYPES.STREAM_ENDED };
 }
 
+/* Пауза: ведущий перестаёт отправлять экран (replaceTrack(null)),
+   зритель показывает нейтральную заставку и не хранит последний кадр. */
+export function buildStreamPaused() {
+  return { type: CONTROL_TYPES.STREAM_PAUSED };
+}
+
+export function buildStreamResumed() {
+  return { type: CONTROL_TYPES.STREAM_RESUMED };
+}
+
 export function buildHello(role, version) {
   return { type: CONTROL_TYPES.HELLO, role: role === 'host' ? 'host' : 'viewer', version: Number(version) || 0 };
 }
@@ -214,6 +226,10 @@ export function parseControlMessage(data) {
     }
     case CONTROL_TYPES.STREAM_ENDED:
       return { type: CONTROL_TYPES.STREAM_ENDED };
+    case CONTROL_TYPES.STREAM_PAUSED:
+      return { type: CONTROL_TYPES.STREAM_PAUSED };
+    case CONTROL_TYPES.STREAM_RESUMED:
+      return { type: CONTROL_TYPES.STREAM_RESUMED };
     case CONTROL_TYPES.HELLO: {
       const role = msg.role === 'host' ? 'host' : 'viewer';
       return { type: CONTROL_TYPES.HELLO, role, version: Number(msg.version) || 0 };

@@ -3,6 +3,7 @@
    можно было тестировать вне браузера. */
 
 import { RESOLUTIONS, FPS_OPTIONS, QUALITY_MODES, CONTENT_HINTS } from '../constants/index.js';
+import { isPresetId } from '../video/presets.js';
 
 export const SETTINGS_KEY = 'ss-desktop-settings-v3';
 
@@ -11,6 +12,7 @@ export function defaultSettings(buildConfig = {}) {
     signalingBaseUrl: buildConfig.signalingBaseUrl || '',
     viewerBaseUrl: buildConfig.viewerBaseUrl || '',
     roomName: '',
+    preset: 'auto',               // готовый профиль качества
     qualityHeight: 1080,
     fpsCap: 30,
     qualityMode: 'auto',          // 'fixed' | 'auto'
@@ -35,6 +37,7 @@ export function normalizeStoredSettings(raw, base) {
   const out = { ...base };
   if (!raw || typeof raw !== 'object') return out;
   if (typeof raw.roomName === 'string') out.roomName = raw.roomName.replace(/[\u0000-\u001f\u007f]/g, ' ').slice(0, 48);
+  if (isPresetId(raw.preset)) out.preset = raw.preset;
   if (RESOLUTIONS.some((q) => q.height === raw.qualityHeight)) out.qualityHeight = raw.qualityHeight;
   if (FPS_OPTIONS.includes(raw.fpsCap)) out.fpsCap = raw.fpsCap;
   if (QUALITY_MODES.includes(raw.qualityMode)) out.qualityMode = raw.qualityMode;
@@ -58,6 +61,7 @@ export function normalizeStoredSettings(raw, base) {
 export function serializeSettings(settings) {
   return {
     roomName: settings.roomName || '',
+    preset: isPresetId(settings.preset) ? settings.preset : 'auto',
     qualityHeight: settings.qualityHeight,
     fpsCap: settings.fpsCap,
     qualityMode: settings.qualityMode === 'fixed' ? 'fixed' : 'auto',

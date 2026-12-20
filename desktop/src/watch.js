@@ -278,6 +278,7 @@ export class WatchSession {
     }
     this.stopStats();
     this.peerState = 'new';
+    this.paused = false;
   }
 
   clearStream() {
@@ -398,6 +399,24 @@ export class WatchSession {
         if (this.quality) this.quality.requestFailed();
         break;
       }
+      case 'stream-paused': {
+        this.paused = true;
+        // Дорожки не останавливаем (stop() убил бы их навсегда) —
+        // только отключаем вывод, чтобы не осталось последнего кадра.
+        if (this.video) {
+          try { this.video.pause(); } catch { /* уже */ }
+          this.video.srcObject = null;
+        }
+        this.emit('watch');
+        break;
+      }
+      case 'stream-resumed': {
+        this.paused = false;
+        if (this.video && this.video.srcObject !== this.stream) this.video.srcObject = this.stream;
+        this.tryPlay();
+        this.emit('watch');
+        break;
+      }
       case 'stream-ended': {
         this.finish('ended', 'Трансляция остановлена', 'Отправитель прекратил показ экрана.');
         break;
@@ -501,6 +520,7 @@ export class WatchSession {
     const lvl = qualityLevelFromStats(s);
     return {
       state: this.state,
+      paused: !!this.paused,
       active: this.active,
       room: this.room,
       result: this.result,

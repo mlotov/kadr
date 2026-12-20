@@ -38,7 +38,7 @@ NOT TESTED, NOT IMPLEMENTED.
 | Общие модули единиц и статистики | DONE |
 | Разделение `sender.js` / `viewer.js` на модули | NOT IMPLEMENTED |
 | Ручной битрейт до 100 Мбит/с | DONE |
-| Профили «Игры/Кино/Работа/Экономный/LAN» как пресеты | NOT IMPLEMENTED |
+| Профили «Игры/Кино/Работа/Экономный/LAN» как пресеты | DONE (4.0.1) |
 | Разрешения 540p/900p/ultrawide | NOT IMPLEMENTED |
 | Codec Manager с выбором AV1/VP9/HEVC | NOT IMPLEMENTED (есть H.264/VP8/VP9 порядок) |
 | Адаптивный аудиобуфер, clock drift | NOT IMPLEMENTED |
@@ -52,7 +52,10 @@ NOT TESTED, NOT IMPLEMENTED.
 | Переподключение, ICE restart | DONE (уже было, усилено счётчиком попыток) |
 | Работа в свёрнутом окне | PARTIAL (статистика и адаптация работают; длительный тест не проводился) |
 | UI Desktop 4.0, навигация, настройки | NOT IMPLEMENTED |
-| Пауза, предпросмотр, чат, аннотации, трей, горячие клавиши | NOT IMPLEMENTED |
+| Пауза трансляции | DONE (4.0.1, тесты сообщений) |
+| Локальный предпросмотр | DONE (4.0.1, тот же захват, без звука) |
+| Готовые профили качества | DONE (4.0.1, `shared/video/presets.js`) |
+| Чат, аннотации, трей, горячие клавиши | NOT IMPLEMENTED |
 | Native Video Engine | NOT IMPLEMENTED |
 | Cloudflare kadr2-signaling / kadr2-viewer | BLOCKED — нет авторизации Cloudflare |
 

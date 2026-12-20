@@ -17,7 +17,7 @@ import {
 } from '../shared/protocol/signaling.js';
 import {
   parseControlMessage, buildQualityApplied, buildQualityFailed, buildStreamEnded, buildHello,
-  buildModeMessage, buildMicStatus, QUALITY_FAIL_TEXT,
+  buildModeMessage, buildMicStatus, buildStreamPaused, buildStreamResumed, QUALITY_FAIL_TEXT,
 } from '../shared/protocol/control.js';
 import { HOST_MIC_STREAM_ID, HOST_SYSTEM_AUDIO_STREAM_ID } from '../shared/webrtc/audio-routing.js';
 import { buildInviteUrl, isValidRoomId, isValidToken } from '../shared/protocol/invite.js';
@@ -111,6 +111,8 @@ export class HostSession {
     this.active = false;
     this.starting = false;
     this.closing = false;
+    // Пауза: видео и системный звук не отправляются, зрители видят заставку.
+    this.paused = false;
     this.signalState = 'idle'; // idle | connecting | authenticating | open | reconnecting | closed
     this.signalAuthorized = false;
     this.maxSignalReconnects = Number.isFinite(Number(maxReconnects)) ? Math.max(1, Number(maxReconnects)) : MAX_SIGNAL_RECONNECTS;
@@ -547,6 +549,41 @@ export class HostSession {
     return m;
   }
 
+  /* Пауза и продолжение трансляции.
+
+     Видео и системный звук перестают отправляться через replaceTrack(null):
+     зритель получает заставку, а не последний конфиденциальный кадр.
+     Переподключения зрителей не требуется. Микрофон ведущего не трогаем:
+     его поведение на паузе задаётся отдельно в настройках. */
+  async setPaused(paused) {
+    const want = !!paused;
+    if (!this.active || this.closing || !this.videoTrack) return { ok: false, error: 'Трансляция не запущена' };
+    if (want === this.paused) return { ok: true, paused: want };
+    this.paused = want;
+    for (const entry of this.peers.values()) {
+      if (entry.closed) continue;
+      try {
+        if (entry.videoSender) await entry.videoSender.replaceTrack(want ? null : this.videoTrack);
+      } catch (err) {
+        entry.lastError = 'Не удалось применить паузу: ' + (err && err.message ? err.message : String(err));
+      }
+      try {
+        if (entry.screenAudioSender) {
+          if (want) await entry.screenAudioSender.replaceTrack(null);
+          else if (this.screenAudioTrack) await entry.screenAudioSender.replaceTrack(this.screenAudioTrack);
+        }
+      } catch { /* звук восстановится при следующем подключении */ }
+      this.sendControl(entry, want ? buildStreamPaused() : buildStreamResumed(), true);
+    }
+    const text = want
+      ? 'Пауза: зрители видят заставку, системный звук не передаётся.'
+      : 'Трансляция продолжена.';
+    this.setStatus(text, want ? 'work' : 'ok');
+    this.emit('toast', { text, kind: 'info' });
+    this.emit('state');
+    return { ok: true, paused: want };
+  }
+
   /* Закрыть комнату для новых зрителей (или снова открыть). Уже
      подключённые продолжают смотреть. */
   setRoomLocked(locked) {
@@ -605,7 +642,8 @@ export class HostSession {
       let replaced = false;
       let error = null;
       try {
-        if (entry.videoSender) await entry.videoSender.replaceTrack(newTrack);
+        // На паузе новый источник тоже не отправляется, пока не продолжат.
+        if (entry.videoSender) await entry.videoSender.replaceTrack(this.paused ? null : newTrack);
         replaced = !!entry.videoSender;
       } catch (err) {
         replaced = false;
@@ -1602,6 +1640,8 @@ export class HostSession {
         entry.pendingNotifyQuality = null;
         this.applyPeerQuality(entry, p, { notify: true });
       }
+      // Новый зритель во время паузы сразу видит заставку.
+      if (this.paused) this.sendControl(entry, buildStreamPaused(), true);
     };
     dc.onclose = () => { entry.dcOpen = false; };
     dc.onmessage = (ev) => {
@@ -1611,6 +1651,10 @@ export class HostSession {
 
     try {
       entry.videoSender = pc.addTrack(this.videoTrack, this.captureStream);
+      if (this.paused) {
+        // Пауза: дорожка нужна для согласования, но не отправляется.
+        entry.videoSender.replaceTrack(null).catch(() => {});
+      }
       // Микрофон ведущего — ОДИН аудиотрансивер sendrecv с меткой
       // kadr-viewer-mic: по этой же m-линии зритель отправляет свой
       // микрофон обратно через replaceTrack. Направление после answer
@@ -1625,7 +1669,7 @@ export class HostSession {
       entry.screenAudioTr = pc.addTransceiver('audio', { direction: 'sendonly' });
       entry.screenAudioSender = entry.screenAudioTr.sender;
       tagAudioSender(entry.screenAudioSender, HOST_SYSTEM_AUDIO_STREAM_ID);
-      if (entry.screenAudioSender && this.screenAudioTrack) {
+      if (entry.screenAudioSender && this.screenAudioTrack && !this.paused) {
         entry.screenAudioSender.replaceTrack(this.screenAudioTrack).then(() => tuneAudioSender(entry.screenAudioSender, SCREEN_AUDIO_MAX_BITRATE)).catch(() => {});
       }
       // Приём микрофона зрителя идёт по линии микрофона ведущего (sendrecv).
@@ -2335,6 +2379,7 @@ export class HostSession {
     this.captureInfo = null;
     this.room = null;
     this.inviteUrl = '';
+    this.paused = false;
     this.active = false;
     this.starting = false;
     this.signalState = 'idle';

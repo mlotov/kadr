@@ -4,6 +4,7 @@
 import { BUILD_CONFIG } from './config.js';
 import { RESOLUTIONS, FPS_OPTIONS, bitrateFor } from '../shared/constants/index.js';
 import { bpsToMbps, mbpsToBps } from '../shared/units/bitrate.js';
+import { PRESETS, presetSettings, matchPreset, isPresetId } from '../shared/video/presets.js';
 import { normalizeSignalingBase } from '../shared/protocol/signaling.js';
 import { normalizeBaseUrl } from '../shared/protocol/invite.js';
 import { loadSettings, saveSettings } from './settings.js';
@@ -36,6 +37,11 @@ const el = {
   btnStartRetry: $('btnStartRetry'),
   liveSourceRow: $('liveSourceRow'),
   btnSwitchSource: $('btnSwitchSource'),
+  btnPause: $('btnPause'),
+  livePreviewBox: $('livePreviewBox'),
+  livePreview: $('livePreview'),
+  livePreviewLabel: $('livePreviewLabel'),
+  liveBadge: $('liveBadge'),
   captureWarn: $('captureWarn'),
   firewallBox: $('firewallBox'),
   firewallTitle: $('firewallTitle'),
@@ -49,6 +55,7 @@ const el = {
   btnRefreshSources: $('btnRefreshSources'),
 
   roomName: $('roomName'),
+  preset: $('preset'),
   qualityMode: $('qualityMode'),
   quality: $('quality'),
   fpsCap: $('fpsCap'),
@@ -206,6 +213,7 @@ function fillSelect(select, options) {
 }
 
 function initSelects() {
+  fillSelect(el.preset, PRESETS.map((p) => [p.id, p.label]));
   fillSelect(el.quality, RESOLUTIONS.slice().reverse().map((r) => [
     r.height,
     `${r.label} — ${Math.round((r.height * 16) / 9)}×${r.height}`,
@@ -221,6 +229,7 @@ function initSelects() {
 
 function applySettingsToControls() {
   el.roomName.value = settings.roomName || '';
+  el.preset.value = isPresetId(settings.preset) ? settings.preset : matchPreset(settings);
   el.qualityMode.value = settings.qualityMode === 'fixed' ? 'fixed' : 'auto';
   el.quality.value = String(settings.qualityHeight);
   el.fpsCap.value = String(settings.fpsCap);
@@ -237,6 +246,35 @@ function applySettingsToControls() {
   if (!systemAudioSupport.supported) el.screenAudioMode.value = 'off';
   el.viewerMicEnabled.checked = settings.viewerMicEnabled !== false;
   syncMicControls();
+}
+
+/* Применение готового профиля: значения реально уходят в захват,
+   кодировщик и потолки зрителей, а не только в подписи. */
+function applyPreset(id) {
+  if (!isPresetId(id)) return;
+  const next = presetSettings(id);
+  settings.preset = id;
+  if (next) {
+    Object.assign(settings, next);
+    persist();
+    applySettingsToControls();
+    if (host.active) {
+      host.setQuality(settings.qualityHeight);
+      host.setQualityMode(settings.qualityMode);
+      host.setContentHint(settings.contentHint);
+      host.setMaxBitrate(settings.maxBitrate);
+      host.setFpsCap(settings.fpsCap);
+    }
+    renderHost();
+    showToast('Профиль «' + (PRESETS.find((p) => p.id === id) || {}).label + '» применён.', 'info', 2500);
+  }
+}
+
+/* Ручное изменение параметров переводит профиль в «Пользовательский». */
+function markCustomPreset() {
+  const matched = matchPreset(settings);
+  settings.preset = matched;
+  if (el.preset) el.preset.value = matched;
 }
 
 function syncMicControls() {
@@ -586,6 +624,7 @@ function renderHost() {
   el.quality.disabled = !active && host.starting;
   if (el.liveSourceRow) el.liveSourceRow.hidden = !active;
   if (el.btnSwitchSource) el.btnSwitchSource.disabled = !active;
+  renderLivePreview(active, host.paused === true);
   syncMicControls();
 
   el.roomEmpty.hidden = active;
@@ -627,6 +666,39 @@ function renderHost() {
     renderedInviteKey = '';
     el.viewerCount.textContent = '';
     resetDiagnostics();
+  }
+}
+
+/* Локальный предпросмотр: показывает тот же захваченный поток, без
+   второго захвата экрана и без звука. */
+function renderLivePreview(active, paused) {
+  if (!el.livePreviewBox || !el.livePreview) return;
+  const box = el.livePreviewBox;
+  const video = el.livePreview;
+  box.hidden = !active;
+  if (el.btnPause) {
+    el.btnPause.hidden = !active;
+    el.btnPause.disabled = !active;
+    el.btnPause.textContent = paused ? 'Продолжить' : 'Пауза';
+    el.btnPause.setAttribute('aria-pressed', paused ? 'true' : 'false');
+  }
+  if (!active) {
+    if (video.srcObject) { try { video.pause(); } catch { /* уже */ } video.srcObject = null; }
+    return;
+  }
+  const stream = host.captureStream || null;
+  if (video.srcObject !== stream) video.srcObject = stream;
+  box.dataset.paused = paused ? '1' : '0';
+  if (el.liveBadge) el.liveBadge.textContent = paused ? 'Пауза' : 'В эфире';
+  if (el.livePreviewLabel) {
+    const info = host.captureInfo || {};
+    el.livePreviewLabel.textContent = paused
+      ? 'Пауза · зрители видят заставку'
+      : [info.width && info.height ? `${info.width}×${info.height}` : '', info.fps ? `${info.fps} к/с` : '', info.label || ''].filter(Boolean).join(' · ');
+  }
+  if (!paused && video.paused) {
+    const p = video.play();
+    if (p && typeof p.catch === 'function') p.catch(() => { /* поток ещё не готов */ });
   }
 }
 
@@ -1221,14 +1293,20 @@ function renderWatch() {
   el.watchState.textContent = stateTexts[v.state] || v.state;
   el.watchState.dataset.kind = stateKinds[v.state] || 'idle';
 
-  const waiting = v.state === 'connecting' || v.state === 'waiting' || v.state === 'reconnecting';
+  const waiting = v.paused || v.state === 'connecting' || v.state === 'waiting' || v.state === 'reconnecting';
   el.watchPlaceholder.hidden = !waiting;
   if (waiting) {
-    el.watchPlaceholderText.textContent = v.state === 'waiting'
-      ? 'Ожидаем, пока отправитель начнёт передачу…'
-      : v.state === 'reconnecting'
-        ? 'Восстанавливаем соединение…'
-        : 'Подключаемся к отправителю…';
+    el.watchPlaceholderText.textContent = v.paused
+      ? 'Трансляция на паузе. Ведущий скоро продолжит.'
+      : v.state === 'waiting'
+        ? 'Ожидаем, пока отправитель начнёт передачу…'
+        : v.state === 'reconnecting'
+          ? 'Восстанавливаем соединение…'
+          : 'Подключаемся к отправителю…';
+  }
+  if (v.paused) {
+    el.watchState.textContent = 'Пауза';
+    el.watchState.dataset.kind = 'idle';
   }
 
   el.watchUnmute.hidden = !(v.state === 'connected' && v.needUnmute && v.muted);
@@ -1321,6 +1399,13 @@ function bind() {
     });
   }
   el.btnStop.addEventListener('click', () => { host.stop('user'); });
+  if (el.btnPause) {
+    el.btnPause.addEventListener('click', async () => {
+      if (!host.active) return;
+      await host.setPaused(!host.paused);
+      renderLivePreview(host.active, host.paused);
+    });
+  }
   el.btnFirewallAllow.addEventListener('click', () => { allowFirewall(); });
   el.btnFirewallCheck.addEventListener('click', () => { refreshFirewallStatus(); });
 
@@ -1358,8 +1443,10 @@ function bind() {
   el.roomName.addEventListener('change', () => {
     if (host.active) host.setRoomName(settings.roomName);
   });
+  el.preset.addEventListener('change', () => { applyPreset(el.preset.value); });
   el.qualityMode.addEventListener('change', () => {
     settings.qualityMode = el.qualityMode.value === 'fixed' ? 'fixed' : 'auto';
+    markCustomPreset();
     persist();
     if (host.active) host.setQualityMode(settings.qualityMode);
   });
@@ -1367,6 +1454,7 @@ function bind() {
     const h = Number(el.quality.value);
     if (!RESOLUTIONS.some((r) => r.height === h)) return;
     settings.qualityHeight = h;
+    markCustomPreset();
     persist();
     if (host.active) host.setQuality(h);
   });
@@ -1374,6 +1462,7 @@ function bind() {
     const f = Number(el.fpsCap.value);
     if (!FPS_OPTIONS.includes(f)) return;
     settings.fpsCap = f;
+    markCustomPreset();
     persist();
     if (host.active) {
       const res = await host.setFpsCap(f);
@@ -1387,6 +1476,7 @@ function bind() {
   });
   el.contentHint.addEventListener('change', () => {
     settings.contentHint = ['detail', 'balanced', 'motion'].includes(el.contentHint.value) ? el.contentHint.value : 'detail';
+    markCustomPreset();
     persist();
     if (host.active) host.setContentHint(settings.contentHint);
   });
@@ -1394,6 +1484,7 @@ function bind() {
     const v = Math.max(0, Math.min(100, Number(el.maxBitrate.value) || 0));
     settings.maxBitrate = mbpsToBps(v);
     el.maxBitrate.value = String(bpsToMbps(settings.maxBitrate));
+    markCustomPreset();
     persist();
     if (host.active) host.setMaxBitrate(settings.maxBitrate);
   });

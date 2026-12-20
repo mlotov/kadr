@@ -32,6 +32,7 @@ let relayOnly = false;
 let room = null;
 let sessionActive = false;
 let started = false;
+let streamPaused = false;
 let authCount = 0;
 let statsTimer = 0;
 let statsBusy = false;
@@ -212,6 +213,7 @@ function init() {
 function startSession() {
   sessionActive = true;
   started = false;
+  streamPaused = false;
   authCount = 0;
   freshAttempts = 0;
   ui.showScreen('loading');
@@ -339,6 +341,7 @@ function ensurePeer() {
     iceServers,
     iceTransportPolicy: relayOnly ? 'relay' : 'all',
     onTrack: (track) => {
+      if (streamPaused) return;
       if (!started) ui.setPlaceholder('Видео получено. Нажмите «Начать просмотр».', true);
       else if (track.kind === 'video') ui.setPlaceholder('', false);
       player.addTrack(track);
@@ -448,6 +451,22 @@ function handleControl(msg) {
         micConfirmed = false;
       }
       syncMicUi();
+      break;
+    }
+    case 'stream-paused': {
+      streamPaused = true;
+      // Дорожки не останавливаем: stop() убил бы их навсегда.
+      // Отключаем только вывод — последний кадр экрана не остаётся.
+      if (player) player.blank();
+      ui.setPlaceholder('Трансляция на паузе. Ведущий скоро продолжит.', true);
+      ui.setStatus('Пауза', 'idle');
+      break;
+    }
+    case 'stream-resumed': {
+      streamPaused = false;
+      if (player) player.restore();
+      ui.setPlaceholder('', false);
+      ui.setStatus('Подключено', 'ok');
       break;
     }
     case 'stream-ended': {

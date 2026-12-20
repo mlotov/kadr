@@ -62,6 +62,23 @@ export class ViewerPlayer {
     }
   }
 
+  /* Пауза трансляции: убираем картину полностью, чтобы не остался
+     последний кадр экрана. */
+  blank() {
+    try { this._video.pause(); } catch { /* уже */ }
+    this._video.srcObject = null;
+  }
+
+  /* Возврат после паузы. Пользовательские настройки не меняются. */
+  restore() {
+    if (this._video.srcObject !== this.stream) this._video.srcObject = this.stream;
+    if (!this.started) return;
+    try {
+      const p = this._video.play();
+      if (p && typeof p.catch === 'function') p.catch(() => {});
+    } catch { /* нет данных */ }
+  }
+
   playbackState() {
     const v = this._video;
     return {
