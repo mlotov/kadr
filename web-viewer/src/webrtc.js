@@ -11,6 +11,7 @@ import {
 } from '../shared/webrtc/ice.js';
 import { orderedVideoCodecs, applyVideoCodecPreferences } from '../shared/webrtc/codecs.js';
 import { lossDelta, streamKey } from '../shared/webrtc/stats.js';
+import { parseInboundAudioStats } from '../shared/webrtc/audio-stats.js';
 import { findAudioRecvMid, findViewerMicMid, viewerMicDirection } from '../shared/webrtc/audio-routing.js';
 export { findAudioRecvMid, findViewerMicMid };
 
@@ -355,6 +356,7 @@ export class ViewerPeer {
       path: '',
       availableOutgoingBitrate: null,
       qualityLimitationReason: '',
+      audio: parseInboundAudioStats(report),
     };
 
     if (inbound) {

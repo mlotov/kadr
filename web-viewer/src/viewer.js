@@ -13,6 +13,8 @@ import { DEFAULT_STUN, ERROR_MESSAGES, RESOLUTIONS, FPS_OPTIONS } from '../share
 import {
   micProcessingSupport, buildMicConstraints, readMicProcessing, micProcessingStates,
 } from '../shared/webrtc/mic-processing.js';
+import { detectMobilePlatform, micDegradationNote } from '../shared/audio/device-policy.js';
+import { relaxedMicConstraints } from '../shared/webrtc/mic-fallback.js';
 
 const ui = new ViewerUI();
 const isMobile = /Android|iPhone|iPad|iPod|Mobile/i.test(navigator.userAgent) ||
@@ -543,6 +545,9 @@ function applyMicAudioUi() {
     const st = micProcessingStates(micActual);
     const word = (v) => (v === 'on' ? 'вкл' : v === 'off' ? 'выкл' : 'не подтверждено');
     note = `Применено: шумоподавление ${word(st.noiseSuppression)}, эхоподавление ${word(st.echoCancellation)}, АРУ ${word(st.autoGainControl)}.`;
+    if (micFallbackNote) note += ' ' + micFallbackNote;
+    const platformNote = micDegradationNote(detectMobilePlatform(navigator.userAgent, navigator.maxTouchPoints));
+    if (platformNote) note += ' ' + platformNote;
   }
   ui.setMicAudio(micAudioPrefs, sup, note);
 }
@@ -557,26 +562,76 @@ function syncQualityPicker() {
 /* Микрофон: запрашиваем только выбранные и поддерживаемые ограничения;
    на Safari часть ограничений может не поддержаться — тогда пробуем
    более простой запрос. */
+/* Последнее уточнение запроса микрофона: сообщение показывается в
+   micAudioNote. Пустая строка — ограничения применились как запрошены. */
+let micFallbackNote = '';
+
+/* Ошибки ограничений: запрос можно повторить без необязательных
+   параметров, но НЕ меняя выбор пользователя (обработка, устройство). */
+function micConstraintError(name) {
+  return name === 'OverconstrainedError' || name === 'TypeError' || name === 'ConstraintNotSatisfiedError';
+}
+
 async function openMicStream() {
+  // Обработка и выбранное устройство передаются как есть. Откат не должен
+  // молча включать эхоподавление (на iOS с ним вывод трещит) и не должен
+  // незаметно менять микрофон: это меняет звук трансляции без согласия.
+  micFallbackNote = '';
   const audio = buildMicConstraints(micAudioPrefs);
+  const md = navigator.mediaDevices;
   try {
-    return await navigator.mediaDevices.getUserMedia({ audio, video: false });
+    return await md.getUserMedia({ audio, video: false });
   } catch (e) {
     const name = e && e.name ? e.name : '';
-    if (name !== 'OverconstrainedError' && name !== 'TypeError' && name !== 'ConstraintNotSatisfiedError') {
-      throw e;
-    }
-    const sup = micProcessingSupport();
-    const safe = { channelCount: { ideal: 1 } };
-    for (const k of ['noiseSuppression', 'echoCancellation', 'autoGainControl']) {
-      if (sup[k]) safe[k] = micAudioPrefs[k] !== false;
-    }
+    if (!micConstraintError(name)) throw e;
+    // Убираем только необязательные подсказки частоты и каналов.
+    const relaxed = relaxedMicConstraints(audio);
     try {
-      return await navigator.mediaDevices.getUserMedia({ audio: safe, video: false });
-    } catch {
-      return await navigator.mediaDevices.getUserMedia({ audio: true, video: false });
+      const stream = await md.getUserMedia({ audio: relaxed, video: false });
+      micFallbackNote = 'Частота и число каналов не заданы: браузер выбрал их сам.';
+      return stream;
+    } catch (again) {
+      const name2 = again && again.name ? again.name : '';
+      if (audio.deviceId && (name2 === 'OverconstrainedError' || name2 === 'NotFoundError')) {
+        throw Object.assign(new Error('Выбранный микрофон недоступен'), { name: 'DeviceUnavailableError' });
+      }
+      throw again;
     }
   }
+}
+
+/* Повторное открытие микрофона с текущими настройками после неудачной
+   смены обработки: голос не должен пропасть. */
+async function reopenMicWithPrefs() {
+  if (!micOn || !peer || peer.closed) return;
+  try {
+    const stream = await openMicStream();
+    const track = stream.getAudioTracks()[0];
+    if (!track) {
+      stream.getTracks().forEach((t) => { try { t.stop(); } catch { /* уже */ } });
+      return;
+    }
+    const ok = await peer.enableMic(track);
+    if (!ok) {
+      stream.getTracks().forEach((t) => { try { t.stop(); } catch { /* уже */ } });
+      return;
+    }
+    micStream = stream;
+    micTrack = track;
+    micActual = readMicProcessing(track);
+  } catch { /* микрофон вернётся при следующем включении */ }
+  applyMicAudioUi();
+}
+
+/* Понятный текст ошибки микрофона. */
+function micErrorText(e) {
+  const name = e && e.name ? e.name : '';
+  if (name === 'NotAllowedError' || name === 'SecurityError') return 'Доступ к микрофону запрещён';
+  if (name === 'NotFoundError') return 'Микрофон не найден';
+  if (name === 'DeviceUnavailableError' || name === 'OverconstrainedError') {
+    return 'Выбранный микрофон недоступен. Выберите другой микрофон или микрофон по умолчанию.';
+  }
+  return 'Не удалось включить микрофон';
 }
 
 async function toggleViewerMic() {
@@ -629,12 +684,7 @@ async function toggleViewerMic() {
       }, 4000);
     }
   } catch (e) {
-    const name = e && e.name ? e.name : '';
-    ui.toast(name === 'NotAllowedError' || name === 'SecurityError'
-      ? 'Доступ к микрофону запрещён'
-      : name === 'NotFoundError'
-        ? 'Микрофон не найден'
-        : 'Не удалось включить микрофон');
+    ui.toast(micErrorText(e));
   } finally {
     micBusy = false;
     syncMicUi();
@@ -650,7 +700,13 @@ async function applyMicAudioSettings() {
   applyMicAudioUi();
   if (!micOn || micBusy || micSettingsBusy || !peer || peer.closed) return;
   micSettingsBusy = true;
-  const oldStream = micStream;
+  // Один захват за раз: на iOS два одновременных getUserMedia меняют
+  // аудиосессию и могут ухудшить воспроизведение. Поэтому старый поток
+  // закрывается до открытия нового; при ошибке возвращаем прежние настройки.
+  const prevPrefs = { ...micAudioPrefs };
+  if (micStream) micStream.getTracks().forEach((t) => { try { t.stop(); } catch { /* уже */ } });
+  micStream = null;
+  micTrack = null;
   try {
     const stream = await openMicStream();
     const track = stream.getAudioTracks()[0];
@@ -662,20 +718,21 @@ async function applyMicAudioSettings() {
     if (!ok) {
       stream.getTracks().forEach((t) => { try { t.stop(); } catch { /* уже */ } });
       ui.toast('Не удалось применить настройки микрофона');
+      // Возвращаем прежний захват, чтобы голос не пропал.
+      micAudioPrefs = prevPrefs;
+      saveMicAudioPrefs();
+      await reopenMicWithPrefs();
       return;
     }
     micStream = stream;
     micTrack = track;
     micActual = readMicProcessing(track);
-    if (oldStream && oldStream !== stream) {
-      oldStream.getTracks().forEach((t) => { try { t.stop(); } catch { /* уже */ } });
-    }
     ui.toast('Настройки обработки микрофона применены');
   } catch (e) {
-    const name = e && e.name ? e.name : '';
-    ui.toast(name === 'NotAllowedError' || name === 'SecurityError'
-      ? 'Доступ к микрофону запрещён'
-      : 'Не удалось применить настройки микрофона');
+    micAudioPrefs = prevPrefs;
+    saveMicAudioPrefs();
+    ui.toast(micErrorText(e));
+    await reopenMicWithPrefs();
   } finally {
     micSettingsBusy = false;
     applyMicAudioUi();

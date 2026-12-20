@@ -20,6 +20,7 @@ import {
   buildModeMessage, buildMicStatus, buildStreamPaused, buildStreamResumed, QUALITY_FAIL_TEXT,
 } from '../shared/protocol/control.js';
 import { HOST_MIC_STREAM_ID, HOST_SYSTEM_AUDIO_STREAM_ID } from '../shared/webrtc/audio-routing.js';
+import { enableOpusStereo } from '../shared/webrtc/opus-stereo.js';
 import { buildInviteUrl, isValidRoomId, isValidToken } from '../shared/protocol/invite.js';
 import { normalizeSignalingBase } from '../shared/protocol/signaling.js';
 import { normalizeBaseUrl } from '../shared/protocol/invite.js';
@@ -1836,7 +1837,21 @@ export class HostSession {
     try {
       const offer = await pc.createOffer(iceRestart ? { iceRestart: true } : undefined);
       if (entry.closed) return;
-      await pc.setLocalDescription(offer);
+      // Opus для системного звука согласуем стерео: без fmtp stereo=1
+      // кодировщик может уйти в моно. Микрофон и видео не меняются.
+      const stereo = enableOpusStereo(offer.sdp, HOST_SYSTEM_AUDIO_STREAM_ID);
+      entry.audioStereoNegotiated = stereo.changed === true;
+      if (stereo.changed) {
+        try {
+          await pc.setLocalDescription({ type: 'offer', sdp: stereo.sdp });
+        } catch {
+          // Браузер не принял изменённый SDP — работаем без стерео-мутации.
+          entry.audioStereoNegotiated = false;
+          await pc.setLocalDescription(offer);
+        }
+      } else {
+        await pc.setLocalDescription(offer);
+      }
       if (entry.closed) return;
       entry.state = pcState(pc);
       const ok = this.sendSignal(buildOffer(entry.viewerId, pc.localDescription.sdp));
