@@ -6,13 +6,16 @@ import {
 } from '../shared/webrtc/codecs.js';
 import { setSenderParams } from '../shared/webrtc/sender-params.js';
 import {
-  findAudioRecvMid, viewerMicDirection, audioTransceiverSummary,
+  findAudioRecvMid, findViewerMicMid, viewerMicDirection, audioTransceiverSummary,
+  parseAudioSections, HOST_MIC_STREAM_ID, HOST_SYSTEM_AUDIO_STREAM_ID,
 } from '../shared/webrtc/audio-routing.js';
+import { SystemAudioBuffer, normalizeSystemAudioOptions } from '../shared/webrtc/system-audio-buffer.js';
 import {
   buildMicConstraints, readMicProcessing, setContentHint, micProcessingMatches,
   micProcessingStates, micProcessingState,
 } from '../shared/webrtc/mic-processing.js';
 import { AdaptiveQualityController as AQC } from '../shared/protocol/adaptive.js';
+import { buildMicStatus, parseControlMessage } from '../shared/protocol/control.js';
 import { computeOutboundBudget, scaleBitrates } from '../shared/webrtc/outbound-budget.js';
 
 /* ---------------------- Кодеки ---------------------- */
@@ -158,6 +161,67 @@ test('аудио: направление меняется только у мик
   assert.equal(trs[3].direction, 'sendonly');
 });
 
+/* Новый отправитель 3.1.3: микрофон ведущего — sendrecv с меткой msid,
+   системный звук — отдельный sendonly. */
+const NEW_SDP = [
+  'v=0',
+  'm=video 9 UDP/TLS/RTP/SAVPF 96',
+  'a=mid:0',
+  'a=sendrecv',
+  'a=msid:host-video host-video-track',
+  'm=audio 9 UDP/TLS/RTP/SAVPF 111',
+  'a=mid:1',
+  'a=sendrecv',
+  `a=msid:${HOST_MIC_STREAM_ID} 7f3c2a`,
+  'm=audio 9 UDP/TLS/RTP/SAVPF 111',
+  'a=mid:2',
+  'a=sendonly',
+  `a=msid:${HOST_SYSTEM_AUDIO_STREAM_ID} 91be04`,
+  '',
+].join('\r\n');
+
+test('аудио: mic-линия зрителя ищется по метке a=msid:kadr-viewer-mic', () => {
+  const secs = parseAudioSections(NEW_SDP);
+  assert.equal(secs.length, 2);
+  assert.equal(secs[0].mid, '1');
+  assert.equal(secs[0].dir, 'sendrecv');
+  assert.equal(secs[0].msidStream, HOST_MIC_STREAM_ID);
+  assert.equal(secs[1].mid, '2');
+  assert.equal(secs[1].dir, 'sendonly');
+  assert.equal(secs[1].msidStream, HOST_SYSTEM_AUDIO_STREAM_ID);
+  assert.equal(findViewerMicMid(NEW_SDP), '1');
+  // У нового отправителя recvonly-раздела нет — старый поиск ничего не находит.
+  assert.equal(findAudioRecvMid(NEW_SDP), '');
+  // Направление у зрителя всегда sendrecv (не меняется после answer).
+  assert.equal(viewerMicDirection(false), 'sendrecv');
+  assert.equal(viewerMicDirection(true), 'sendrecv');
+});
+
+test('аудио: без метки mic-линия определяется как sendrecv, старый recvonly — запасной вариант', () => {
+  const noTag = NEW_SDP.replace(`a=msid:${HOST_MIC_STREAM_ID} 7f3c2a`, 'a=msid:-');
+  assert.equal(findViewerMicMid(noTag), '1');
+  // Старый формат 3.1.0–3.1.2 (все аудио sendonly + один recvonly).
+  assert.equal(findViewerMicMid(SDP), '3');
+  // Системный звук никогда не выбирается как микрофонная линия.
+  const onlySystem = NEW_SDP.replace('a=sendrecv\r\na=msid:kadr-viewer-mic 7f3c2a', 'a=sendonly\r\na=msid:other 1');
+  assert.equal(findViewerMicMid(onlySystem), '');
+});
+
+test('аудио: сводка трансиверов содержит mid, направление и msid', () => {
+  const sum = audioTransceiverSummary(NEW_SDP);
+  assert.deepEqual(sum.map((s) => s.mid), ['1', '2']);
+  assert.equal(sum[0].msid, `${HOST_MIC_STREAM_ID} 7f3c2a`);
+});
+
+test('mic-status: ведущий подтверждает приём байтов, мусор отбрасывается', () => {
+  const live = parseControlMessage(JSON.stringify(buildMicStatus({ live: true, bytes: 1234 })));
+  assert.deepEqual(live, { type: 'mic-status', live: true, bytes: 1234 });
+  const off = parseControlMessage(JSON.stringify(buildMicStatus({ live: false, bytes: -5 })));
+  assert.deepEqual(off, { type: 'mic-status', live: false, bytes: 0 });
+  assert.equal(parseControlMessage(JSON.stringify({ type: 'mic-status' })), null);
+  assert.equal(parseControlMessage(JSON.stringify({ type: 'mic-status', live: 'yes' })), null);
+});
+
 /* ---------------------- Микрофон ---------------------- */
 
 test('микрофон: ограничения обработки следуют настройкам', () => {
@@ -203,7 +267,8 @@ test('настройки: новые поля сохраняются и чита
   assert.equal(base.qualityMode, 'auto');
   assert.equal(base.contentHint, 'detail');
   assert.equal(base.noiseSuppression, true);
-  assert.equal(base.viewerMicEnabled, false);
+  // Голос зрителя по умолчанию слышен (с предупреждением про эхо на одном ПК).
+  assert.equal(base.viewerMicEnabled, true);
   assert.equal(base.fpsCap, 30);
 
   const saved = serializeSettings({
@@ -244,7 +309,8 @@ test('настройки: мусор отбрасывается', () => {
   assert.equal(s.contentHint, 'detail');
   assert.equal(s.maxBitrate, 0);
   assert.equal(s.noiseSuppression, true);
-  assert.equal(s.viewerMicEnabled, false);
+  // Строка 'true' — не boolean, поэтому берётся значение по умолчанию (true).
+  assert.equal(s.viewerMicEnabled, true);
 });
 
 /* ---------------------- Адаптивные потолки ---------------------- */

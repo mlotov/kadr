@@ -243,6 +243,12 @@ export async function runDiagnostics({ signalingBaseUrl = '', viewerBaseUrl = ''
     if (active) {
       const db = Number(d.screenAudioLevelDb);
       parts.push('уровень ' + (Number.isFinite(db) ? db.toFixed(1) : '-120.0') + ' dBFS');
+      parts.push('буфер ' + (Number(d.screenAudioBufferedMs) || 0) + ' мс (предбуфер ' + (Number(d.screenAudioPrebufferMs) || 80) + ' мс)');
+      parts.push('недобор ' + (Number(d.screenAudioUnderruns) || 0) + ', переполнение ' + (Number(d.screenAudioOverruns) || 0));
+      const rate = Number(d.screenAudioContextRate) || 0;
+      if (rate > 0) {
+        parts.push('частота контекста ' + rate + ' Гц' + (d.screenAudioResampled ? ' (передискретизация из 48 кГц)' : ''));
+      }
     }
     parts.push('переактиваций: ' + (Number(d.screenAudioReconnects) || 0));
     if (d.screenAudioError) parts.push('ошибка: ' + d.screenAudioError);

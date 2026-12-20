@@ -317,7 +317,6 @@ struct Chunker<'a> {
     buf: Vec<u8>,
     stop: &'a AtomicBool,
     on_chunk: &'a mut dyn FnMut(&[u8]) -> bool,
-    last_emit: Instant,
 }
 
 impl<'a> Chunker<'a> {
@@ -326,40 +325,22 @@ impl<'a> Chunker<'a> {
             buf: Vec::with_capacity(CHUNK_BYTES * 2),
             stop,
             on_chunk,
-            last_emit: Instant::now(),
         }
     }
 
     /// Добавляет кадры PCM. Возвращает false, если получатель попросил остановиться.
+    /// Неполный хвост остаётся в буфере до следующего пакета: нули сюда не
+    /// подмешиваются, иначе реальный звук чередовался бы с вставками тишины
+    /// (щелчки и «дёрганый» звук на приёме).
     fn push(&mut self, data: &[u8]) -> bool {
         self.buf.extend_from_slice(data);
         while self.buf.len() >= CHUNK_BYTES {
             let chunk: Vec<u8> = self.buf.drain(..CHUNK_BYTES).collect();
-            self.last_emit = Instant::now();
             if !(self.on_chunk)(&chunk) {
                 return false;
             }
         }
         true
-    }
-
-    /// Тишина: если данных давно нет, отправляем нулевой блок, чтобы поток
-    /// в WebView не прерывался и буфер не опустошался.
-    fn silence_if_starved(&mut self) -> bool {
-        if self.last_emit.elapsed() < Duration::from_millis(20) {
-            return true;
-        }
-        let zeros = [0u8; CHUNK_BYTES];
-        self.last_emit = Instant::now();
-        // Неполный остаток дополняем нулями и отправляем вместе с блоком.
-        if !self.buf.is_empty() {
-            let need = CHUNK_BYTES - self.buf.len().min(CHUNK_BYTES);
-            self.buf.extend_from_slice(&zeros[..need]);
-            if self.buf.len() > CHUNK_BYTES {
-                self.buf.truncate(CHUNK_BYTES);
-            }
-        }
-        (self.on_chunk)(&zeros)
     }
 
     fn stop(&self) -> bool {
@@ -368,6 +349,8 @@ impl<'a> Chunker<'a> {
 }
 
 /// Читает доступные пакеты из захвата. Err — клиент нужно переактивировать.
+/// Если пакетов нет (на устройстве тишина, WASAPI loopback их не отдаёт),
+/// просто ждём следующий пакет: WebView сам добивает тишину в аудиобуфере.
 fn pump(session: &Session, chunker: &mut Chunker<'_>) -> Result<(), String> {
     loop {
         if chunker.stop() {
@@ -377,7 +360,6 @@ fn pump(session: &Session, chunker: &mut Chunker<'_>) -> Result<(), String> {
         if wait != WAIT_OBJECT_0 && wait != WAIT_TIMEOUT {
             return Err(format!("ожидание события захвата завершилось с кодом {}", wait.0));
         }
-        let mut drained_any = false;
         loop {
             if chunker.stop() {
                 return Ok(());
@@ -404,7 +386,7 @@ fn pump(session: &Session, chunker: &mut Chunker<'_>) -> Result<(), String> {
             }
             let bytes = got as usize * FRAME_BYTES;
             let ok = if flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32 != 0 || data.is_null() {
-                // Тихий буфер: отправляем нули, интервал не пропускаем.
+                // Тихий буфер: это настоящие нулевые сэмплы за интервал.
                 let zeros = vec![0u8; bytes];
                 chunker.push(&zeros)
             } else {
@@ -415,13 +397,9 @@ fn pump(session: &Session, chunker: &mut Chunker<'_>) -> Result<(), String> {
             if let Err(e) = unsafe { session.capture.ReleaseBuffer(got) } {
                 return Err(hr_error("ReleaseBuffer", e));
             }
-            drained_any = true;
             if !ok {
                 return Ok(());
             }
-        }
-        if !drained_any && !chunker.silence_if_starved() {
-            return Ok(());
         }
     }
 }

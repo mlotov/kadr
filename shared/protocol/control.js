@@ -17,6 +17,7 @@ export const CONTROL_TYPES = Object.freeze({
   STREAM_ENDED: 'stream-ended',
   HELLO: 'hello',
   STATS: 'stats',
+  MIC_STATUS: 'mic-status',
 });
 
 /* Причины, по которым запрошенный профиль не достигнут. */
@@ -137,6 +138,17 @@ export function buildHello(role, version) {
   return { type: CONTROL_TYPES.HELLO, role: role === 'host' ? 'host' : 'viewer', version: Number(version) || 0 };
 }
 
+/* Подтверждение от ведущего, что его приёмник реально получает байты
+   микрофона зрителя. Зритель показывает «микрофон передаётся» только
+   после такого подтверждения (а не сразу после replaceTrack). */
+export function buildMicStatus({ live = false, bytes = 0 } = {}) {
+  return {
+    type: CONTROL_TYPES.MIC_STATUS,
+    live: live === true,
+    bytes: Math.max(0, Math.round(Number(bytes) || 0)),
+  };
+}
+
 /* Разбор входящего сообщения DataChannel. data — строка (может прийти
    и ArrayBuffer, но мы всегда шлём JSON-текст). */
 export function parseControlMessage(data) {
@@ -205,6 +217,13 @@ export function parseControlMessage(data) {
         fps: Math.max(0, msg.fps),
         rtt: Number(msg.rtt) || 0,
         loss: Number(msg.loss) || 0,
+      };
+    case CONTROL_TYPES.MIC_STATUS:
+      if (typeof msg.live !== 'boolean') return null;
+      return {
+        type: CONTROL_TYPES.MIC_STATUS,
+        live: msg.live,
+        bytes: Math.max(0, Math.round(Number(msg.bytes) || 0)),
       };
     default:
       return null;

@@ -10,8 +10,8 @@ import {
   addRemoteIceCandidate, addCandidateToCounts, formatCandidateCounts,
 } from '../shared/webrtc/ice.js';
 import { orderedVideoCodecs, applyVideoCodecPreferences } from '../shared/webrtc/codecs.js';
-import { findAudioRecvMid, viewerMicDirection } from '../shared/webrtc/audio-routing.js';
-export { findAudioRecvMid };
+import { findAudioRecvMid, findViewerMicMid, viewerMicDirection } from '../shared/webrtc/audio-routing.js';
+export { findAudioRecvMid, findViewerMicMid };
 
 export function pcState(pc) {
   if (!pc) return 'closed';
@@ -210,17 +210,17 @@ export class ViewerPeer {
     await this.flushIce();
   }
 
-  /* Трансивер, в который зритель может отправить свой микрофон.
-     Отправитель добавляет в offer отдельный аудио-раздел «recvonly»;
-     на стороне зрителя он виден как аудио-трансивер с направлением
-     sendonly. Ищем его строго по mid из SDP. */
+  /* Трансивер, в который зритель отправляет свой микрофон.
+     Новый отправитель (3.1.3+) даёт его в offer как sendrecv с меткой
+     a=msid:kadr-viewer-mic; старый — как отдельный recvonly-раздел.
+     Ищем по mid из SDP: сначала по метке/sendrecv, затем по recvonly. */
   micTransceiver() {
     const pc = this.pc;
     if (!pc || typeof pc.getTransceivers !== 'function') return null;
     try {
       const trs = pc.getTransceivers().filter(Boolean);
       const sdp = pc.remoteDescription ? pc.remoteDescription.sdp : '';
-      const mid = findAudioRecvMid(sdp);
+      const mid = findViewerMicMid(sdp) || findAudioRecvMid(sdp);
       if (!mid) return null;
       const byMid = trs.find((t) => t.mid != null && String(t.mid) === String(mid));
       return byMid || null;
@@ -229,16 +229,15 @@ export class ViewerPeer {
     }
   }
 
-  /* Зритель принимает микрофон и системный звук ведущего и (только если
-     это разрешено) отправляет свой микрофон в один конкретный трансивер.
-     Остальные аудиотрансиверы не трогаем: их направления заданы
-     отправителем (sendonly → у зрителя recvonly). */
+  /* Вызывается ДО createAnswer: у трансивера, пришедшего в sendrecv-разделе
+     ведущего, направление по умолчанию recvonly. Выставляем sendrecv, чтобы
+     зритель мог отправить микрофон по этой же m-линии. После answer
+     направление не меняется никогда — только replaceTrack(track/null). */
   prepareMicTransceiver() {
     const pc = this.pc;
     const tr = this.micTransceiver();
     if (!tr) return null;
-    // Отправку микрофона включаем только по явному разрешению ведущего.
-    const want = viewerMicDirection(this.micAllowed);
+    const want = viewerMicDirection();
     if (tr.direction !== want) {
       try { tr.direction = want; } catch { /* необязательно */ }
     }
@@ -255,20 +254,16 @@ export class ViewerPeer {
     if (this.micTransceiver()) return true;
     const pc = this.pc;
     const sdp = pc && pc.remoteDescription ? pc.remoteDescription.sdp : '';
-    return !!findAudioRecvMid(sdp);
+    return !!(findViewerMicMid(sdp) || findAudioRecvMid(sdp));
   }
 
   /* Включение микрофона зрителя без повторной сигнализации:
-     подменяем дорожку у уже согласованного аудио-отправителя. */
+     только replaceTrack(track) у уже согласованного отправителя. */
   async enableMic(track) {
     if (this.closed || !track) return false;
     if (!this.micAllowed) return false;
     const tr = this.micTransceiver();
-    if (!tr) return false;
-    if (tr.direction !== 'sendonly') {
-      try { tr.direction = 'sendonly'; } catch { /* необязательно */ }
-    }
-    if (!tr.sender || typeof tr.sender.replaceTrack !== 'function') return false;
+    if (!tr || !tr.sender || typeof tr.sender.replaceTrack !== 'function') return false;
     try {
       await tr.sender.replaceTrack(track);
       return true;
@@ -277,6 +272,7 @@ export class ViewerPeer {
     }
   }
 
+  /* Выключение: replaceTrack(null), направление не трогаем. */
   async disableMic() {
     const tr = this.micTransceiver();
     if (!tr || !tr.sender || typeof tr.sender.replaceTrack !== 'function') return;

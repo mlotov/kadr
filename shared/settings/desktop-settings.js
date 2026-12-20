@@ -24,7 +24,7 @@ export function defaultSettings(buildConfig = {}) {
     echoCancellation: true,
     autoGainControl: true,
     systemAudio: true,
-    viewerMicEnabled: false,      // по умолчанию зритель не отправляет микрофон
+    viewerMicEnabled: true,       // ведущий по умолчанию принимает микрофон зрителя
     sourceId: '',
   };
 }
@@ -70,7 +70,7 @@ export function serializeSettings(settings) {
     echoCancellation: settings.echoCancellation !== false,
     autoGainControl: settings.autoGainControl !== false,
     systemAudio: !!settings.systemAudio,
-    viewerMicEnabled: settings.viewerMicEnabled === true,
+    viewerMicEnabled: settings.viewerMicEnabled !== false,
     sourceId: settings.sourceId || '',
   };
 }

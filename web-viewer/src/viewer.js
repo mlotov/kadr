@@ -10,6 +10,9 @@ import { AdaptiveQualityController } from '../shared/protocol/adaptive.js';
 import { QUALITY_FAIL_TEXT } from '../shared/protocol/control.js';
 import { parseInviteLocation, isValidRoomId, isValidToken } from '../shared/protocol/invite.js';
 import { DEFAULT_STUN, ERROR_MESSAGES, RESOLUTIONS, FPS_OPTIONS } from '../shared/constants/index.js';
+import {
+  micProcessingSupport, buildMicConstraints, readMicProcessing, micProcessingStates,
+} from '../shared/webrtc/mic-processing.js';
 
 const ui = new ViewerUI();
 const isMobile = /Android|iPhone|iPad|iPod|Mobile/i.test(navigator.userAgent) ||
@@ -40,6 +43,38 @@ let micStream = null;
 let micTrack = null;
 let micOn = false;
 let micBusy = false;
+// Микрофон считается включённым для ведущего только после подтверждения
+// mic-status (ведущий реально получает байты). До этого — состояние pending.
+let micConfirmed = false;
+let micConfirmTimer = 0;
+let micWarnTimer = 0;
+let micActual = { noiseSuppression: null, echoCancellation: null, autoGainControl: null, deviceId: '' };
+let micAudioSupport = { noiseSuppression: true, echoCancellation: true, autoGainControl: true };
+
+const MIC_AUDIO_KEY = 'kadr-viewer-mic-audio-v1';
+
+/* Настройки обработки микрофона зрителя: хранятся локально, по умолчанию
+   все включены. Показываем только то, что поддерживает браузер. */
+function loadMicAudioPrefs() {
+  const out = { noiseSuppression: true, echoCancellation: true, autoGainControl: true };
+  try {
+    const raw = JSON.parse(localStorage.getItem(MIC_AUDIO_KEY) || 'null');
+    if (raw && typeof raw === 'object') {
+      for (const k of Object.keys(out)) if (typeof raw[k] === 'boolean') out[k] = raw[k];
+    }
+  } catch { /* приватный режим или повреждённые данные */ }
+  // Неподдерживаемые ограничения не запрашиваем и не показываем.
+  for (const k of Object.keys(out)) if (!micAudioSupport[k]) out[k] = false;
+  return out;
+}
+
+function saveMicAudioPrefs() {
+  try { localStorage.setItem(MIC_AUDIO_KEY, JSON.stringify(micAudioPrefs)); } catch { /* закрыто */ }
+}
+
+let micAudioPrefs = { noiseSuppression: true, echoCancellation: true, autoGainControl: true };
+micAudioSupport = micProcessingSupport();
+micAudioPrefs = loadMicAudioPrefs();
 
 const store = {
   key(name) { return `${name}:${invite ? invite.roomId : ''}`; },
@@ -167,6 +202,7 @@ function init() {
 
   ui.setRotateAvailable(player.canLockOrientation());
   bindUi();
+  applyMicAudioUi();
   startSession();
 }
 
@@ -368,6 +404,10 @@ function handleControl(msg) {
       });
       // Микрофон зрителя разрешён только если ведущий явно включил его.
       if (peer && typeof peer.setMicAllowed === 'function') peer.setMicAllowed(!!msg.allowViewerMic);
+      if (msg.allowViewerMic !== true && micOn) {
+        stopViewerMicLocal();
+        ui.toast('Ведущий выключил приём микрофона');
+      }
       if (hostMode === 'fixed') {
         quality.setLocked(true);
         if (hostProfile) quality.confirmApplied(hostProfile.height, hostProfile.fps);
@@ -392,6 +432,21 @@ function handleControl(msg) {
       syncQualityPicker();
       break;
     }
+    case 'mic-status': {
+      // Подтверждение ведущего: его приёмник получает байты нашего микрофона.
+      if (!micOn) break;
+      if (msg.live) {
+        if (!micConfirmed) {
+          micConfirmed = true;
+          clearMicTimers();
+          ui.toast('Микрофон передаётся — ведущий вас слышит');
+        }
+      } else if (micConfirmed) {
+        micConfirmed = false;
+      }
+      syncMicUi();
+      break;
+    }
     case 'stream-ended': {
       clearStoredSession();
       fatal('Трансляция остановлена', 'Отправитель прекратил показ экрана.', { kind: 'ended' });
@@ -412,13 +467,22 @@ function resetPeer() {
 
 /* ------------------------- Микрофон зрителя ------------------------- */
 
+function clearMicTimers() {
+  if (micConfirmTimer) { clearTimeout(micConfirmTimer); micConfirmTimer = 0; }
+  if (micWarnTimer) { clearTimeout(micWarnTimer); micWarnTimer = 0; }
+}
+
 function stopViewerMicLocal() {
   micOn = false;
+  micConfirmed = false;
+  clearMicTimers();
   if (micTrack) { try { micTrack.stop(); } catch { /* уже */ } }
   if (micStream) { try { micStream.getTracks().forEach((t) => { try { t.stop(); } catch { /* уже */ } }); } catch { /* уже */ } }
   micTrack = null;
   micStream = null;
+  micActual = { noiseSuppression: null, echoCancellation: null, autoGainControl: null, deviceId: '' };
   if (peer) peer.disableMic().catch(() => {});
+  applyMicAudioUi();
 }
 
 function micSupported() {
@@ -429,8 +493,27 @@ function syncMicUi() {
   // Микрофон зрителя — отдельный режим, включаемый только ведущим.
   // По умолчанию кнопка скрыта и разрешение на микрофон не запрашивается.
   const available = !!(peer && !peer.closed) && peer.micAllowed === true;
-  const state = micOn ? 'on' : (micBusy ? 'busy' : (available ? 'off' : 'hidden'));
+  let state;
+  if (micBusy) state = 'busy';
+  else if (micOn) state = micConfirmed ? 'on' : 'pending';
+  else state = available ? 'off' : 'hidden';
   ui.setMicState(state);
+}
+
+/* Показывает переключатели только для поддерживаемых браузером
+   ограничений и фактические применённые значения, когда микрофон включён. */
+function applyMicAudioUi() {
+  const sup = micProcessingSupport();
+  for (const k of ['noiseSuppression', 'echoCancellation', 'autoGainControl']) {
+    if (!sup[k]) micAudioPrefs[k] = false;
+  }
+  let note = '';
+  if (micOn) {
+    const st = micProcessingStates(micActual);
+    const word = (v) => (v === 'on' ? 'вкл' : v === 'off' ? 'выкл' : 'не подтверждено');
+    note = `Применено: шумоподавление ${word(st.noiseSuppression)}, эхоподавление ${word(st.echoCancellation)}, АРУ ${word(st.autoGainControl)}.`;
+  }
+  ui.setMicAudio(micAudioPrefs, sup, note);
 }
 
 /* Ручной выбор качества доступен, только если ведущий разрешил и режим
@@ -440,15 +523,11 @@ function syncQualityPicker() {
   ui.setQualityPicker(visible, RESOLUTIONS.slice().reverse(), FPS_OPTIONS.slice().reverse(), quality.current);
 }
 
-/* Микрофон: на Safari часть ограничений может не поддержаться —
-   тогда пробуем самый простой запрос. */
+/* Микрофон: запрашиваем только выбранные и поддерживаемые ограничения;
+   на Safari часть ограничений может не поддержаться — тогда пробуем
+   более простой запрос. */
 async function openMicStream() {
-  const audio = {
-    echoCancellation: true,
-    noiseSuppression: true,
-    autoGainControl: true,
-    channelCount: { ideal: 1 },
-  };
+  const audio = buildMicConstraints(micAudioPrefs);
   try {
     return await navigator.mediaDevices.getUserMedia({ audio, video: false });
   } catch (e) {
@@ -456,7 +535,16 @@ async function openMicStream() {
     if (name !== 'OverconstrainedError' && name !== 'TypeError' && name !== 'ConstraintNotSatisfiedError') {
       throw e;
     }
-    return await navigator.mediaDevices.getUserMedia({ audio: true, video: false });
+    const sup = micProcessingSupport();
+    const safe = { channelCount: { ideal: 1 } };
+    for (const k of ['noiseSuppression', 'echoCancellation', 'autoGainControl']) {
+      if (sup[k]) safe[k] = micAudioPrefs[k] !== false;
+    }
+    try {
+      return await navigator.mediaDevices.getUserMedia({ audio: safe, video: false });
+    } catch {
+      return await navigator.mediaDevices.getUserMedia({ audio: true, video: false });
+    }
   }
 }
 
@@ -496,8 +584,18 @@ async function toggleViewerMic() {
     } else {
       micStream = stream;
       micTrack = track;
+      micActual = readMicProcessing(track);
       micOn = true;
-      ui.toast('Микрофон включён — вас слышит отправитель');
+      micConfirmed = false;
+      clearMicTimers();
+      // «Включён» показываем только после подтверждения ведущего (mic-status).
+      ui.toast('Микрофон включён — ждём подтверждения ведущего…');
+      micWarnTimer = setTimeout(() => {
+        micWarnTimer = 0;
+        if (micOn && !micConfirmed) {
+          ui.toast('Микрофон включён, но звук пока не доходит до ведущего. Проверьте разрешение и выбранное устройство.', 5000);
+        }
+      }, 4000);
     }
   } catch (e) {
     const name = e && e.name ? e.name : '';
@@ -509,6 +607,47 @@ async function toggleViewerMic() {
   } finally {
     micBusy = false;
     syncMicUi();
+    applyMicAudioUi();
+  }
+}
+
+/* Смена обработки на ходу: новый getUserMedia с обновлёнными ограничениями
+   и replaceTrack в тот же отправитель — соединение и видео не прерываются. */
+let micSettingsBusy = false;
+async function applyMicAudioSettings() {
+  saveMicAudioPrefs();
+  applyMicAudioUi();
+  if (!micOn || micBusy || micSettingsBusy || !peer || peer.closed) return;
+  micSettingsBusy = true;
+  const oldStream = micStream;
+  try {
+    const stream = await openMicStream();
+    const track = stream.getAudioTracks()[0];
+    if (!track) {
+      stream.getTracks().forEach((t) => { try { t.stop(); } catch { /* уже */ } });
+      throw Object.assign(new Error('Нет аудиодорожки'), { name: 'NotFoundError' });
+    }
+    const ok = await peer.enableMic(track);
+    if (!ok) {
+      stream.getTracks().forEach((t) => { try { t.stop(); } catch { /* уже */ } });
+      ui.toast('Не удалось применить настройки микрофона');
+      return;
+    }
+    micStream = stream;
+    micTrack = track;
+    micActual = readMicProcessing(track);
+    if (oldStream && oldStream !== stream) {
+      oldStream.getTracks().forEach((t) => { try { t.stop(); } catch { /* уже */ } });
+    }
+    ui.toast('Настройки обработки микрофона применены');
+  } catch (e) {
+    const name = e && e.name ? e.name : '';
+    ui.toast(name === 'NotAllowedError' || name === 'SecurityError'
+      ? 'Доступ к микрофону запрещён'
+      : 'Не удалось применить настройки микрофона');
+  } finally {
+    micSettingsBusy = false;
+    applyMicAudioUi();
   }
 }
 
@@ -676,6 +815,19 @@ function bindUi() {
   });
   if (ui.el.btnMic) {
     ui.el.btnMic.addEventListener('click', () => { toggleViewerMic(); });
+  }
+  const audioBind = [
+    ['micNoiseSuppression', 'noiseSuppression'],
+    ['micEchoCancellation', 'echoCancellation'],
+    ['micAutoGainControl', 'autoGainControl'],
+  ];
+  for (const [elKey, prefKey] of audioBind) {
+    const input = ui.el[elKey];
+    if (!input) continue;
+    input.addEventListener('change', () => {
+      micAudioPrefs[prefKey] = input.checked;
+      applyMicAudioSettings();
+    });
   }
   if (ui.el.btnApplyQuality) {
     ui.el.btnApplyQuality.addEventListener('click', () => {

@@ -17,8 +17,9 @@ import {
 } from '../shared/protocol/signaling.js';
 import {
   parseControlMessage, buildQualityApplied, buildQualityFailed, buildStreamEnded, buildHello,
-  buildModeMessage, QUALITY_FAIL_TEXT,
+  buildModeMessage, buildMicStatus, QUALITY_FAIL_TEXT,
 } from '../shared/protocol/control.js';
+import { HOST_MIC_STREAM_ID, HOST_SYSTEM_AUDIO_STREAM_ID } from '../shared/webrtc/audio-routing.js';
 import { buildInviteUrl, isValidRoomId, isValidToken } from '../shared/protocol/invite.js';
 import { normalizeSignalingBase } from '../shared/protocol/signaling.js';
 import { normalizeBaseUrl } from '../shared/protocol/invite.js';
@@ -203,7 +204,8 @@ export class HostSession {
     this.allowViewerQuality = settings.allowViewerQuality !== false;
     this.contentHint = CONTENT_HINTS.includes(settings.contentHint) ? settings.contentHint : 'detail';
     this.maxBitrate = Number.isFinite(Number(settings.maxBitrate)) ? Math.max(0, Number(settings.maxBitrate)) : 0;
-    this.viewerMicEnabled = settings.viewerMicEnabled === true;
+    // По умолчанию голос зрителя слышен (с предупреждением про эхо на одном ПК).
+    this.viewerMicEnabled = settings.viewerMicEnabled !== false;
     this.micProcessing = {
       noiseSuppression: settings.noiseSuppression !== false,
       echoCancellation: settings.echoCancellation !== false,
@@ -660,7 +662,11 @@ export class HostSession {
       format: SYSTEM_AUDIO_FORMAT,
       levelDb: -120,
       underruns: 0,
+      overruns: 0,
       bufferedMs: 0,
+      contextRate: 0,
+      resampled: false,
+      prebufferMs: 80,
       error: '',
       reconnects: 0,
     };
@@ -702,7 +708,11 @@ export class HostSession {
     const s = stats || {};
     this.screenAudioInfo.levelDb = Number.isFinite(s.levelDb) ? s.levelDb : -120;
     this.screenAudioInfo.underruns = Number(s.underruns) || 0;
+    this.screenAudioInfo.overruns = Number(s.overruns) || 0;
     this.screenAudioInfo.bufferedMs = Number(s.bufferedMs) || 0;
+    if (Number(s.contextRate) > 0) this.screenAudioInfo.contextRate = Number(s.contextRate);
+    this.screenAudioInfo.resampled = s.resampled === true;
+    if (Number(s.prebufferMs) > 0) this.screenAudioInfo.prebufferMs = Number(s.prebufferMs);
   }
 
   async stopScreenAudio() {
@@ -819,14 +829,27 @@ export class HostSession {
   }
 
   /* Включить или выключить звук микрофонов зрителей у отправителя.
-     ВАЖНО: это только локальное воспроизведение на компьютере ведущего.
-     По умолчанию выключено, чтобы голос зрителя не попал обратно в
-     захватываемый системный звук (обратная петля). */
+     Это локальное воспроизведение на компьютере ведущего: громкость всегда 1,
+     управляем только через muted. При включении обязательно вызываем play()
+     синхронно в том же пользовательском жесте (клик по флажку), иначе
+     автовоспроизведение может быть заблокировано.
+     Системный звук захватывает весь ПК, кроме процессов Kadr, поэтому голос
+     зрителя в трансляцию не возвращается; но микрофон ведущего может услышать
+     колонки — отсюда предупреждение про эхо на одном ПК. */
   setViewerMicEnabled(enabled) {
     this.viewerMicEnabled = enabled === true;
     for (const entry of this.peers.values()) {
-      if (entry.remoteAudio) {
-        try { entry.remoteAudio.muted = !this.viewerMicEnabled; } catch { /* уже */ }
+      const audio = entry.remoteAudio;
+      if (audio) {
+        try {
+          audio.volume = 1;
+          audio.muted = !this.viewerMicEnabled;
+          // play() — синхронно, до любых await: остаёмся в жесте пользователя.
+          if (this.viewerMicEnabled) {
+            const p = audio.play();
+            if (p && typeof p.catch === 'function') p.catch(() => { /* повторим по unmute */ });
+          }
+        } catch { /* уже */ }
       }
       // Отправляем зрителю разрешение на микрофон.
       this.sendControl(entry, buildModeMessage({
@@ -943,6 +966,13 @@ export class HostSession {
       screenAudioError: audio ? audio.error : '',
       screenAudioReconnects: audio ? (Number(audio.reconnects) || 0) : 0,
       screenAudioUnderruns: audio ? (Number(audio.underruns) || 0) : 0,
+      screenAudioOverruns: audio ? (Number(audio.overruns) || 0) : 0,
+      screenAudioBufferedMs: audio ? (Number(audio.bufferedMs) || 0) : 0,
+      screenAudioContextRate: audio ? (Number(audio.contextRate) || 0) : 0,
+      screenAudioResampled: !!(audio && audio.resampled),
+      screenAudioPrebufferMs: audio ? (Number(audio.prebufferMs) || 80) : 80,
+      viewerMicLive: !!(primary && primary.micLive),
+      viewerMicBytes: primary ? (Number(primary.viewerMicBytes) || 0) : 0,
       lastError: this.lastError || (primary && primary.lastError) || '',
       viewers,
     };
@@ -1468,7 +1498,8 @@ export class HostSession {
       iceRestarts: 0, restartAttempts: 0, iceTimer: 0, disconnectTimer: 0, offerTimer: 0,
       videoSender: null, micSender: null, screenAudioSender: null,
       micTr: null, screenAudioTr: null,
-      viewerMicTr: null, remoteMicTrack: null, remoteAudio: null, remoteMicCleanup: null, micLive: false,
+      remoteMicTrack: null, remoteAudio: null, remoteMicCleanup: null, micLive: false,
+      viewerMicBytes: 0, viewerMicBytesPrev: 0, viewerMicActiveAt: 0, viewerMicLastSentAt: 0, viewerMicLastLive: null,
       sentIce: {}, recvIce: {}, recvIceSeen: new Set(), iceErrors: 0,
     };
     this.peers.set(viewerId, entry);
@@ -1508,23 +1539,25 @@ export class HostSession {
 
     try {
       entry.videoSender = pc.addTrack(this.videoTrack, this.captureStream);
-      // Дорожки микрофона и звука системы создаём всегда (sendonly):
-      // так их можно включать, выключать и менять на ходу через
-      // replaceTrack, без повторного согласования.
-      entry.micTr = pc.addTransceiver('audio', { direction: 'sendonly' });
+      // Микрофон ведущего — ОДИН аудиотрансивер sendrecv с меткой
+      // kadr-viewer-mic: по этой же m-линии зритель отправляет свой
+      // микрофон обратно через replaceTrack. Направление после answer
+      // не меняется (это важно для Safari/WebKit и без renegotiation).
+      entry.micTr = pc.addTransceiver('audio', { direction: 'sendrecv' });
       entry.micSender = entry.micTr.sender;
+      tagAudioSender(entry.micSender, HOST_MIC_STREAM_ID);
       if (entry.micSender && this.micTrack) {
         entry.micSender.replaceTrack(this.micTrack).then(() => tuneAudioSender(entry.micSender, VOICE_BITRATE)).catch(() => {});
       }
+      // Системный звук — отдельный sendonly-трансивер со своей меткой.
       entry.screenAudioTr = pc.addTransceiver('audio', { direction: 'sendonly' });
       entry.screenAudioSender = entry.screenAudioTr.sender;
+      tagAudioSender(entry.screenAudioSender, HOST_SYSTEM_AUDIO_STREAM_ID);
       if (entry.screenAudioSender && this.screenAudioTrack) {
         entry.screenAudioSender.replaceTrack(this.screenAudioTrack).then(() => tuneAudioSender(entry.screenAudioSender, SCREEN_AUDIO_MAX_BITRATE)).catch(() => {});
       }
-      // Отдельная аудиодорожка «только приём»: в неё зритель может
-      // отправить свой микрофон (только если ведущий это разрешил).
-      entry.viewerMicTr = pc.addTransceiver('audio', { direction: 'recvonly' });
-      const remoteMic = entry.viewerMicTr.receiver ? entry.viewerMicTr.receiver.track : null;
+      // Приём микрофона зрителя идёт по линии микрофона ведущего (sendrecv).
+      const remoteMic = entry.micTr.receiver ? entry.micTr.receiver.track : null;
       if (remoteMic) this.attachRemoteMic(entry, remoteMic);
       preferH264(pc);
       preferOpus(pc);
@@ -1542,8 +1575,10 @@ export class HostSession {
   }
 
   /* Воспроизведение микрофона зрителя на компьютере отправителя.
-     По умолчанию НЕ воспроизводим: голос зрителя не должен попадать в
-     захватываемый системный звук и возвращаться в трансляцию. */
+     Громкость всегда 1; включение/выключение — только через muted.
+     Голос зрителя не возвращается в трансляцию: системный звук захватывает
+     только чужие процессы (Kadr и WebView2 исключены). Но микрофон ведущего
+     может услышать колонки — поэтому в настройках есть предупреждение. */
   attachRemoteMic(entry, track) {
     if (!entry || entry.closed || !track || entry.remoteMicTrack === track) return;
     entry.remoteMicTrack = track;
@@ -1552,33 +1587,33 @@ export class HostSession {
       audio = new Audio();
       audio.autoplay = true;
       audio.playsInline = true;
+      audio.volume = 1;
       audio.muted = !this.viewerMicEnabled;
-      audio.volume = 0;
       audio.srcObject = new MediaStream([track]);
-      if (this.viewerMicEnabled) audio.play().catch(() => { /* повторим, когда появятся данные */ });
+      if (this.viewerMicEnabled) {
+        const p = audio.play();
+        if (p && typeof p.catch === 'function') p.catch(() => { /* повторим по unmute */ });
+      }
     } catch {
       audio = null;
     }
     entry.remoteAudio = audio;
-    const update = () => {
-      if (entry.closed) return;
-      const live = !!(track.readyState === 'live' && !track.muted);
-      if (entry.micLive !== live) {
-        entry.micLive = live;
-        this.emit('state');
-      }
-    };
-    track.addEventListener('unmute', update);
-    track.addEventListener('mute', update);
-    track.addEventListener('ended', update);
-    entry.remoteMicCleanup = () => {
+    const kick = () => {
+      if (entry.closed || !entry.remoteAudio || !this.viewerMicEnabled) return;
       try {
-        track.removeEventListener('unmute', update);
-        track.removeEventListener('mute', update);
-        track.removeEventListener('ended', update);
+        entry.remoteAudio.muted = false;
+        const p = entry.remoteAudio.play();
+        if (p && typeof p.catch === 'function') p.catch(() => { /* нет данных */ });
       } catch { /* уже */ }
     };
-    update();
+    track.addEventListener('unmute', kick);
+    track.addEventListener('ended', kick);
+    entry.remoteMicCleanup = () => {
+      try {
+        track.removeEventListener('unmute', kick);
+        track.removeEventListener('ended', kick);
+      } catch { /* уже */ }
+    };
   }
 
   async sendOffer(entry, iceRestart) {
@@ -2034,7 +2069,12 @@ export class HostSession {
       for (const entry of active) {
         if (entry.closed) continue;
         const s = await this.collectPeerStats(entry);
-        if (s) { entry.lastStats = s; changed = true; this.verifyPeerQuality(entry); }
+        if (s) {
+          entry.lastStats = s;
+          changed = true;
+          this.verifyPeerQuality(entry);
+          this.updateViewerMicStatus(entry);
+        }
       }
       // Оценка исходящей скорости: берём минимум по соединениям.
       let minOut = null;
@@ -2070,20 +2110,36 @@ export class HostSession {
     const now = performance.now();
     const byId = new Map();
     let outVideo = null, remoteInbound = null, pair = null;
+    // Входящий звук на mic-линии = микрофон зрителя (системный звук идёт
+    // только от ведущего, входящих аудиопотоков больше нет).
+    const micMid = entry.micTr && entry.micTr.mid != null ? String(entry.micTr.mid) : '';
+    const micTrackId = entry.remoteMicTrack && entry.remoteMicTrack.id ? String(entry.remoteMicTrack.id) : '';
+    const inboundAudio = [];
     report.forEach((r) => {
       byId.set(r.id, r);
       if (r.type === 'outbound-rtp' && (r.kind === 'video' || r.mediaType === 'video')) outVideo = r;
       if (r.type === 'remote-inbound-rtp' && (r.kind === 'video' || r.mediaType === 'video')) remoteInbound = r;
+      if (r.type === 'inbound-rtp' && (r.kind === 'audio' || r.mediaType === 'audio')) inboundAudio.push(r);
       if (r.type === 'candidate-pair' && r.state === 'succeeded') {
         if (r.selected || r.nominated) pair = r;
         else if (!pair) pair = r;
       }
     });
+    let viewerMicBytes = 0;
+    for (const r of inboundAudio) {
+      const matchMid = micMid && r.mid != null && String(r.mid) === micMid;
+      const matchTrack = micTrackId && r.trackIdentifier === micTrackId;
+      if (matchMid || matchTrack) viewerMicBytes += Number(r.bytesReceived) || 0;
+    }
+    if (!viewerMicBytes && inboundAudio.length === 1 && !micMid) {
+      viewerMicBytes = Number(inboundAudio[0].bytesReceived) || 0;
+    }
+    entry.viewerMicBytes = viewerMicBytes;
     const out = {
       ts: now, width: 0, height: 0, resolution: '', fps: 0, bitrateMbps: 0,
       rttMs: null, jitterMs: null, lossPct: 0, framesEncoded: 0, codec: '', path: '',
       localType: '', remoteType: '', availableOutgoingBitrate: null,
-      qualityLimitationReason: '', framesDropped: 0,
+      qualityLimitationReason: '', framesDropped: 0, viewerMicBytes,
     };
     if (outVideo) {
       if (typeof outVideo.qualityLimitationReason === 'string') out.qualityLimitationReason = outVideo.qualityLimitationReason;
@@ -2129,6 +2185,26 @@ export class HostSession {
     return out;
   }
 
+  /* Подтверждение зрителю, что его микрофон реально доходит до ведущего:
+     смотрим на прирост bytesReceived в inbound-rtp mic-линии. Пока байты
+     не пришли, live = false — зритель не показывает «передаётся» раньше времени. */
+  updateViewerMicStatus(entry) {
+    if (entry.closed || !entry.micTr) return;
+    const bytes = Number(entry.viewerMicBytes) || 0;
+    const now = Date.now();
+    if (bytes > entry.viewerMicBytesPrev) entry.viewerMicActiveAt = now;
+    entry.viewerMicBytesPrev = bytes;
+    const live = entry.viewerMicActiveAt > 0 && (now - entry.viewerMicActiveAt) <= 3000;
+    const changed = entry.micLive !== live;
+    entry.micLive = live;
+    const due = changed || entry.viewerMicLastLive !== live || (now - entry.viewerMicLastSentAt) >= 2000;
+    if (due && this.sendControl(entry, buildMicStatus({ live, bytes }))) {
+      entry.viewerMicLastSentAt = now;
+      entry.viewerMicLastLive = live;
+    }
+    if (changed) this.emit('state');
+  }
+
   /* ------------------------- Очистка ------------------------- */
 
   cleanupLocal() {
@@ -2170,6 +2246,23 @@ export class HostSession {
     this.reconnectAttempt = 0;
     // closing сбрасываем в конце stop(); для finishByServer он уже выставлен.
   }
+}
+
+/* Метка msid для аудиоотправителя. В Chromium/WebView2 нет стандартного
+   setStreamIds (есть только setStreams), поэтому:
+     1) если движок умеет setStreamIds — ставим метку kadr-viewer-mic /
+        kadr-system-audio, зритель найдёт линию по a=msid;
+     2) иначе даём отправителю MediaStream (msid перестаёт быть «-»), а
+        зритель находит mic-линию по направлению sendrecv в offer.
+   В любом случае маршрутизация не зависит от наличия нестандартного API. */
+function tagAudioSender(sender, streamId) {
+  if (!sender) return;
+  try {
+    if (typeof sender.setStreamIds === 'function') { sender.setStreamIds([streamId]); return; }
+    if (typeof sender.setStreams === 'function' && typeof MediaStream === 'function') {
+      sender.setStreams(new MediaStream());
+    }
+  } catch { /* метка необязательна */ }
 }
 
 function peerStateLabel(state) {

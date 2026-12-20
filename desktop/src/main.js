@@ -233,7 +233,7 @@ function applySettingsToControls() {
   el.autoGainControl.checked = settings.autoGainControl !== false;
   el.screenAudioMode.value = settings.systemAudio === false ? 'off' : 'system';
   if (!systemAudioSupport.supported) el.screenAudioMode.value = 'off';
-  el.viewerMicEnabled.checked = settings.viewerMicEnabled === true;
+  el.viewerMicEnabled.checked = settings.viewerMicEnabled !== false;
   syncMicControls();
 }
 

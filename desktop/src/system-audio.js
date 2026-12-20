@@ -9,6 +9,11 @@ import { invoke, isTauri } from './tauri.js';
 
 export const SYSTEM_AUDIO_FORMAT = 'PCM 16 бит, 48 кГц, стерео';
 export const SYSTEM_AUDIO_SOURCE = 'WASAPI process loopback (весь ПК, кроме Kadr)';
+// Предбуфер AudioWorklet: накапливаем не меньше 80 мс, прежде чем отдавать
+// звук в MediaStreamTrack (защита от «дёрганья» на старте и после пауз).
+export const SYSTEM_AUDIO_PREBUFFER_MS = 80;
+export const SYSTEM_AUDIO_RING_MS = 200;
+export const SYSTEM_AUDIO_FADE_MS = 3;
 
 export async function systemAudioStatus() {
   if (!isTauri()) {
@@ -62,7 +67,10 @@ export class NativeSystemAudio {
     this.track = null;
     this.channel = null;
     this.active = false;
-    this.stats = { levelDb: -120, underruns: 0, overruns: 0, bufferedMs: 0 };
+    this.stats = {
+      levelDb: -120, underruns: 0, overruns: 0, bufferedMs: 0,
+      contextRate: 0, resampled: false, prebufferMs: SYSTEM_AUDIO_PREBUFFER_MS,
+    };
     this.starting = false;
   }
 
@@ -83,11 +91,23 @@ export class NativeSystemAudio {
         throw new Error('WebView2 не поддерживает AudioWorklet.');
       }
       await ctx.audioWorklet.addModule(new URL('./system-audio-worklet.js', import.meta.url));
+      // Проверяем фактическую частоту контекста. Если WebView2 не дал 48 кГц,
+      // worklet сам передискретизирует поток (а не проигрывает его с неверной
+      // скоростью); факт и частота попадают в диагностику.
+      const contextRate = Number(ctx.sampleRate) || 48000;
+      this.stats.contextRate = contextRate;
+      this.stats.resampled = Math.abs(contextRate - 48000) > 1;
       const node = new AudioWorkletNode(ctx, 'system-audio-processor', {
         numberOfInputs: 0,
         numberOfOutputs: 1,
         outputChannelCount: [2],
-        processorOptions: { sampleRate: 48000, ringMs: 100 },
+        processorOptions: {
+          inputRate: 48000,
+          contextRate,
+          prebufferMs: SYSTEM_AUDIO_PREBUFFER_MS,
+          ringMs: SYSTEM_AUDIO_RING_MS,
+          fadeMs: SYSTEM_AUDIO_FADE_MS,
+        },
       });
       this.node = node;
       const dest = ctx.createMediaStreamDestination();
@@ -103,10 +123,13 @@ export class NativeSystemAudio {
         const msg = ev.data;
         if (!msg || msg.type !== 'stats') return;
         this.stats = {
-          levelDb: Number(msg.levelDb) || -120,
+          levelDb: Number.isFinite(Number(msg.levelDb)) ? Number(msg.levelDb) : -120,
           underruns: Number(msg.underruns) || 0,
           overruns: Number(msg.overruns) || 0,
           bufferedMs: Number(msg.bufferedMs) || 0,
+          contextRate: Number(msg.contextRate) || 0,
+          resampled: msg.resampled === true,
+          prebufferMs: Number(msg.prebufferMs) || SYSTEM_AUDIO_PREBUFFER_MS,
         };
         try { this.onStats({ ...this.stats }); } catch { /* необязательно */ }
       };
@@ -178,6 +201,9 @@ export class NativeSystemAudio {
     if (ctx) {
       try { await ctx.close(); } catch { /* уже */ }
     }
-    this.stats = { levelDb: -120, underruns: 0, overruns: 0, bufferedMs: 0 };
+    this.stats = {
+      levelDb: -120, underruns: 0, overruns: 0, bufferedMs: 0,
+      contextRate: 0, resampled: false, prebufferMs: SYSTEM_AUDIO_PREBUFFER_MS,
+    };
   }
 }

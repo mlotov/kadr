@@ -61,6 +61,14 @@ export class ViewerUI {
       btnResume: $('btnResume'),
       toast: $('toast'),
       rotateHint: $('rotateHint'),
+      audioPick: $('audioPick'),
+      micNoiseSuppression: $('micNoiseSuppression'),
+      micEchoCancellation: $('micEchoCancellation'),
+      micAutoGainControl: $('micAutoGainControl'),
+      wrapMicNoise: $('wrapMicNoise'),
+      wrapMicEcho: $('wrapMicEcho'),
+      wrapMicGain: $('wrapMicGain'),
+      micAudioNote: $('micAudioNote'),
     };
     this._cache = new Map();
     this._toastTimer = 0;
@@ -164,19 +172,51 @@ export class ViewerUI {
     this.el.btnMute.setAttribute('title', muted ? 'Включить звук' : 'Выключить звук');
   }
 
-  /* state: 'hidden' | 'off' | 'busy' | 'on' */
+  /* state: 'hidden' | 'off' | 'busy' | 'pending' | 'on'
+     'pending' — микрофон включён локально, но ведущий ещё не подтвердил
+     приём байтов; 'on' — подтверждён приём. */
   setMicState(state) {
     const b = this.el.btnMic;
     if (!b) return;
     this._setHidden(b, state === 'hidden' || !state);
     const on = state === 'on';
-    b.classList.toggle('active', on);
+    const pending = state === 'pending';
+    b.classList.toggle('active', on || pending);
     b.dataset.mic = state || 'off';
-    b.textContent = state === 'busy' ? '⏳' : (on ? '🎙' : '🎤');
-    const label = on ? 'Выключить микрофон' : 'Включить микрофон';
+    b.textContent = state === 'busy' ? '⏳' : (on ? '🎙' : (pending ? '⏳' : '🎤'));
+    const label = state === 'busy'
+      ? 'Включение микрофона…'
+      : pending
+        ? 'Микрофон включён, ждём подтверждения ведущего (нажмите, чтобы выключить)'
+        : on
+          ? 'Выключить микрофон'
+          : 'Включить микрофон';
     b.setAttribute('aria-label', label);
     b.title = label;
     b.disabled = state === 'busy';
+  }
+
+  /* Настройки обработки микрофона: показываем только поддерживаемые
+     браузером ограничения; note — фактические применённые значения. */
+  setMicAudio(prefs, support, note) {
+    const p = prefs || {};
+    const sup = support || {};
+    const map = [
+      ['noiseSuppression', this.el.wrapMicNoise, this.el.micNoiseSuppression],
+      ['echoCancellation', this.el.wrapMicEcho, this.el.micEchoCancellation],
+      ['autoGainControl', this.el.wrapMicGain, this.el.micAutoGainControl],
+    ];
+    for (const [key, wrap, input] of map) {
+      if (!wrap || !input) continue;
+      const supported = sup[key] !== false;
+      this._setHidden(wrap, !supported);
+      if (input.checked !== (p[key] !== false)) input.checked = p[key] !== false;
+      input.disabled = !supported;
+    }
+    if (this.el.micAudioNote) {
+      this._setHidden(this.el.micAudioNote, !note);
+      this._setText(this.el.micAudioNote, note || '');
+    }
   }
 
   setVolume(value) {

@@ -1,76 +1,41 @@
 /* AudioWorklet для системного звука.
-   Принимает PCM 16 бит, 48 кГц, стерео (interleaved) блоками по 20 мс,
-   складывает в кольцевой буфер и отдаёт в MediaStreamAudioDestinationNode.
-   При нехватке данных выдаёт нули (без разрывов), при переполнении
-   отбрасывает самые старые сэмплы. Раз в ~100 мс шлёт статистику. */
+   Принимает PCM 16 бит, 48 кГц, стерео (interleaved) блоками по 20 мс.
+   Вся логика буфера (предбуфер ≥80 мс, фейды 2–5 мс, передискретизация
+   под частоту AudioContext, подсчёт underrun/overrun) — в
+   shared/webrtc/system-audio-buffer.js, чтобы её можно было тестировать. */
+
+import { SystemAudioBuffer } from '../shared/webrtc/system-audio-buffer.js';
 
 class SystemAudioProcessor extends AudioWorkletProcessor {
   constructor(options) {
     super();
-    const opts = (options && options.processorOptions) || {};
-    const rate = opts.sampleRate || sampleRate || 48000;
-    // 100 мс буфера: компенсирует дрожание доставки блоков из Rust.
-    const ringFrames = Math.max(1024, Math.round((opts.ringMs || 100) * rate / 1000));
-    this.ringFrames = ringFrames;
-    this.left = new Float32Array(ringFrames);
-    this.right = new Float32Array(ringFrames);
-    this.readPos = 0;
-    this.writePos = 0;
-    this.available = 0;
-    this.underrunFrames = 0;
-    this.overrunFrames = 0;
-    this.peak = 0;
+    const o = (options && options.processorOptions) || {};
+    this.buf = new SystemAudioBuffer({
+      contextRate: o.contextRate || sampleRate || 48000,
+      prebufferMs: o.prebufferMs,
+      ringMs: o.ringMs,
+      fadeMs: o.fadeMs,
+      maxBufferedMs: o.maxBufferedMs,
+    });
     this.statsFrames = 0;
-    this.totalFrames = 0;
+    this.statsEvery = Math.round((sampleRate || 48000) * 0.1);
     this.port.onmessage = (ev) => {
       const msg = ev.data;
       if (!msg) return;
-      if (msg.type === 'pcm' && msg.data) this.pushPcm(msg.data);
-      else if (msg.type === 'reset') this.reset();
-    };
-  }
-
-  reset() {
-    this.readPos = 0;
-    this.writePos = 0;
-    this.available = 0;
-    this.underrunFrames = 0;
-    this.overrunFrames = 0;
-    this.peak = 0;
-  }
-
-  pushPcm(buffer) {
-    let view;
-    try {
-      view = buffer instanceof ArrayBuffer
-        ? new Int16Array(buffer)
-        : new Int16Array(buffer.buffer, buffer.byteOffset, Math.floor(buffer.byteLength / 2));
-    } catch {
-      return;
-    }
-    const frames = Math.floor(view.length / 2);
-    if (!frames) return;
-    const n = this.ringFrames;
-    // Если incoming больше кольца — берём только хвост.
-    let startFrame = 0;
-    if (frames > n) {
-      startFrame = frames - n;
-      this.overrunFrames += frames - n;
-    }
-    for (let i = startFrame; i < frames; i++) {
-      if (this.available >= n) {
-        // Переполнение: сдвигаем чтение, теряем самый старый кадр.
-        this.readPos = (this.readPos + 1) % n;
-        this.available -= 1;
-        this.overrunFrames += 1;
+      if (msg.type === 'pcm' && msg.data) {
+        let view;
+        try {
+          view = msg.data instanceof ArrayBuffer
+            ? new Int16Array(msg.data)
+            : new Int16Array(msg.data.buffer, msg.data.byteOffset, Math.floor(msg.data.byteLength / 2));
+        } catch {
+          return;
+        }
+        this.buf.pushPcm16(view);
+      } else if (msg.type === 'reset') {
+        this.buf.reset();
       }
-      const l = view[i * 2] / 32768;
-      const r = view[i * 2 + 1] / 32768;
-      this.left[this.writePos] = l;
-      this.right[this.writePos] = r;
-      this.writePos = (this.writePos + 1) % n;
-      this.available += 1;
-    }
+    };
   }
 
   process(inputs, outputs) {
@@ -78,40 +43,12 @@ class SystemAudioProcessor extends AudioWorkletProcessor {
     if (!out || out.length === 0) return true;
     const chL = out[0];
     const chR = out.length > 1 ? out[1] : out[0];
-    const frames = chL.length;
-    const n = this.ringFrames;
-    const avail = this.available;
-    const use = Math.min(avail, frames);
-    for (let i = 0; i < use; i++) {
-      const l = this.left[this.readPos];
-      const r = this.right[this.readPos];
-      chL[i] = l;
-      chR[i] = r;
-      const a = Math.max(Math.abs(l), Math.abs(r));
-      if (a > this.peak) this.peak = a;
-      this.readPos = (this.readPos + 1) % n;
-    }
-    for (let i = use; i < frames; i++) {
-      chL[i] = 0;
-      chR[i] = 0;
-    }
-    if (use < frames) this.underrunFrames += frames - use;
-    this.available -= use;
-    this.statsFrames += frames;
-    this.totalFrames += frames;
-    const statsEvery = Math.round((sampleRate || 48000) * 0.1);
-    if (this.statsFrames >= statsEvery) {
+    this.buf.process(chL, chR);
+    this.statsFrames += chL.length;
+    if (this.statsFrames >= this.statsEvery) {
       this.statsFrames = 0;
-      const peakDb = this.peak > 0 ? 20 * Math.log10(this.peak) : -120;
-      this.port.postMessage({
-        type: 'stats',
-        levelDb: Math.max(-120, Math.min(0, peakDb)),
-        underruns: this.underrunFrames,
-        overruns: this.overrunFrames,
-        bufferedMs: Math.round((this.available / (sampleRate || 48000)) * 1000),
-        totalFrames: this.totalFrames,
-      });
-      this.peak = 0;
+      const stats = this.buf.consumeStats();
+      this.port.postMessage({ type: 'stats', ...stats });
     }
     return true;
   }
