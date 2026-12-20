@@ -28,6 +28,8 @@ export function defaultSettings(buildConfig = {}) {
     systemAudio: true,
     screenAudioVolume: 1,          // громкость системного звука для зрителей
     screenAudioMuted: false,
+    micVolume: 1,                  // громкость микрофона для зрителей
+    micMuted: false,
     viewerMicEnabled: true,       // ведущий по умолчанию принимает микрофон зрителя
     sourceId: '',
   };
@@ -56,6 +58,8 @@ export function normalizeStoredSettings(raw, base) {
   if (typeof raw.systemAudio === 'boolean') out.systemAudio = raw.systemAudio;
   if (Number.isFinite(raw.screenAudioVolume)) out.screenAudioVolume = Math.max(0, Math.min(1, Number(raw.screenAudioVolume)));
   if (typeof raw.screenAudioMuted === 'boolean') out.screenAudioMuted = raw.screenAudioMuted;
+  if (Number.isFinite(raw.micVolume)) out.micVolume = Math.max(0, Math.min(1, Number(raw.micVolume)));
+  if (typeof raw.micMuted === 'boolean') out.micMuted = raw.micMuted;
   if (typeof raw.viewerMicEnabled === 'boolean') out.viewerMicEnabled = raw.viewerMicEnabled;
   if (typeof raw.sourceId === 'string') out.sourceId = raw.sourceId.slice(0, 200);
   return out;
@@ -81,6 +85,8 @@ export function serializeSettings(settings) {
     systemAudio: !!settings.systemAudio,
     screenAudioVolume: Number.isFinite(Number(settings.screenAudioVolume)) ? Math.max(0, Math.min(1, Number(settings.screenAudioVolume))) : 1,
     screenAudioMuted: settings.screenAudioMuted === true,
+    micVolume: Number.isFinite(Number(settings.micVolume)) ? Math.max(0, Math.min(1, Number(settings.micVolume))) : 1,
+    micMuted: settings.micMuted === true,
     viewerMicEnabled: settings.viewerMicEnabled !== false,
     sourceId: settings.sourceId || '',
   };

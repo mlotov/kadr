@@ -169,6 +169,24 @@
           <input id="autoGainControl" type="checkbox">
           <span>Автоматическая регулировка усиления</span>
         </label>
+        <div class="mixer-row">
+          <label class="field grow">
+            <span>Громкость микрофона</span>
+            <input id="micVolume" type="range" min="0" max="1" step="0.05" value="1">
+          </label>
+          <label class="check compact">
+            <input id="micMute" type="checkbox">
+            <span>Без звука</span>
+          </label>
+        </div>
+        <div class="meter" role="img" aria-label="Уровень микрофона">
+          <span id="micMeter" class="meter-fill"></span>
+        </div>
+        <div class="meter-scale">
+          <span id="micLevelText">Уровень: нет данных</span>
+          <span id="micClip" class="clip" hidden>перегрузка</span>
+        </div>
+
         <label class="field">
           <span>Звук экрана</span>
           <select id="screenAudioMode">

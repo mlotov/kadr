@@ -28,6 +28,7 @@ import {
 } from '../shared/webrtc/ice.js';
 import { validateSettings } from './settings.js';
 import { acquireDisplay, acquireMic, setContentHint, readMicProcessing, micProcessingMatches } from './capture.js';
+import { MicMixer } from './mic-mixer.js';
 import { NativeSystemAudio, systemAudioStatus, SYSTEM_AUDIO_FORMAT, SYSTEM_AUDIO_SOURCE } from './system-audio.js';
 import { computeOutboundBudget, scaleBitrates } from '../shared/webrtc/outbound-budget.js';
 import { degradationFor } from '../shared/webrtc/mic-processing.js';
@@ -164,7 +165,12 @@ export class HostSession {
     this.audioCapture = null;
     this.screenAudioInfo = null;
     this.micStream = null;
-    this.micTrack = null;
+    this.micTrack = null;        // дорожка для отправки (через микшер)
+    this.micRawTrack = null;     // исходная дорожка микрофона
+    this.micMixer = null;
+    this.micVolume = 1;
+    this.micMuted = false;
+    this.micMixerNote = '';
     this.baseWidth = 1920;
     this.baseHeight = 1080;
     this.baseFps = 60;
@@ -218,6 +224,9 @@ export class HostSession {
     this.screenAudioVolume = Number.isFinite(Number(settings.screenAudioVolume))
       ? Math.max(0, Math.min(1, Number(settings.screenAudioVolume))) : 1;
     this.screenAudioMuted = settings.screenAudioMuted === true;
+    this.micVolume = Number.isFinite(Number(settings.micVolume))
+      ? Math.max(0, Math.min(1, Number(settings.micVolume))) : 1;
+    this.micMuted = settings.micMuted === true;
     // По умолчанию голос зрителя слышен (с предупреждением про эхо на одном ПК).
     this.viewerMicEnabled = settings.viewerMicEnabled !== false;
     this.micProcessing = {
@@ -281,9 +290,10 @@ export class HostSession {
       const mic = await acquireMic(settings.micDeviceId, this.micProcessing);
       if (mic.stream) {
         this.micStream = mic.stream;
-        this.micTrack = mic.stream.getAudioTracks()[0];
-        this.micActual = readMicProcessing(this.micTrack);
-        micNote = 'Микрофон: ' + (this.micTrack.label || 'включён');
+        const rawTrack = mic.stream.getAudioTracks()[0];
+        this.micActual = readMicProcessing(rawTrack);
+        this.micTrack = await this.attachMic(mic.stream, rawTrack);
+        micNote = 'Микрофон: ' + (rawTrack.label || 'включён');
         if (mic.note) { micNote += ' ' + mic.note; this.micNote = mic.note; }
       } else {
         micNote = mic.error
@@ -717,6 +727,8 @@ export class HostSession {
       const old = this.micStream;
       this.micStream = null;
       this.micTrack = null;
+      this.micRawTrack = null;
+      this.destroyMicMixer();
       for (const entry of this.peers.values()) {
         if (entry.closed || !entry.micSender) continue;
         try { await entry.micSender.replaceTrack(null); } catch { /* уже */ }
@@ -743,11 +755,11 @@ export class HostSession {
     }
     const old = this.micStream;
     this.micStream = mic.stream;
-    this.micTrack = track;
+    const sendTrack = await this.attachMic(mic.stream, track);
     for (const entry of this.peers.values()) {
       if (entry.closed || !entry.micSender) continue;
       try {
-        await entry.micSender.replaceTrack(track);
+        await entry.micSender.replaceTrack(sendTrack);
         tuneAudioSender(entry.micSender, VOICE_BITRATE);
       } catch { /* попробуем дальше */ }
     }
@@ -918,6 +930,52 @@ export class HostSession {
     try { return this.audioCapture.levels(); } catch { return { levelDb: -120, rmsDb: -120, clipping: false }; }
   }
 
+  /* Подключить микрофон к графу громкости. Если Web Audio недоступен,
+     отправляется исходная дорожка: микрофон не пропадает. */
+  async attachMic(stream, rawTrack) {
+    this.micRawTrack = rawTrack || null;
+    this.micMixerNote = '';
+    try {
+      if (!this.micMixer) this.micMixer = new MicMixer();
+      const out = await this.micMixer.mount(stream, { volume: this.micVolume, muted: this.micMuted });
+      if (out) {
+        this.micTrack = out;
+        return out;
+      }
+      this.micMixerNote = 'Громкость микрофона недоступна: Web Audio не создал граф.';
+    } catch (err) {
+      this.micMixerNote = 'Громкость микрофона недоступна: ' + String((err && err.message) || err);
+    }
+    this.micTrack = rawTrack || null;
+    return this.micTrack;
+  }
+
+  destroyMicMixer() {
+    if (!this.micMixer) return;
+    try { this.micMixer.destroy(); } catch { /* уже */ }
+    this.micMixer = null;
+  }
+
+  setMicVolume(v) {
+    const n = Number(v);
+    this.micVolume = Number.isFinite(n) ? Math.max(0, Math.min(1, n)) : 1;
+    if (this.micMixer) this.micMixer.setVolume(this.micVolume);
+    this.emit('state');
+    return this.micVolume;
+  }
+
+  setMicMuted(muted) {
+    this.micMuted = muted === true;
+    if (this.micMixer) this.micMixer.setMuted(this.micMuted);
+    this.emit('state');
+    return this.micMuted;
+  }
+
+  getMicLevels() {
+    if (!this.micMixer) return { levelDb: -120, rmsDb: -120, clipping: false };
+    try { return this.micMixer.levels(); } catch { return { levelDb: -120, rmsDb: -120, clipping: false }; }
+  }
+
   /* Обработка микрофона на ходу: шумоподавление, эхоподавление, АРУ.
      Меняем ограничения у работающей дорожки; если браузер не даёт —
      пересоздаём микрофонный поток и подменяем дорожку через replaceTrack
@@ -938,13 +996,14 @@ export class HostSession {
     // 1. Пробуем применить к текущей дорожке без пересоздания.
     let applied = false;
     let match = { ok: false, unknown: [], mismatched: [] };
+    const constraintTrack = this.micRawTrack || this.micTrack;
     try {
-      await this.micTrack.applyConstraints(want);
-      match = micProcessingMatches(readMicProcessing(this.micTrack), want);
+      await constraintTrack.applyConstraints(want);
+      match = micProcessingMatches(readMicProcessing(constraintTrack), want);
       applied = match.ok;
     } catch { applied = false; }
     if (applied) {
-      this.micActual = readMicProcessing(this.micTrack);
+      this.micActual = readMicProcessing(constraintTrack);
       this.micNote = '';
       this.emit('state');
       return { ok: true, recreated: false };
@@ -957,10 +1016,10 @@ export class HostSession {
     if (!track) { stopStream(mic.stream); return { ok: false, error: 'mic-unavailable' }; }
     const old = this.micStream;
     this.micStream = mic.stream;
-    this.micTrack = track;
+    const sendTrack = await this.attachMic(mic.stream, track);
     for (const entry of this.peers.values()) {
       if (entry.closed || !entry.micSender) continue;
-      try { await entry.micSender.replaceTrack(track); tuneAudioSender(entry.micSender, VOICE_BITRATE); } catch { /* попробуем дальше */ }
+      try { await entry.micSender.replaceTrack(sendTrack); tuneAudioSender(entry.micSender, VOICE_BITRATE); } catch { /* попробуем дальше */ }
     }
     if (old && old !== mic.stream) stopStream(old);
     this.micActual = readMicProcessing(track);
@@ -2402,6 +2461,8 @@ export class HostSession {
     if (this.videoTrack) {
       try { this.videoTrack.removeEventListener('ended', this.onCaptureEnded); } catch { /* уже */ }
     }
+    this.destroyMicMixer();
+    this.micRawTrack = null;
     stopStream(this.micStream);
     stopStream(this.captureStream);
     const cap = this.audioCapture;

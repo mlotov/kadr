@@ -57,7 +57,8 @@ NOT TESTED, NOT IMPLEMENTED.
 | Готовые профили качества | DONE (4.0.1, `shared/video/presets.js`) |
 | Адаптивный аудиобуфер (режимы, цель, коррекция часов) | DONE (4.0.2, тесты) |
 | Аудиомикшер: громкость и mute системного звука, индикатор | DONE (4.0.2) |
-| Аудиомикшер: уровни и громкость микрофона, голоса зрителей | NOT IMPLEMENTED |
+| Аудиомикшер: громкость, mute и уровень микрофона | DONE (4.0.3) |
+| Аудиомикшер: громкость голосов зрителей | NOT IMPLEMENTED |
 | Чат, аннотации, трей, горячие клавиши | NOT IMPLEMENTED |
 | Native Video Engine | NOT IMPLEMENTED |
 | Cloudflare kadr2-signaling / kadr2-viewer | BLOCKED — нет авторизации Cloudflare |

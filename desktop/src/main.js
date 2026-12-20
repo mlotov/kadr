@@ -77,6 +77,11 @@ const el = {
   screenAudioMeter: $('screenAudioMeter'),
   screenAudioLevelText: $('screenAudioLevelText'),
   screenAudioClip: $('screenAudioClip'),
+  micVolume: $('micVolume'),
+  micMute: $('micMute'),
+  micMeter: $('micMeter'),
+  micLevelText: $('micLevelText'),
+  micClip: $('micClip'),
   viewerMicEnabled: $('viewerMicEnabled'),
 
   watchLinkInput: $('watchLinkInput'),
@@ -252,6 +257,8 @@ function applySettingsToControls() {
   if (!systemAudioSupport.supported) el.screenAudioMode.value = 'off';
   el.screenAudioVolume.value = String(settings.screenAudioVolume ?? 1);
   el.screenAudioMute.checked = settings.screenAudioMuted === true;
+  el.micVolume.value = String(settings.micVolume ?? 1);
+  el.micMute.checked = settings.micMuted === true;
   el.viewerMicEnabled.checked = settings.viewerMicEnabled !== false;
   syncMicControls();
 }
@@ -543,6 +550,25 @@ function renderScreenAudioMixer() {
   if (el.screenAudioMute) el.screenAudioMute.disabled = !on;
 }
 
+/* Индикатор уровня микрофона. */
+function renderMicMixer() {
+  if (!el.micMeter) return;
+  const on = host.active && !!settings.micEnabled;
+  const levels = on ? host.getMicLevels() : { levelDb: -120, rmsDb: -120, clipping: false };
+  const db = Number(levels.levelDb);
+  const pos = meterPosition(db);
+  el.micMeter.style.width = `${Math.round(pos * 100)}%`;
+  el.micMeter.dataset.hot = pos > 0.9 ? '1' : '0';
+  if (el.micLevelText) {
+    el.micLevelText.textContent = on
+      ? `Уровень: ${Number.isFinite(db) && db > -120 ? db.toFixed(0) + ' dBFS' : 'тишина'}`
+      : 'Уровень: нет данных';
+  }
+  if (el.micClip) el.micClip.hidden = !levels.clipping;
+  if (el.micVolume) el.micVolume.disabled = !settings.micEnabled;
+  if (el.micMute) el.micMute.disabled = !settings.micEnabled;
+}
+
 function renderDiagnostics(d) {
   const values = formatDiag(d);
   for (const id of DIAG_IDS) el[id].textContent = values[id];
@@ -692,6 +718,7 @@ function renderHost() {
     renderViewers(viewers, room.maxViewers);
     renderDiagnostics(host.getDiagnostics());
     renderScreenAudioMixer();
+    renderMicMixer();
   } else {
     renderedInviteKey = '';
     el.viewerCount.textContent = '';
@@ -748,6 +775,7 @@ function onHostEvent(type, payload) {
     case 'diag':
       if (host.active && payload) renderDiagnostics(payload);
       renderScreenAudioMixer();
+      renderMicMixer();
       break;
     case 'progress':
       renderStartup(payload);
@@ -1566,6 +1594,17 @@ function bind() {
   el.noiseSuppression.addEventListener('change', onMicProcessing);
   el.echoCancellation.addEventListener('change', onMicProcessing);
   el.autoGainControl.addEventListener('change', onMicProcessing);
+  el.micVolume.addEventListener('input', () => {
+    settings.micVolume = Math.max(0, Math.min(1, Number(el.micVolume.value)));
+    if (host.active) host.setMicVolume(settings.micVolume);
+    persist();
+  });
+  el.micMute.addEventListener('change', () => {
+    settings.micMuted = el.micMute.checked;
+    if (host.active) host.setMicMuted(settings.micMuted);
+    persist();
+    renderMicMixer();
+  });
   el.screenAudioVolume.addEventListener('input', () => {
     settings.screenAudioVolume = Math.max(0, Math.min(1, Number(el.screenAudioVolume.value)));
     if (host.active) host.setScreenAudioVolume(settings.screenAudioVolume);
