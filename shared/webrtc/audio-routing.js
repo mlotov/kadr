@@ -79,3 +79,35 @@ export function audioTransceiverSummary(sdp) {
     audio: true, mid: s.mid, dir: s.dir, msid: s.msid,
   }));
 }
+
+/* Категории удалённого звука для микшера воспроизведения (4.0.7). */
+export const AUDIO_CATEGORY_SYSTEM = 'system';
+export const AUDIO_CATEGORY_HOST = 'host';
+
+/* Определяет, что за удалённая аудиодорожка: системный звук экрана
+   ('system') или голос ведущего из его микрофона ('host').
+
+   Основа — mid трансивера из RTCTrackEvent и offer ведущего:
+     • msid kadr-system-audio или направление sendonly → system;
+     • msid kadr-viewer-mic или направление sendrecv → host.
+   Если SDP/mid недоступны, смотрим метки потока/дорожки, а по умолчанию
+   считаем дорожку системным звуком (частая ситуация — только он). */
+export function classifyRemoteAudioTrack(meta = {}, sdp = '') {
+  const m = meta && typeof meta === 'object' ? meta : {};
+  const mid = m.mid != null ? String(m.mid) : '';
+  const sections = parseAudioSections(sdp);
+  const sec = mid !== '' ? sections.find((s) => s.mid === mid) : null;
+  // Сначала метки самой дорожки/потока из RTCTrackEvent, затем msid раздела
+  // (если дорожка пришла без меток), затем направление трансивера.
+  const own = [m.streamId, m.trackId, m.label].map((v) => String(v || ''));
+  if (own.some((t) => t.includes(HOST_SYSTEM_AUDIO_STREAM_ID))) return AUDIO_CATEGORY_SYSTEM;
+  if (own.some((t) => t.includes(HOST_MIC_STREAM_ID))) return AUDIO_CATEGORY_HOST;
+  if (sec) {
+    const secTags = [sec.msidStream, sec.msidTrack, sec.msid].map((v) => String(v || ''));
+    if (secTags.some((t) => t.includes(HOST_SYSTEM_AUDIO_STREAM_ID))) return AUDIO_CATEGORY_SYSTEM;
+    if (secTags.some((t) => t.includes(HOST_MIC_STREAM_ID))) return AUDIO_CATEGORY_HOST;
+    if (sec.dir === 'sendonly') return AUDIO_CATEGORY_SYSTEM;
+    if (sec.dir === 'sendrecv' || sec.dir === 'recvonly') return AUDIO_CATEGORY_HOST;
+  }
+  return AUDIO_CATEGORY_SYSTEM;
+}

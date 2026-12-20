@@ -82,16 +82,24 @@
       </div>
 
       <div class="controls" id="controls">
-        <button id="btnMute" class="ctl" type="button" data-muted="0" aria-label="Выключить звук" title="Выключить звук">🔊</button>
-        <button id="btnMic" class="ctl" type="button" aria-label="Включить микрофон" title="Включить микрофон" hidden>🎤</button>
-        <label class="vol" title="Громкость">
-          <span class="sr-only">Громкость</span>
-          <input id="volume" type="range" min="0" max="1" step="0.05" value="1" aria-label="Громкость">
-        </label>
-        <button id="btnFullscreen" class="ctl" type="button" aria-label="Во весь экран" title="Во весь экран">⛶</button>
-        <button id="btnRotate" class="ctl" type="button" aria-label="Повернуть экран" title="Повернуть экран" hidden>⟳</button>
-        <button id="btnReconnect" class="ctl" type="button" aria-label="Переподключиться" title="Переподключиться">↻</button>
-        <button id="btnLeave" class="ctl danger" type="button" aria-label="Выйти из комнаты" title="Выйти из комнаты">✕</button>
+        <div class="mix" id="mixPanel" role="group" aria-label="Громкость звука">
+          <label class="vol" title="Громкость системного звука: звук экрана и приложений">
+            <span class="vol-head"><span class="vol-label">Звук экрана</span><span class="vol-val" id="volumeSystemValue">100%</span></span>
+            <input id="volume" type="range" min="0" max="1" step="0.05" value="1" aria-label="Громкость звука экрана">
+          </label>
+          <label class="vol" id="voiceVolWrap" title="Громкость голоса ведущего (его микрофон)">
+            <span class="vol-head"><span class="vol-label">Голос ведущего</span><span class="vol-val" id="volumeVoiceValue">100%</span></span>
+            <input id="volumeVoice" type="range" min="0" max="1" step="0.05" value="1" aria-label="Громкость голоса ведущего">
+          </label>
+        </div>
+        <div class="controls-row">
+          <button id="btnMute" class="ctl" type="button" data-muted="0" aria-label="Выключить звук" title="Выключить звук">🔊</button>
+          <button id="btnMic" class="ctl" type="button" aria-label="Включить микрофон" title="Включить микрофон" hidden>🎤</button>
+          <button id="btnFullscreen" class="ctl" type="button" aria-label="Во весь экран" title="Во весь экран">⛶</button>
+          <button id="btnRotate" class="ctl" type="button" aria-label="Повернуть экран" title="Повернуть экран" hidden>⟳</button>
+          <button id="btnReconnect" class="ctl" type="button" aria-label="Переподключиться" title="Переподключиться">↻</button>
+          <button id="btnLeave" class="ctl danger" type="button" aria-label="Выйти из комнаты" title="Выйти из комнаты">✕</button>
+        </div>
       </div>
 
       <div id="pauseOverlay" class="pause-overlay" hidden>
@@ -124,9 +132,10 @@
         <button id="btnApplyQuality" class="btn small" type="button">Применить</button>
         <button id="btnAutoQuality" class="btn ghost small" type="button">Авто</button>
       </div>
+      <p class="hint" id="mixNote">Громкость «Звук экрана» и «Голос ведущего» регулируется раздельно: звук выводится через Web Audio-микшер, поэтому ползунки работают и на телефоне, где громкость видео браузер не даёт менять.</p>
       <div class="audio-pick" id="audioPick">
         <div class="audio-pick-title">Обработка микрофона (если вы его включите)</div>
-        <p class="hint">Шумоподавление и АРУ работают в приложении и не переключают звук телефона в режим звонка — звук трансляции не меняется. Системное эхоподавление нужно для громкой связи; на телефоне оно может ухудшить звук трансляции, поэтому по умолчанию выключено. Если включаете микрофон без наушников и слышите эхо — включите его.</p>
+        <p class="hint">Шумоподавление и АРУ работают в приложении. Системное эхоподавление нужно для громкой связи; на телефоне оно может ухудшить звук трансляции, поэтому по умолчанию выключено. Включение микрофона всё равно может менять аудиорежим телефона (особенно на Android и в старых iOS): звук не должен пропадать — подстройте громкость ползунками выше, а для громкой связи используйте наушники.</p>
         <label class="check" id="wrapMicNoise"><input id="micNoiseSuppression" type="checkbox" checked><span>Шумоподавление (в приложении)</span></label>
         <label class="check" id="wrapMicGain"><input id="micAutoGainControl" type="checkbox" checked><span>Автоматическая громкость (в приложении)</span></label>
         <label class="check" id="wrapMicEcho"><input id="micEchoCancellation" type="checkbox"><span>Эхоподавление (системное, может ухудшить звук трансляции на телефоне)</span></label>

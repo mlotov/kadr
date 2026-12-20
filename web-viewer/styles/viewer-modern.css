@@ -29,6 +29,8 @@ body::before { content: none; }
 .status { background: rgba(19,22,26,.88); border-color: var(--border); }
 .status[data-kind="ok"] .status-dot { box-shadow: none; }
 .stats-bar { background: linear-gradient(to top, rgba(0,0,0,.72), transparent); }
+.controls { background: linear-gradient(to top, rgba(0,0,0,.86), transparent); }
+.mix .vol { border-color: rgba(255,255,255,.12); background: rgba(24,28,34,.86); backdrop-filter: blur(12px); }
 .stat { border-color: rgba(255,255,255,.11); border-radius: 9px; background: rgba(18,21,25,.76); backdrop-filter: blur(10px); }
 .ctl { border-color: rgba(255,255,255,.13); border-radius: 12px; background: rgba(28,32,38,.9); backdrop-filter: blur(12px); }
 .ctl.danger { border-color: rgba(242,138,138,.32); color: #ffb6b6; }

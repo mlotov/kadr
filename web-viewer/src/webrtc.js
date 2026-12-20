@@ -13,7 +13,7 @@ import { applyVideoCodecPreferences } from '../shared/webrtc/codecs.js';
 import { codecOrderForOffer } from '../shared/video/codec-manager.js';
 import { lossDelta, streamKey, perFrameMs, jitterBufferMs, latencyBreakdown } from '../shared/webrtc/stats.js';
 import { parseInboundAudioStats } from '../shared/webrtc/audio-stats.js';
-import { findAudioRecvMid, findViewerMicMid, viewerMicDirection } from '../shared/webrtc/audio-routing.js';
+import { findAudioRecvMid, findViewerMicMid, viewerMicDirection, classifyRemoteAudioTrack } from '../shared/webrtc/audio-routing.js';
 export { findAudioRecvMid, findViewerMicMid };
 
 export function pcState(pc) {
@@ -69,6 +69,7 @@ export class ViewerPeer {
     this.prev = null;
     this.closed = false;
     this.micAllowed = false;
+    this.remoteSdp = '';
     this.ice = { local: {}, remote: {}, remoteSeen: new Set(), errors: [] };
   }
 
@@ -137,7 +138,9 @@ export class ViewerPeer {
     };
     pc.ontrack = (ev) => {
       if (this.pc !== pc) return;
-      this.onTrack(ev.track, ev.streams && ev.streams[0] ? ev.streams[0] : null);
+      const stream = ev.streams && ev.streams[0] ? ev.streams[0] : null;
+      const mid = ev.transceiver && ev.transceiver.mid != null ? String(ev.transceiver.mid) : '';
+      this.onTrack(ev.track, stream, { mid, streamId: stream ? stream.id : '' });
     };
     pc.ondatachannel = (ev) => {
       if (this.pc !== pc) return;
@@ -181,6 +184,7 @@ export class ViewerPeer {
     if (this.closed) return;
     const pc = this.ensurePc();
     try {
+      this.remoteSdp = String(sdp || '');
       await pc.setRemoteDescription({ type: 'offer', sdp });
       this.recordRemoteSdp(sdp);
       this.prepareMicTransceiver();
@@ -205,6 +209,7 @@ export class ViewerPeer {
 
   async handleOfferFresh(sdp) {
     const pc = this.ensurePc();
+    this.remoteSdp = String(sdp || '');
     await pc.setRemoteDescription({ type: 'offer', sdp });
     this.recordRemoteSdp(sdp);
     this.prepareMicTransceiver();
@@ -213,6 +218,19 @@ export class ViewerPeer {
     await pc.setLocalDescription(answer);
     this.sendAnswer(pc.localDescription.sdp);
     await this.flushIce();
+  }
+
+  /* Что за удалённая аудиодорожка: системный звук или голос ведущего.
+     Опирается на mid трансивера (RTCTrackEvent) и offer ведущего. */
+  classifyAudioTrack(track, info = {}) {
+    const sdp = this.remoteSdp ||
+      (this.pc && this.pc.remoteDescription && this.pc.remoteDescription.sdp) || '';
+    return classifyRemoteAudioTrack({
+      mid: info && info.mid != null ? info.mid : '',
+      streamId: info && info.streamId ? info.streamId : '',
+      trackId: track && track.id ? track.id : '',
+      label: track && track.label ? track.label : '',
+    }, sdp);
   }
 
   /* Трансивер, в который зритель отправляет свой микрофон.
@@ -486,6 +504,7 @@ export class ViewerPeer {
     this.pendingIce = [];
     this.prev = null;
     this.lastState = 'new';
+    this.remoteSdp = '';
     if (pc) {
       try {
         pc.onicecandidate = pc.ontrack = pc.ondatachannel = null;

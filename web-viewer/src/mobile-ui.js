@@ -55,6 +55,11 @@ export class ViewerUI {
       btnMute: $('btnMute'),
       btnMic: $('btnMic'),
       volume: $('volume'),
+      volumeVoice: $('volumeVoice'),
+      volumeValue: $('volumeSystemValue'),
+      volumeVoiceValue: $('volumeVoiceValue'),
+      voiceVolWrap: $('voiceVolWrap'),
+      mixNote: $('mixNote'),
       btnFullscreen: $('btnFullscreen'),
       btnRotate: $('btnRotate'),
       btnReconnect: $('btnReconnect'),
@@ -227,10 +232,43 @@ export class ViewerUI {
     }
   }
 
+  _setRange(input, label, value) {
+    if (!input) return;
+    const n = Math.max(0, Math.min(1, Number(value) || 0));
+    if (label) this._setText(label, Math.round(n * 100) + '%');
+    if (document.activeElement !== input) {
+      const v = String(n);
+      if (input.value !== v) input.value = v;
+    }
+  }
+
+  /* Совместимость: общая громкость — это громкость звука экрана. */
   setVolume(value) {
-    if (document.activeElement !== this.el.volume) {
-      const v = String(value);
-      if (this.el.volume.value !== v) this.el.volume.value = v;
+    this.setSystemVolume(value);
+  }
+
+  setSystemVolume(value) {
+    this._setRange(this.el.volume, this.el.volumeValue, value);
+  }
+
+  setVoiceVolume(value) {
+    this._setRange(this.el.volumeVoice, this.el.volumeVoiceValue, value);
+  }
+
+  /* mode: 'mixer' — раздельные громкости работают; 'element' — резервный
+     путь через <video>.volume (доступна только общая громкость). */
+  /* mixerSupported — Web Audio доступен и ещё не отказал. До первого
+     жеста («Начать просмотр» или движение ползунка) режим ещё 'element',
+     но раздельные ползунки уже рабочие: первое же движение создаст микшер.
+     Резервный текст показываем только когда Web Audio действительно нет. */
+  setMixerMode(mode, mixerSupported = true) {
+    const mixer = mode === 'mixer' || !!mixerSupported;
+    if (this.el.volumeVoice) this.el.volumeVoice.disabled = !mixer;
+    if (this.el.voiceVolWrap) this.el.voiceVolWrap.classList.toggle('is-disabled', !mixer);
+    if (this.el.mixNote) {
+      this._setText(this.el.mixNote, mixer
+        ? 'Громкость «Звук экрана» и «Голос ведущего» регулируется раздельно через Web Audio-микшер: ползунки работают и на телефоне, где громкость видео браузер не даёт менять.'
+        : 'Web Audio-микшер недоступен в этом браузере: работает только общая громкость «Звук экрана», «Голос ведущего» отдельно не регулируется.');
     }
   }
 

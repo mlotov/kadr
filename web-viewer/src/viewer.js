@@ -13,12 +13,17 @@ import { DEFAULT_STUN, ERROR_MESSAGES, RESOLUTIONS, FPS_OPTIONS } from '../share
 import { micProcessingSupport } from '../shared/webrtc/mic-processing.js';
 import { buildRawMicConstraints } from '../shared/audio/software-mic-processing.js';
 import { createSoftwareMicChain, primeMicAudioContext } from './mic-chain.js';
+import { loadPlaybackPrefs, savePlaybackPrefs } from './playback-mixer.js';
+import { createIosMicSessionGuard } from './audio-session.js';
 import { detectMobilePlatform, micDegradationNote } from '../shared/audio/device-policy.js';
 import { relaxedMicConstraints } from '../shared/webrtc/mic-fallback.js';
 
 const ui = new ViewerUI();
 const isMobile = /Android|iPhone|iPad|iPod|Mobile/i.test(navigator.userAgent) ||
   (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+const mobilePlatform = detectMobilePlatform(navigator.userAgent, navigator.maxTouchPoints);
+const iosMicSession = createIosMicSessionGuard();
+let lastSavedMix = '';
 
 let invite = null;
 let serverBase = '';
@@ -183,14 +188,19 @@ function init() {
     return;
   }
 
+  const playbackPrefs = loadPlaybackPrefs();
   player = new ViewerPlayer({
     video: ui.el.video,
     stage: ui.el.stage,
+    systemVolume: playbackPrefs.system,
+    hostVolume: playbackPrefs.host,
     onPlaybackChange: handlePlaybackChange,
     onFullscreenChange: (on) => { ui.setFullscreen(on); updateRotateHint(); },
     onUnmuteRequired: (visible) => ui.setUnmuteVisible(visible && document.getElementById('screen-room').hidden === false),
     onToast: (text) => ui.toast(text),
   });
+  lastSavedMix = JSON.stringify({ system: playbackPrefs.system, host: playbackPrefs.host });
+  handlePlaybackChange(player.playbackState());
 
   const conn = navigator.connection || {};
   const maxHeight = computeDeviceMaxHeight({
@@ -349,11 +359,15 @@ function ensurePeer() {
   peer = new ViewerPeer({
     iceServers,
     iceTransportPolicy: relayOnly ? 'relay' : 'all',
-    onTrack: (track) => {
+    onTrack: (track, stream, info) => {
       if (streamPaused) return;
       if (!started) ui.setPlaceholder('Видео получено. Нажмите «Начать просмотр».', true);
       else if (track.kind === 'video') ui.setPlaceholder('', false);
-      player.addTrack(track);
+      let category = '';
+      if (track.kind === 'audio' && peer && typeof peer.classifyAudioTrack === 'function') {
+        category = peer.classifyAudioTrack(track, info || {});
+      }
+      player.addTrack(track, { category, stream });
       if (started) { ui.setPlaceholder('', false); startStats(); }
     },
     onState: handlePeerState,
@@ -531,6 +545,7 @@ function releaseMicCapture() {
   micChain = null;
   micTrack = null;
   micProcessMode = '';
+  iosMicSession.restore();
   releaseMicAudioContext();
   if (chain) { try { chain.cleanup(); } catch { /* уже */ } }
   if (sent && (!stream || !stream.getTracks().includes(sent))) {
@@ -543,6 +558,7 @@ function releaseMicCapture() {
 
 /* Разовый захват, который не стал текущим (ошибка/откат): останавливаем. */
 function discardMicCapture(stream, chain, sent) {
+  iosMicSession.restore();
   if (chain) { try { chain.cleanup(); } catch { /* уже */ } }
   if (sent) { try { sent.stop(); } catch { /* уже */ } }
   if (stream) {
@@ -598,14 +614,14 @@ function applyMicAudioUi() {
       }
     }
     if (micAudioPrefs.echoCancellation) {
-      note += ' Системное эхоподавление браузера включено: на телефоне звук трансляции может уйти в режим звонка.';
+      note += ' Системное эхоподавление браузера включено: на телефоне звук трансляции может стать тише или уйти в режим звонка.';
     } else {
-      note += ' Системное эхоподавление браузера выключено: на Android звук трансляции не переключается в режим звонка. Для громкой связи используйте наушники или включите эхоподавление.';
+      note += ' Системное эхоподавление браузера выключено. На Android Chrome включение микрофона всё равно может включать телефонный аудиорежим (ограничение платформы) — подстройте громкость ползунками «Звук экрана» и «Голос ведущего».';
     }
     if (micFallbackNote) note += ' ' + micFallbackNote;
-    const platform = detectMobilePlatform(navigator.userAgent, navigator.maxTouchPoints);
+    const platform = mobilePlatform;
     if (platform === 'ios') note += ' ' + micDegradationNote('ios');
-    else if (platform === 'android' && micAudioPrefs.echoCancellation) note += ' ' + micDegradationNote('android');
+    else if (platform === 'android') note += ' ' + micDegradationNote('android');
   }
   ui.setMicAudio(micAudioPrefs, sup, note);
 }
@@ -637,20 +653,25 @@ async function openMicStream() {
   // трансляции деградирует. Обработка — в приложении (prepareMicSend).
   // Откат не должен молча включать обработку или менять микрофон.
   micFallbackNote = '';
+  // iOS Safari 16.4+: обходной путь WebKit bug 218012 — до захвата
+  // переводим аудиосессию в play-and-record, после захвата — в playback.
+  iosMicSession.beforeCapture(mobilePlatform);
   const audio = buildRawMicConstraints({ browserEcho: micAudioPrefs.echoCancellation === true });
   const md = navigator.mediaDevices;
+  const captured = (stream) => { iosMicSession.afterCapture(); return stream; };
   try {
-    return await md.getUserMedia({ audio, video: false });
+    return captured(await md.getUserMedia({ audio, video: false }));
   } catch (e) {
     const name = e && e.name ? e.name : '';
-    if (!micConstraintError(name)) throw e;
+    if (!micConstraintError(name)) { iosMicSession.restore(); throw e; }
     // Убираем только необязательные подсказки частоты и каналов.
     const relaxed = relaxedMicConstraints(audio);
     try {
-      const stream = await md.getUserMedia({ audio: relaxed, video: false });
+      const stream = captured(await md.getUserMedia({ audio: relaxed, video: false }));
       micFallbackNote = 'Частота и число каналов не заданы: браузер выбрал их сам.';
       return stream;
     } catch (again) {
+      iosMicSession.restore();
       const name2 = again && again.name ? again.name : '';
       if (audio.deviceId && (name2 === 'OverconstrainedError' || name2 === 'NotFoundError')) {
         throw Object.assign(new Error('Выбранный микрофон недоступен'), { name: 'DeviceUnavailableError' });
@@ -900,7 +921,14 @@ async function pollStats() {
 
 function handlePlaybackChange(st) {
   ui.setMuted(st.muted);
-  ui.setVolume(st.volume);
+  ui.setSystemVolume(st.systemVolume);
+  ui.setVoiceVolume(st.hostVolume);
+  ui.setMixerMode(st.audioMode, st.mixerSupported);
+  const mix = JSON.stringify({ system: st.systemVolume, host: st.hostVolume });
+  if (mix !== lastSavedMix) {
+    lastSavedMix = mix;
+    savePlaybackPrefs({ system: st.systemVolume, host: st.hostVolume });
+  }
   if (started && st.started && st.hasVideo && st.paused && peer && peer.state() === 'connected') {
     ui.setPauseOverlay(true);
   } else {
@@ -922,6 +950,8 @@ function mobilePortrait() {
 
 async function startWatch() {
   if (!player) return;
+  // Жест: заранее создаём/запускаем Web Audio-микшер синхронно до await.
+  player.primeAudio();
   started = true;
   ui.showScreen('room');
   ui.setStarted(true);
@@ -984,8 +1014,8 @@ function bindUi() {
   ui.el.btnMsgHome.addEventListener('click', () => { location.reload(); });
   ui.el.btnUnmute.addEventListener('click', (ev) => { ev.stopPropagation(); player.unmute(); });
   ui.el.btnMute.addEventListener('click', () => {
-    const v = ui.el.video;
-    player.setMuted(!v.muted);
+    const st = player.playbackState();
+    player.setMuted(!st.muted);
   });
   if (ui.el.btnMic) {
     ui.el.btnMic.addEventListener('click', () => { toggleViewerMic(); });
@@ -1026,8 +1056,20 @@ function bindUi() {
     });
   }
   ui.el.volume.addEventListener('input', () => {
-    player.setVolume(Number(ui.el.volume.value));
+    player.primeAudio();
+    player.setSystemVolume(Number(ui.el.volume.value));
   });
+  if (ui.el.volumeVoice) {
+    ui.el.volumeVoice.addEventListener('input', () => {
+      player.primeAudio();
+      player.setVoiceVolume(Number(ui.el.volumeVoice.value));
+    });
+  }
+  // Любой тап/клавиша возобновляет приостановленный системой AudioContext
+  // (жест пользователя). Контекст до «Начать просмотр» не создаём.
+  const resumeAudioOnGesture = () => { if (player && started) player.resumeAudio(); };
+  document.addEventListener('pointerdown', resumeAudioOnGesture, { passive: true, capture: true });
+  document.addEventListener('keydown', resumeAudioOnGesture, true);
   ui.el.btnFullscreen.addEventListener('click', () => { player.toggleFullscreen(); });
   ui.el.btnRotate.addEventListener('click', async () => {
     const locked = await player.toggleLandscape();
