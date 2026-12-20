@@ -247,6 +247,9 @@ export class WatchSession {
       });
       this.quality = new AdaptiveQualityController({
         maxHeight,
+        // Как и в Web Viewer: старт 30 к/с, потолок 60 к/с.
+        initialFps: 30,
+        deviceMaxFps: 60,
         onRequest: (q) => { if (this.peer && this.viewerQualityAllowed) this.peer.sendQuality(q); },
       });
     }
@@ -440,7 +443,7 @@ export class WatchSession {
 
   startStats() {
     this.stopStats();
-    if (document.hidden || !this.peer) return;
+    if (!this.peer) return;
     this.statsTimer = setInterval(() => this.pollStats(), 1000);
     this.pollStats();
   }
@@ -451,7 +454,8 @@ export class WatchSession {
   }
 
   async pollStats() {
-    if (this.statsBusy || document.hidden || !this.active) return;
+    // Свёрнутое окно не останавливает сбор статистики и адаптацию.
+    if (this.statsBusy || !this.active) return;
     const p = this.peer;
     if (!p || p.closed) return;
     this.statsBusy = true;

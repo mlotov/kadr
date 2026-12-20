@@ -1,8 +1,8 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "Кадр",
-  "version": "3.1.4",
-  "identifier": "dev.screenshare.desktop",
+  "productName": "КАДР",
+  "version": "4.0.0",
+  "identifier": "dev.kadr.desktop",
   "build": {
     "beforeDevCommand": "npm run build",
     "beforeBuildCommand": "npm run build",
@@ -13,14 +13,14 @@
     "windows": [
       {
         "label": "main",
-        "title": "Кадр",
+        "title": "КАДР",
         "width": 1160,
         "height": 780,
         "minWidth": 920,
         "minHeight": 640,
         "center": true,
         "resizable": true,
-        "additionalBrowserArgs": "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection,EncryptedClientHello,UseDnsHttpsSvcb,UseDnsHttpsSvcbAlpn,UseMLKEM,UseKyber --disable-quic --autoplay-policy=no-user-gesture-required"
+        "additionalBrowserArgs": "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection,EncryptedClientHello,UseDnsHttpsSvcb,UseDnsHttpsSvcbAlpn,UseMLKEM,UseKyber --disable-quic --autoplay-policy=no-user-gesture-required --disable-background-timer-throttling --disable-renderer-backgrounding --disable-backgrounding-occluded-windows"
       }
     ],
     "security": {

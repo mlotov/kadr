@@ -24,7 +24,7 @@ if (signaling && signaling.startsWith('http://') && !/^http:\/\/(localhost|127\.
 }
 
 const version = env('SS_APP_VERSION', readJson(join(ROOT, 'package.json')).version || '3.0.0');
-const repo = env('SS_REPO', 'mlotov/kadr');
+const repo = env('SS_REPO', 'mlotov/kadr2');
 
 resetDir(dist);
 

@@ -193,7 +193,10 @@ function init() {
   });
   quality = new AdaptiveQualityController({
     maxHeight,
-    fps: 30,
+    // Стартуем с 30 к/с, но 60 к/с — допустимый потолок: стартовое
+    // значение больше не считается максимальной частотой устройства.
+    initialFps: 30,
+    deviceMaxFps: 60,
     onRequest: (q) => {
       if (hostMode === 'fixed' || !viewerQualityAllowed) return;
       if (!peer || !peer.sendQuality(q)) return;
@@ -457,9 +460,18 @@ function handleControl(msg) {
   }
 }
 
+/* Полная очистка удалённых дорожек при переподключении. */
+function clearRemoteTracks() {
+  if (!player) return;
+  try {
+    if (typeof player.clearTracks === 'function') player.clearTracks();
+  } catch { /* уже */ }
+}
+
 function resetPeer() {
   clearFreshTimer();
   if (peer) { peer.close(); peer = null; }
+  clearRemoteTracks();
   stopStats();
   syncMicUi();
   syncQualityPicker();
@@ -680,7 +692,7 @@ function clearFreshTimer() {
 
 function startStats() {
   stopStats();
-  if (document.hidden || !peer) return;
+  if (!peer) return;
   statsTimer = setInterval(pollStats, 1000);
   pollStats();
 }
@@ -691,7 +703,9 @@ function stopStats() {
 }
 
 async function pollStats() {
-  if (statsBusy || document.hidden || !sessionActive) return;
+  // Скрытая вкладка не отключает статистику: от неё зависят адаптация и
+  // восстановление качества. Частота таймера может снижаться браузером.
+  if (statsBusy || !sessionActive) return;
   const p = peer;
   if (!p || p.closed) return;
   statsBusy = true;

@@ -7,7 +7,7 @@ export const TOKEN_PAGE_URL = 'https://dash.cloudflare.com/?to=/:account/setting
 export const WORKERS_PAGE_URL = 'https://dash.cloudflare.com/?to=/:account/workers-and-pages';
 export const DEFAULT_WORKER_NAME = 'screen-share-signaling';
 export const DEFAULT_PAGES_PROJECT = 'screen-share';
-export const DEFAULT_REPO = 'mlotov/kadr';
+export const DEFAULT_REPO = 'mlotov/kadr2';
 export const WORKFLOW_SIGNALING = 'deploy-signaling.yml';
 export const WORKFLOW_WEB = 'deploy-web.yml';
 export const WORKFLOW_RELEASE = 'release.yml';

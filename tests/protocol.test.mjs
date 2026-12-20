@@ -260,7 +260,8 @@ test('качество: разрешение и FPS независимы, 4K в 
   assert.equal(normalizeProfile({ height: 720, fps: 47 }), null);
   assert.equal(normalizeProfile({ height: 900, fps: 30 }), null);
   // Битрейт ограничивается сверху.
-  assert.equal(normalizeProfile({ height: 360, fps: 15, bitrate: 999_000_000 }).bitrate, 30_000_000);
+  // Ручной потолок допускает до 100 Мбит/с.
+  assert.equal(normalizeProfile({ height: 360, fps: 15, bitrate: 999_000_000 }).bitrate, 100_000_000);
   assert.equal(normalizeProfile({ height: 360, fps: 15, bitrate: 1 }).bitrate, 200_000);
 });
 

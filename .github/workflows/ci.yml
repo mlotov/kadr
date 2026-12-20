@@ -19,6 +19,10 @@ jobs:
           node-version: '24'
       - name: Тесты кодека, протокола и комнат
         run: node --test "tests/*.test.mjs"
+      # Отдельный файл: маска tests/*.test.mjs его не подхватывает.
+      - name: Аудиоинтеграционный тест (если доступен Chromium)
+        continue-on-error: true
+        run: node tests/audio-pc.integration.mjs
       - name: Проверочная сборка Web Viewer
         run: node scripts/build-web.mjs
         env:
@@ -67,3 +71,9 @@ jobs:
       - name: cargo check
         working-directory: desktop/src-tauri
         run: cargo check --locked
+      - name: cargo test
+        working-directory: desktop/src-tauri
+        run: cargo test --locked
+      - name: cargo fmt --check
+        working-directory: desktop/src-tauri
+        run: cargo fmt --check

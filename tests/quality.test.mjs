@@ -381,22 +381,27 @@ test('бюджет: достаточный, недостаточный и нул
   const one = (est, applied) => computeOutboundBudget([{ availableOutgoingBitrate: est, bitrateMbps: 1, appliedBitrate: applied }]);
   assert.equal(one(20_000_000, 3_000_000).state, 'sufficient');
   assert.equal(one(1_000_000, 3_000_000).state, 'insufficient');
-  const zero = one(100_000, 3_000_000);
+  // Собственный потолок соединения нулевой и трафика нет — бюджета нет.
+  const zero = computeOutboundBudget([{ availableOutgoingBitrate: 100_000, bitrateMbps: 0, appliedBitrate: 3_000_000 }]);
   assert.equal(zero.state, 'zero');
   assert.equal(zero.perViewer, 0);
 });
 
-test('бюджет: несколько зрителей делят скорость, резерв на аудио', () => {
+test('бюджет: у каждого зрителя свой потолок, минимум оценок не общий канал', () => {
   const peers = [
-    { availableOutgoingBitrate: 10_000_000, bitrateMbps: 2, appliedBitrate: 3_000_000 },
-    { availableOutgoingBitrate: 8_000_000, bitrateMbps: 2, appliedBitrate: 3_000_000 },
+    { viewerId: 'a', availableOutgoingBitrate: 10_000_000, bitrateMbps: 2, appliedBitrate: 3_000_000 },
+    { viewerId: 'b', availableOutgoingBitrate: 8_000_000, bitrateMbps: 2, appliedBitrate: 3_000_000 },
   ];
   const b = computeOutboundBudget(peers);
-  // Берём минимум оценки (8 Мбит/с), минус резерв (2*(64k+128k)+200k), минус 15%.
-  assert.equal(b.estimate, 8_000_000);
-  assert.ok(b.total < 8_000_000);
-  assert.ok(b.perViewer <= Math.floor(b.total / 2));
-  assert.ok(b.state === 'sufficient' || b.state === 'insufficient');
+  // Общий канал неизвестен: минимум оценок НЕ используется как uplink.
+  assert.equal(b.estimate, null);
+  assert.equal(b.source, 'unknown');
+  // Каждый получает столько, сколько выдерживает его соединение.
+  const byId = Object.fromEntries(b.allocations.map((a) => [a.viewerId, a]));
+  assert.ok(byId.a.allocated > 0 && byId.b.allocated > 0);
+  assert.ok(byId.a.allocated <= 3_000_000);
+  assert.ok(byId.b.allocated <= 3_000_000);
+  assert.equal(b.state, 'sufficient');
 });
 
 test('бюджет: scaleBitrates пропорционально снижает, не ниже минимума', () => {

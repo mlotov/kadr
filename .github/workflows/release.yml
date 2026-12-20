@@ -7,9 +7,10 @@ name: Release Desktop (Windows NSIS)
 # зашиваются в установщик как адреса по умолчанию (их можно изменить
 # в настройках приложения).
 
+# Запуск только вручную: тег v4.0.0 публикуется вместе с уже
+# проверенным локальным установщиком, чтобы workflow не создал
+# второй релиз с другим набором файлов.
 on:
-  push:
-    tags: ['v*']
   workflow_dispatch:
     inputs:
       tag:
@@ -56,8 +57,7 @@ jobs:
           SS_VIEWER_URL: ${{ vars.SS_VIEWER_URL }}
         run: |
           if [ -z "$SS_SIGNALING_URL" ] || [ -z "$SS_VIEWER_URL" ]; then
-            echo "::error::Задайте переменные репозитория SS_SIGNALING_URL и SS_VIEWER_URL (Settings → Secrets and variables → Actions → Variables)."
-            exit 1
+            echo "::warning::Переменные SS_SIGNALING_URL и SS_VIEWER_URL не заданы: установщик соберётся без адресов по умолчанию, их можно указать в настройках приложения."
           fi
       - name: Установка Tauri CLI
         run: npm install -g @tauri-apps/cli@^2

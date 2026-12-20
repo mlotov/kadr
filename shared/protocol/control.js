@@ -41,18 +41,27 @@ export const QUALITY_FAIL_TEXT = Object.freeze({
   invalid: 'некорректный профиль',
 });
 
+/* Профиль из сообщения.
+
+   Ошибка старой версии: если fps не передан ИЛИ равен 30, сообщение
+   считалось legacy и теряло явные bitrate и contentHint. Теперь
+   отсутствие fps отделено от значения 30: явный профиль (с fps, bitrate
+   или contentHint) всегда нормализуется целиком. */
 function profileOf(msg) {
-  // Новый формат: полный профиль. Старый: только height.
-  if (typeof msg.height === 'number' && Number.isFinite(msg.height)) {
-    const legacy = normalizeProfile({
-      height: msg.height,
-      fps: DEFAULT_FPS,
-      bitrate: bitrateFor(msg.height, DEFAULT_FPS),
-      contentHint: 'detail',
-    });
-    if (legacy && (msg.fps === undefined || Number(msg.fps) === DEFAULT_FPS)) return legacy;
-  }
-  return normalizeProfile(msg);
+  if (!msg || typeof msg !== 'object') return null;
+  const hasHeight = typeof msg.height === 'number' && Number.isFinite(msg.height);
+  if (!hasHeight) return normalizeProfile(msg);
+  const hasFps = msg.fps !== undefined && msg.fps !== null && msg.fps !== '';
+  const hasBitrate = Number.isFinite(Number(msg.bitrate)) && Number(msg.bitrate) > 0;
+  const hasHint = msg.contentHint !== undefined && msg.contentHint !== null;
+  if (hasFps || hasBitrate || hasHint) return normalizeProfile(msg);
+  // Старый формат: только height — подставляем значения по умолчанию.
+  return normalizeProfile({
+    height: msg.height,
+    fps: DEFAULT_FPS,
+    bitrate: bitrateFor(msg.height, DEFAULT_FPS),
+    contentHint: 'detail',
+  });
 }
 
 export function buildQualityRequest(profile) {

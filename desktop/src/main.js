@@ -3,6 +3,7 @@
 
 import { BUILD_CONFIG } from './config.js';
 import { RESOLUTIONS, FPS_OPTIONS, bitrateFor } from '../shared/constants/index.js';
+import { bpsToMbps, mbpsToBps } from '../shared/units/bitrate.js';
 import { normalizeSignalingBase } from '../shared/protocol/signaling.js';
 import { normalizeBaseUrl } from '../shared/protocol/invite.js';
 import { loadSettings, saveSettings } from './settings.js';
@@ -224,7 +225,8 @@ function applySettingsToControls() {
   el.quality.value = String(settings.qualityHeight);
   el.fpsCap.value = String(settings.fpsCap);
   el.contentHint.value = ['detail', 'balanced', 'motion'].includes(settings.contentHint) ? settings.contentHint : 'detail';
-  el.maxBitrate.value = String(Number(settings.maxBitrate) || 0);
+  // Внутри настройки хранятся в бит/с, в поле показываем Мбит/с.
+  el.maxBitrate.value = String(bpsToMbps(settings.maxBitrate));
   el.allowViewerQuality.checked = settings.allowViewerQuality !== false;
   el.maxViewers.value = String(Math.max(1, Math.min(4, settings.maxViewers || 2)));
   el.micEnabled.checked = !!settings.micEnabled;
@@ -878,8 +880,8 @@ function saveSettingsFromDialog() {
 /* ------------------------- Помощь с адресами и проверка связи ------------------------- */
 
 function settingsRepo() {
-  const repo = cleanBuildValue(BUILD_CONFIG.repo) || 'mlotov/kadr';
-  return /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(repo) ? repo : 'mlotov/kadr';
+  const repo = cleanBuildValue(BUILD_CONFIG.repo) || 'mlotov/kadr2';
+  return /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(repo) ? repo : 'mlotov/kadr2';
 }
 
 function settingsHelpUrls() {
@@ -1123,7 +1125,7 @@ async function checkForUpdates() {
     if (!ok) showToast('Не удалось открыть браузер. Страница релиза: ' + url, 'error', 8000);
     return;
   }
-  const repo = cleanBuildValue(BUILD_CONFIG.repo) || 'mlotov/kadr';
+  const repo = cleanBuildValue(BUILD_CONFIG.repo) || 'mlotov/kadr2';
   if (!/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(repo)) return;
   updateBusy = true;
   el.btnCheckUpdate.disabled = true;
@@ -1389,9 +1391,9 @@ function bind() {
     if (host.active) host.setContentHint(settings.contentHint);
   });
   el.maxBitrate.addEventListener('change', () => {
-    const v = Math.max(0, Math.min(30, Number(el.maxBitrate.value) || 0));
-    settings.maxBitrate = Math.round(v * 1_000_000);
-    el.maxBitrate.value = String(v);
+    const v = Math.max(0, Math.min(100, Number(el.maxBitrate.value) || 0));
+    settings.maxBitrate = mbpsToBps(v);
+    el.maxBitrate.value = String(bpsToMbps(settings.maxBitrate));
     persist();
     if (host.active) host.setMaxBitrate(settings.maxBitrate);
   });

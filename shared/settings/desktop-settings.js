@@ -40,7 +40,8 @@ export function normalizeStoredSettings(raw, base) {
   if (QUALITY_MODES.includes(raw.qualityMode)) out.qualityMode = raw.qualityMode;
   if (typeof raw.allowViewerQuality === 'boolean') out.allowViewerQuality = raw.allowViewerQuality;
   if (CONTENT_HINTS.includes(raw.contentHint)) out.contentHint = raw.contentHint;
-  if (Number.isFinite(raw.maxBitrate)) out.maxBitrate = Math.max(0, Math.min(30_000_000, Math.round(raw.maxBitrate)));
+  // Ручной лимит допускает до 100 Мбит/с (LAN, локальные сети).
+  if (Number.isFinite(raw.maxBitrate)) out.maxBitrate = Math.max(0, Math.min(100_000_000, Math.round(raw.maxBitrate)));
   if (Number.isFinite(raw.maxViewers)) out.maxViewers = Math.max(1, Math.min(4, Math.floor(raw.maxViewers)));
   if (typeof raw.micEnabled === 'boolean') out.micEnabled = raw.micEnabled;
   if (typeof raw.micDeviceId === 'string') out.micDeviceId = raw.micDeviceId.slice(0, 200);

@@ -51,6 +51,17 @@ export class ViewerPlayer {
     document.addEventListener('webkitfullscreenchange', this._handlers.fullscreen);
   }
 
+  /* Убирает все пришедшие дорожки. Нужно перед переподключением: иначе
+     остаются двойной звук и зависший последний кадр. Пользовательские
+     настройки (громкость, mute, «Начать просмотр») не меняются. */
+  clearTracks() {
+    const tracks = this.stream.getTracks().slice();
+    for (const t of tracks) {
+      try { this.stream.removeTrack(t); } catch { /* уже */ }
+      try { t.stop(); } catch { /* чужая дорожка — уже */ }
+    }
+  }
+
   playbackState() {
     const v = this._video;
     return {

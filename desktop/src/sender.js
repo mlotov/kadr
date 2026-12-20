@@ -10,7 +10,7 @@ import {
   labelForHeight, ERROR_MESSAGES,
   VOICE_BITRATE, SCREEN_AUDIO_MAX_BITRATE,
   RESOLUTIONS, FPS_OPTIONS, bitrateFor, normalizeProfile, resolutionLabel, CONTENT_HINTS,
-  MIN_BITRATE, MAX_BITRATE,
+  MIN_BITRATE, MAX_BITRATE, MANUAL_MAX_BITRATE,
 } from '../shared/constants/index.js';
 import {
   SignalingSocket, buildAuthHost, buildOffer, buildIce, buildEnd, buildKick, buildApiUrl, buildRoomSettings,
@@ -39,6 +39,7 @@ const FETCH_TIMEOUT_MS = 15000;
 const OFFER_TIMEOUT_MS = 22000;
 const DISCONNECT_RESTART_MS = 6000;
 const MAX_ICE_RESTARTS = 5;
+const MAX_OFFER_ATTEMPTS = 3;
 const MAX_SIGNAL_RECONNECTS = 8;
 const SIGNAL_RECONNECT_BASE_MS = 500;
 const STARTUP_WATCHDOG_MS = 35000;
@@ -146,6 +147,11 @@ export class HostSession {
     this.relayOnly = false;
     this.budgetNote = '';
     this.budgetState = 'unknown';
+    // Явный общий лимит исходящего канала (0 = не задан).
+    this.maxUplinkBps = 0;
+    // Обработчик "ended" привязывается один раз к экземпляру: без этого
+    // removeEventListener не находил его, а this внутри был неопределён.
+    this.onCaptureEnded = this.onCaptureEnded.bind(this);
 
     this.captureStream = null;
     this.videoTrack = null;
@@ -374,8 +380,10 @@ export class HostSession {
     const height = RESOLUTIONS.some((r) => r.height === this.qualityHeight) ? this.qualityHeight : 1080;
     const fps = FPS_OPTIONS.includes(this.fpsCap) ? this.fpsCap : 30;
     let bitrate = bitrateFor(height, fps);
-    if (this.maxBitrate > 0) bitrate = Math.min(bitrate, this.maxBitrate);
-    bitrate = Math.max(MIN_BITRATE, Math.min(MAX_BITRATE, bitrate));
+    // Ручной лимит — это потолок, который может быть и выше таблицы:
+    // так пользователь сам повышает качество, а не только снижает его.
+    if (this.maxBitrate > 0) bitrate = this.maxBitrate;
+    bitrate = Math.max(MIN_BITRATE, Math.min(MANUAL_MAX_BITRATE, bitrate));
     return normalizeProfile({ height, fps, bitrate, contentHint: this.contentHint });
   }
 
@@ -463,7 +471,7 @@ export class HostSession {
 
   setMaxBitrate(bps) {
     const n = Number(bps);
-    this.maxBitrate = Number.isFinite(n) && n > 0 ? Math.max(MIN_BITRATE, Math.min(MAX_BITRATE, Math.round(n))) : 0;
+    this.maxBitrate = Number.isFinite(n) && n > 0 ? Math.max(MIN_BITRATE, Math.min(MANUAL_MAX_BITRATE, Math.round(n))) : 0;
     if (this.active) this.applyHostProfileToPeers();
     this.emit('state');
     return true;
@@ -479,9 +487,23 @@ export class HostSession {
         this.applyPeerQuality(entry, profile, { notify: true });
       } else {
         entry.lockedProfile = null;
-        // В автоматическом режиме профиль ведущего — только потолок для
-        // новых зрителей; уже подключённые сохраняют свой адаптированный.
-        if (!entry.qualityChosen) this.applyPeerQuality(entry, profile, { notify: true });
+        // В автоматическом режиме профиль ведущего — потолок и для тех,
+        // кто выбрал своё качество: снижение максимума ведущего действует
+        // на всех, но не сбрасывает остальные настройки зрителя.
+        const wanted = entry.requestedProfile || profile;
+        const capped = normalizeProfile({
+          height: Math.min(wanted.height, profile.height),
+          fps: Math.min(wanted.fps, profile.fps),
+          bitrate: this.maxBitrate > 0 ? Math.min(wanted.bitrate, this.maxBitrate) : wanted.bitrate,
+          contentHint: profile.contentHint,
+        }) || profile;
+        if (!entry.qualityChosen) {
+          entry.requestedProfile = capped;
+          this.applyPeerQuality(entry, capped, { notify: true });
+        } else if (capped.height !== wanted.height || capped.fps !== wanted.fps || capped.bitrate !== wanted.bitrate) {
+          entry.requestedProfile = capped;
+          this.applyPeerQuality(entry, capped, { notify: true });
+        }
       }
     }
   }
@@ -562,6 +584,7 @@ export class HostSession {
     const newTrack = display.videoTrack;
     const oldStream = this.captureStream;
     const oldTrack = this.videoTrack;
+    const oldBase = { width: this.baseWidth, height: this.baseHeight, fps: this.baseFps };
     this.captureStream = newStream;
     this.videoTrack = newTrack;
     const s = display.settings || {};
@@ -571,11 +594,53 @@ export class HostSession {
     try { if (oldTrack) oldTrack.removeEventListener('ended', this.onCaptureEnded); } catch { /* уже */ }
     newTrack.addEventListener('ended', this.onCaptureEnded);
 
+    // Источник изменился: зрители сразу узнают новые реальные потолки.
+    this.broadcastMode();
+
+    let failed = 0;
+    let live = 0;
     for (const entry of this.peers.values()) {
       if (entry.closed) continue;
-      try { if (entry.videoSender) await entry.videoSender.replaceTrack(newTrack); } catch { /* попробуем дальше */ }
+      live++;
+      let replaced = false;
+      let error = null;
+      try {
+        if (entry.videoSender) await entry.videoSender.replaceTrack(newTrack);
+        replaced = !!entry.videoSender;
+      } catch (err) {
+        replaced = false;
+        error = err;
+      }
+      if (!replaced) {
+        failed++;
+        entry.lastError = 'Не удалось заменить источник: ' + (error && error.message ? error.message : 'браузер отклонил замену');
+        // Сохраняем прежний рабочий источник у этого зрителя.
+        if (oldTrack && entry.videoSender) {
+          try { await entry.videoSender.replaceTrack(oldTrack); } catch { /* уже */ }
+        }
+        continue;
+      }
+      entry.qualityState = 'requested';
+      entry.measuredOk = false;
       // Звук системы не зависит от выбранного экрана и остаётся прежним.
       this.applyPeerQuality(entry, entry.requestedProfile || this.hostProfile(), { notify: false });
+    }
+
+    // Ни одному зрителю замена не удалась — откатываемся целиком.
+    if (failed > 0 && failed === live && oldTrack) {
+      this.captureStream = oldStream;
+      this.videoTrack = oldTrack;
+      this.baseWidth = oldBase.width;
+      this.baseHeight = oldBase.height;
+      this.baseFps = oldBase.fps;
+      try { newTrack.removeEventListener('ended', this.onCaptureEnded); } catch { /* уже */ }
+      try { oldTrack.addEventListener('ended', this.onCaptureEnded); } catch { /* уже */ }
+      stopStream(newStream);
+      const text = 'Не удалось переключить источник: браузер отклонил замену. Оставлен прежний источник.';
+      this.emit('toast', { text, kind: 'error' });
+      this.broadcastMode();
+      this.emit('state');
+      return { ok: false, error: text };
     }
 
     if (oldStream && oldStream !== newStream) {
@@ -592,9 +657,12 @@ export class HostSession {
       height: this.baseHeight,
       fps: this.baseFps,
     };
-    this.emit('toast', { text: 'Источник показа обновлён.', kind: 'ok' });
+    const text = failed > 0
+      ? `Источник обновлён. У ${failed} зрителей остался прежний источник — они увидят его до переподключения.`
+      : `Источник показа обновлён: ${this.baseWidth}×${this.baseHeight}.`;
+    this.emit('toast', { text, kind: failed > 0 ? 'info' : 'ok' });
     this.emit('state');
-    return { ok: true };
+    return { ok: true, failed };
   }
 
   /* Микрофон отправителя на ходу: включение, выключение, смена устройства. */
@@ -1648,6 +1716,9 @@ export class HostSession {
 
   scheduleOfferTimeout(entry) {
     if (entry.offerTimer) clearTimeout(entry.offerTimer);
+    const attempt = entry.offerAttempt || 0;
+    // Экспоненциальная пауза с небольшим разбросом: не долбим сеть.
+    const delay = OFFER_TIMEOUT_MS + Math.min(30000, attempt * 5000) + Math.floor(Math.random() * 800);
     entry.offerTimer = setTimeout(() => {
       entry.offerTimer = 0;
       if (entry.closed || !this.peers.has(entry.viewerId)) return;
@@ -1655,17 +1726,18 @@ export class HostSession {
       // Если соединение так и не поднялось, а сигнализация уже доступна —
       // пробуем начать согласование заново (новый peer + offer).
       if (this.ws && this.ws.isOpen) {
-        if ((entry.offerAttempt || 0) >= 2) {
+        if (attempt >= MAX_OFFER_ATTEMPTS) {
           entry.lastError = 'Зритель не ответил на предложение соединения (возможно, сеть или брандмауэр Windows блокируют WebRTC).';
           this.emit('state');
           return;
         }
-        // Новый peer и новый offer: квота попыток хранится в offerAttempt.
+        // Счётчик попыток переносится в новый peer, иначе он никогда не растёт.
+        entry.offerAttempt = attempt + 1;
         this.startPeer(entry.viewerId, entry.name);
       } else {
         this.scheduleOfferTimeout(entry);
       }
-    }, OFFER_TIMEOUT_MS);
+    }, delay);
   }
 
   async onPeerAnswer(entry, sdp) {
@@ -1880,9 +1952,12 @@ export class HostSession {
     // исходящей скорости (если он известен).
     let bitrate = profile.bitrate;
     if (this.maxBitrate > 0) bitrate = Math.min(bitrate, this.maxBitrate);
+    // Только собственный бюджет этого зрителя. Никакого деления общего
+    // минимума оценок: медленный зритель не влияет на остальных.
     const budget = this.videoBudgetFor(entry);
-    if (budget.state !== 'unknown' && budget.perViewer != null && budget.perViewer < bitrate) {
-      bitrate = Math.max(MIN_BITRATE, Math.round(budget.perViewer));
+    const allocation = budget.allocations.find((a) => a.viewerId === entry.viewerId);
+    if (allocation && allocation.allocated > 0 && allocation.allocated < bitrate) {
+      bitrate = Math.max(MIN_BITRATE, Math.round(allocation.allocated));
     }
 
     const fail = (reason) => {
@@ -2009,10 +2084,18 @@ export class HostSession {
     void entry;
     const peers = [...this.peers.values()].filter((e) => !e.closed && e.state === 'connected');
     return computeOutboundBudget(peers.map((e) => ({
+      viewerId: e.viewerId,
       availableOutgoingBitrate: e.lastStats ? e.lastStats.availableOutgoingBitrate : null,
       bitrateMbps: e.lastStats ? e.lastStats.bitrateMbps : 0,
       appliedBitrate: e.appliedProfile ? e.appliedProfile.bitrate : 0,
+      requestedBitrate: e.requestedProfile
+        ? e.requestedProfile.bitrate
+        : (e.appliedProfile ? e.appliedProfile.bitrate : 0),
+      // Аудиорезерв только при реальной передаче.
+      sendingVoice: !!this.micTrack,
+      sendingScreenAudio: !!this.screenAudioTrack,
     })), {
+      totalUplinkBps: this.maxUplinkBps,
       voiceBitrate: VOICE_BITRATE,
       screenAudioBitrate: SCREEN_AUDIO_MAX_BITRATE,
     });
@@ -2025,29 +2108,36 @@ export class HostSession {
   rebalanceBudget() {
     const peers = [...this.peers.values()].filter((e) => !e.closed && e.state === 'connected' && e.appliedProfile);
     if (peers.length === 0) { this.budgetNote = ''; this.budgetState = 'unknown'; return; }
-    const b = this.videoBudgetFor(peers[0]);
+    const b = this.videoBudgetFor();
     this.budgetState = b.state;
-    if (b.state === 'unknown') { this.budgetNote = ''; return; }
-    if (b.state === 'sufficient') { this.budgetNote = ''; return; }
+    this.availableOutgoingBps = b.source === 'unknown' ? null : b.estimate;
     if (b.state === 'zero') {
-      this.budgetNote = 'Нет доступной исходящей скорости для видео (' + peers.length + ' зрителей).';
-      return;
+      this.budgetNote = 'Нет доступной исходящей скорости для видео (' + peers.length + ' зрит.).';
+    } else if (b.state === 'insufficient') {
+      this.budgetNote = this.qualityMode === 'fixed'
+        ? 'Выбранное качество превышает исходящую скорость для ' + peers.length + ' зрит.'
+        : 'Битрейт одного из соединений ограничен его собственной скоростью.';
+    } else {
+      this.budgetNote = '';
     }
-    // insufficient
-    if (this.qualityMode === 'fixed') {
-      this.budgetNote = 'Выбранное качество превышает исходящую скорость для ' + peers.length + ' зрителей.';
-      return;
-    }
-    this.budgetNote = 'Битрейт снижен под исходящую скорость (' + peers.length + ' зрителей).';
-    const profiles = peers.map((e) => ({ ...e.appliedProfile }));
-    const scaled = scaleBitrates(profiles, b.total, MIN_BITRATE);
-    peers.forEach((entry, i) => {
-      const before = entry.appliedProfile.bitrate || 0;
-      const after = scaled[i].bitrate;
-      if (after < before * 0.95) {
-        this.applyPeerQuality(entry, { ...entry.appliedProfile, bitrate: after }, { notify: false });
+
+    for (const alloc of b.allocations) {
+      const entry = this.peers.get(alloc.viewerId);
+      if (!entry || entry.closed || !entry.appliedProfile) continue;
+      const current = entry.appliedProfile.bitrate || 0;
+      const wanted = alloc.requested || current;
+      // Плавное снижение и восстановление: шагами, без скачков.
+      let next = current;
+      if (alloc.allocated > 0 && alloc.allocated < current * 0.98) {
+        next = Math.max(MIN_BITRATE, Math.round((current + alloc.allocated) / 2));
+      } else if (b.state === 'sufficient' && current < wanted * 0.95) {
+        next = Math.min(wanted, Math.round(current * 1.15) + MIN_BITRATE);
       }
-    });
+      if (next !== current) {
+        entry.appliedProfile = { ...entry.appliedProfile, bitrate: next };
+        this.applyPeerQuality(entry, entry.appliedProfile, { notify: false });
+      }
+    }
   }
 
   /* ------------------------- Статистика (getStats) ------------------------- */
@@ -2064,7 +2154,8 @@ export class HostSession {
 
   async pollStats() {
     if (this.statsBusy || !this.active || this.closing) return;
-    if (typeof document !== 'undefined' && document.hidden) return;
+    // Свёрнутое окно НЕ останавливает статистику: без неё не работают
+    // адаптация битрейта, проверка соединения и восстановление.
     const active = [...this.peers.values()].filter((e) => !e.closed && e.pc &&
       ['connected', 'connecting', 'new', 'disconnected'].includes(e.state));
     if (active.length === 0) return;

@@ -36,7 +36,10 @@ export const BITRATE_BY_HEIGHT = Object.freeze({
 });
 
 export const MIN_BITRATE = 200_000;
+// Потолок профиля (автоматические таблицы и профили зрителей).
 export const MAX_BITRATE = 30_000_000;
+// Ручной лимит ведущего может быть выше — до 100 Мбит/с (LAN, расширенный режим).
+export const MANUAL_MAX_BITRATE = 100_000_000;
 
 /* Режимы контента: detail — документы и текст, balanced — универсальный,
    motion — видео и игры. В contentHint уходят detail/motion; balanced
@@ -81,7 +84,7 @@ export function normalizeProfile(input) {
   if (!FPS_OPTIONS.includes(fps)) return null;
   let bitrate = Number(input.bitrate);
   if (!Number.isFinite(bitrate) || bitrate <= 0) bitrate = bitrateFor(height, fps);
-  bitrate = Math.max(MIN_BITRATE, Math.min(MAX_BITRATE, Math.round(bitrate)));
+  bitrate = Math.max(MIN_BITRATE, Math.min(MANUAL_MAX_BITRATE, Math.round(bitrate)));
   const contentHint = input.contentHint === 'motion' ? 'motion'
     : (input.contentHint === 'balanced' ? 'balanced' : 'detail');
   return { height, fps, bitrate, contentHint };

@@ -10,6 +10,7 @@ import {
   addRemoteIceCandidate, addCandidateToCounts, formatCandidateCounts,
 } from '../shared/webrtc/ice.js';
 import { orderedVideoCodecs, applyVideoCodecPreferences } from '../shared/webrtc/codecs.js';
+import { lossDelta, streamKey } from '../shared/webrtc/stats.js';
 import { findAudioRecvMid, findViewerMicMid, viewerMicDirection } from '../shared/webrtc/audio-routing.js';
 export { findAudioRecvMid, findViewerMicMid };
 
@@ -388,15 +389,25 @@ export class ViewerPeer {
           if (df >= 0) out.fps = df / dt;
         }
       }
+      // Потери — разница между соседними замерами. Смена SSRC/трека,
+      // сброс счётчиков и отрицательная коррекция packetsLost дают null
+      // («нет данных»), а не 0 %.
       const lost = Number(inbound.packetsLost);
       const received = Number(inbound.packetsReceived);
-      if (prev && Number.isFinite(lost) && Number.isFinite(received) &&
-          lost >= prev.lost && received >= prev.received) {
-        const dLost = lost - prev.lost;
-        const dRec = received - prev.received;
-        if (dLost + dRec > 0) out.lossPct = Math.max(0, (dLost / (dLost + dRec)) * 100);
+      const key = streamKey(inbound);
+      const reset = !prev || prev.key !== key;
+      if (prev && !reset) {
+        const d = lossDelta({
+          lost,
+          received,
+          prevLost: prev.packetsLost,
+          prevReceived: prev.packetsReceived,
+          reset,
+        });
+        if (d) out.lossPct = d.lossPct;
       }
       this.prev = {
+        key,
         ts: now,
         bytesReceived: Number(inbound.bytesReceived) || 0,
         packetsLost: Number.isFinite(lost) ? lost : 0,
