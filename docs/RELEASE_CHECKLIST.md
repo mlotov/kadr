@@ -1,34 +1,35 @@
-# Чек-лист релиза КАДР 4.0.6
+# Чек-лист релиза КАДР 4.0.7
 
 ## Перед сборкой
 
-- [x] Версия 4.0.6 в `package.json`, `desktop/package.json`,
+- [x] Версия 4.0.7 в `package.json`, `desktop/package.json`,
       `desktop/src-tauri/Cargo.toml`, `desktop/src-tauri/Cargo.lock`,
       `desktop/src-tauri/tauri.conf.json`
 - [x] Идентификатор `dev.kadr.desktop` (параллельно со старым KADR)
 - [x] Ссылки на репозиторий ведут в `mlotov/kadr2`
 - [x] Секретов в репозитории и в установщике нет
-- [x] `node --test --test-reporter=tap "tests/*.test.mjs"` — 196/196
+- [x] `node --test --test-reporter=tap "tests/*.test.mjs"` — 207/207
+- [x] `node tests/playback-mixer.browser.mjs` (Chromium + WebRTC, RMS) — OK
 - [x] `cargo test --locked` — 12 passed, 1 ignored
 - [x] `rustfmt --check` по `desktop/src-tauri/src/*.rs` — OK
-- [x] `node scripts/build-web.mjs` — 43 файла, 378.5 КБ
-- [x] `node scripts/build-desktop.mjs` — 48 файлов, 661.9 КБ
+- [x] `node scripts/build-web.mjs` — 45 файлов, 412.4 КБ
+- [x] `node scripts/build-desktop.mjs` — 48 файлов, 665.8 КБ
 - [x] `node --check` изменённых JS — OK
 
 ## Сборка
 
 - [x] `npx --no-install tauri build --bundles nsis` (Tauri CLI 2.13.0,
-      Rust 1.100.1 GNU, MSYS2 binutils в PATH) — OK, ~1.4 мин
+      Rust 1.100.1 GNU, MSYS2 binutils в PATH) — OK, ~1.3 мин
       (инкрементальная сборка)
-- [x] Установщик `KADR_4.0.6_x64-setup.exe` (NSIS, currentUser) —
-      1 573 043 байта
+- [x] Установщик `KADR_4.0.7_x64-setup.exe` (NSIS, currentUser) —
+      1 574 208 байт
 - [x] SHA-256:
-      `2ff57c18798226739ef7e431e90edd817495ab512e9b52573861a5ab0db021f4`
-- [x] `SHA256SUMS-4.0.6.txt` подготовлен в формате `hash *filename`
+      `8e6efafbb7c39e8fc048783283f3178b4b2898b2cc8b79abb72817d15b89fc02`
+- [x] `SHA256SUMS-4.0.7.txt` подготовлен в формате `hash *filename`
 - [x] Копия установщика с ASCII-именем совпадает по размеру и SHA-256
       с оригиналом из `bundle/nsis`
 - [x] Authenticode: `NotSigned` (сертификат не предоставлен)
-- [x] VersionInfo файла: 4.0.6; PE-заголовок `MZ`
+- [x] VersionInfo файла: 4.0.7; PE-заголовок `MZ`
 
 ## Проверка установщика
 
@@ -39,13 +40,15 @@
 - [ ] Передача видео и системного звука
 - [ ] Включение микрофона зрителя на Android/iOS и сравнение звука
       трансляции до/после (4.0.6)
+- [ ] Web Viewer на телефоне: два ползунка «Звук экрана» / «Голос
+      ведущего», мастер-выключатель, сохранение настроек (4.0.7)
 - [ ] Остановка трансляции
 - [ ] Повторный запуск
 - [ ] Удаление приложения
 
 Проверка установки не выполнялась: она меняет систему пользователя,
 а второго устройства и телефона для сквозной проверки не было.
-Установщик проверен как корректный NSIS-архив PE с версией 4.0.6;
+Установщик проверен как корректный NSIS-архив PE с версией 4.0.7;
 размер и SHA-256 совпадают; запуск приложения не проверялся.
 
 ## Публикация

@@ -1,5 +1,98 @@
 # История изменений
 
+## 4.0.7 — 20 декабря 2026
+
+Исправление воспроизведения звука в Web Viewer на телефоне и раздельная
+громкость: «Звук экрана» и «Голос ведущего».
+
+### Исправлено
+
+- **Web Audio-микшер воспроизведения.** Новый `web-viewer/src/playback-mixer.js`
+  (`PlaybackMixer`): удалённые аудиодорожки → `MediaStreamAudioSourceNode` →
+  групповые `GainNode` (`system` — системный звук, `host` — микрофон
+  ведущего) → мастер-`GainNode` → `AudioContext.destination`. Громкость
+  больше не зависит от `<video>.volume`, который на телефонах для
+  WebRTC-звука часто не работает (iOS — только чтение, Android — звук мимо
+  элемента). `<video>` остаётся для картинки и всегда беззвучен, но
+  продолжает проигрывать поток: в Chromium удалённый звук WebRTC попадает в
+  Web Audio только пока поток воспроизводится медиаэлементом (проверено
+  браузерным тестом).
+- **Мастер-выключатель** обнуляет мастер-`GainNode`, не сбрасывая
+  громкости ползунков. До «Начать просмотр» микшер тоже беззвучен.
+- **Жизненный цикл AudioContext:** создаётся и возобновляется синхронно в
+  жесте (`startWatch`, кнопки звука, ползунки, возврат на страницу); при
+  переподключении (`clearTracks`) остаётся и получает новые дорожки; при
+  `reset`/выходе закрывается. Если AudioContext приостановила система,
+  показывается кнопка «Включить звук».
+- **Резервный режим:** без Web Audio плеер управляет `<video>.volume` и
+  `muted` (общая громкость «Звук экрана», ползунок голоса отключён с
+  честным пояснением).
+
+### Добавлено
+
+- **Два ползунка громкости в Web Viewer:** «Звук экрана» (системный звук) и
+  «Голос ведущего» (микрофон ведущего) с процентами. Значения сохраняются в
+  `localStorage` под ключом `kadr-viewer-audio-mix-v1` (по умолчанию
+  100/100), на ведущего и сервер не передаются.
+- **Классификация удалённых аудиодорожек:**
+  `classifyRemoteAudioTrack()` в `shared/webrtc/audio-routing.js` — по mid
+  трансивера из `RTCTrackEvent` и offer ведущего (msid
+  `kadr-system-audio` / `sendonly` → `system`; `kadr-viewer-mic` /
+  `sendrecv` → `host`), затем по меткам потока/дорожки; по умолчанию
+  `system`. `ViewerPeer` запоминает `remoteSdp` до
+  `setRemoteDescription`, `ontrack` передаёт `{ mid, streamId }`.
+- **iOS Safari: обходной путь аудиосессии** (`web-viewer/src/audio-session.js`).
+  При наличии `navigator.audioSession` на iOS перед `getUserMedia`
+  выставляется `play-and-record`, после захвата — `playback`, при
+  выключении/ошибке возвращается исходное значение (обход WebKit bug
+  218012). Только при наличии API, в try/catch; на устройстве NOT TESTED.
+- **Честные тексты:** убрано обещание «звук трансляции не меняется»; в UI и
+  `shared/audio/device-policy.js` указано, что включение микрофона на
+  Android Chrome и iOS всё ещё может менять аудиорежим (ограничения
+  Chromium/WebKit), а раздельные ползунки помогают подстроить уровень.
+- **Тесты:** `tests/viewer-playback-mixer.test.mjs` (11 тестов:
+  классификация, настройки, граф микшера, независимые громкости, mute,
+  сбой AudioContext, интеграция с `ViewerPlayer`, резервный режим,
+  возобновление после приостановки, iOS guard, разметка/CSS/интеграция);
+  `tests/playback-mixer.browser.mjs` — реальный Chromium + WebRTC: два тона
+  (880 и 220 Гц) и измерение RMS на выходе микшера подтверждают раздельные
+  громкости, mute и беззвучный `<video>`.
+
+### Изменено
+
+- `web-viewer/src/player.js`: `setSystemVolume`, `setVoiceVolume`
+  (`setVolume` — совместимый псевдоним для системного звука),
+  `primeAudio`/`resumeAudio`, состояние с `systemVolume`/`hostVolume`/
+  `audioMode`/`mixerSupported`/`mixerRunning`; до старта звук не выводится.
+- `web-viewer/src/webrtc.js`: `ontrack` с `{ mid, streamId }`, `remoteSdp`,
+  `classifyAudioTrack`.
+- `web-viewer/src/mobile-ui.js`: `setSystemVolume`, `setVoiceVolume`,
+  `setMixerMode(mode, supported)`.
+- `web-viewer/src/viewer.js`: загрузка/сохранение громкостей, привязка
+  ползунков, priming в жестах, iOS guard в `openMicStream`/
+  `releaseMicCapture`/`discardMicCapture`, честные подсказки.
+- `web-viewer/index.html` (панель `.mix` с двумя ползунками, подпись
+  `mixNote`, честный текст `audioPick`), `web-viewer/styles/viewer.css`,
+  `web-viewer/styles/viewer-modern.css` (отступы оверлеев и статистики под
+  новую высоту панели).
+- Версия 4.0.7.
+
+### Не проверено (NOT TESTED)
+
+- Живой телефон (iOS Safari, Android Chrome) и двухустройственная
+  трансляция: реальное отсутствие «уполовинивания» звука при включённом
+  микрофоне не проверялось — нет второго устройства и телефона. Web Audio-
+  микшер проверен юнит-тестами и реальным браузерным тестом Chromium; на
+  телефоне итог зависит от ОС и браузера.
+- Android Chrome: при включённом микрофоне браузер может включать
+  communication mode (системное ограничение Chromium), и звук вывода может
+  меняться независимо от Web Audio; обхода уровня страницы нет, помогают
+  раздельные ползунки и наушники.
+- iOS Safari: обходной путь `navigator.audioSession` по отчётам WebKit
+  помогает не на всех версиях; предупреждение в интерфейсе остаётся.
+- В резервном режиме (нет Web Audio) отдельная громкость голоса ведущего
+  недоступна — только общая громкость.
+
 ## 4.0.6 — 20 декабря 2026
 
 Исправление: микрофон зрителя больше не ухудшает звук трансляции на телефоне (подход Discord).

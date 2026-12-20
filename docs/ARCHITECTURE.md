@@ -1,4 +1,4 @@
-# Архитектура КАДР 4.0.6
+# Архитектура КАДР 4.0.7
 
 ## Общая схема
 
@@ -33,6 +33,10 @@ Desktop (Tauri 2 + Rust + WebView2)          Web Viewer (браузер)
 | `desktop/src-tauri/src/audio_loopback.rs` | захват системного звука в Rust |
 | `web-viewer/src/viewer.js` | точка входа зрителя, захват и отправка микрофона |
 | `web-viewer/src/mic-chain.js` | Web Audio-цепочка микрофона зрителя: ФВЧ, AudioWorklet/компрессор, предзапуск AudioContext (4.0.6) |
+| `web-viewer/src/playback-mixer.js` | Web Audio-микшер воспроизведения: группы `system`/`host`, мастер-mute, настройки громкостей (4.0.7) |
+| `web-viewer/src/player.js` | `ViewerPlayer`: `<video>` только для картинки, подключение дорожек к микшеру, резервный режим (4.0.7) |
+| `web-viewer/src/audio-session.js` | iOS-обход `navigator.audioSession` вокруг захвата микрофона (4.0.7) |
+| `shared/webrtc/audio-routing.js` | метки аудиотрансиверов, поиск mic/recv mid, `classifyRemoteAudioTrack` (4.0.7) |
 | `web-viewer/src/webrtc.js` | ViewerPeer: приём, порядок кодеков из offer, статистика |
 | `web-viewer/src/mobile-ui.js` | интерфейс и диагностика Web Viewer |
 | `shared/audio/software-mic-processing.js` | сырые ограничения захвата и DSP (гейт + АРУ) для микрофона зрителя (4.0.6) |
@@ -153,6 +157,24 @@ Desktop (Tauri 2 + Rust + WebView2)          Web Viewer (браузер)
   громкой связи без наушников) и может вернуть режим звонка на телефоне.
   На iOS ограничение WebKit 311451 (ухудшение вывода при любом активном
   захвате) остаётся; в UI показывается предупреждение.
+- **Воспроизведение звука в Web Viewer (4.0.7).** `<video>` служит только
+  для картинки (и воспроизводит поток, чтобы Chromium подавал удалённый звук
+  в Web Audio) и всегда беззвучен. Звук идёт через `PlaybackMixer`:
+  удалённая аудиодорожка → `MediaStreamAudioSourceNode` → групповой
+  `GainNode` (`system` для системного звука, `host` для микрофона
+  ведущего) → мастер-`GainNode` → `AudioContext.destination`. Мастер-mute
+  обнуляет мастер, не сбрасывая громкости групп. `AudioContext` создаётся
+  и возобновляется синхронно в жестах, переживает переподключение
+  (`clearTracks`) и закрывается в `reset`. Настройки — `localStorage`
+  `kadr-viewer-audio-mix-v1`. Группа дорожки определяется
+  `classifyRemoteAudioTrack()`: mid трансивера из `RTCTrackEvent` +
+  `remoteSdp` (offer ведущего) → msid `kadr-system-audio`/`sendonly` =
+  `system`, `kadr-viewer-mic`/`sendrecv` = `host`; запасные признаки — метки
+  потока/дорожки; по умолчанию `system`. Без Web Audio — резервный режим
+  через `<video>.volume` (только общая громкость). На iOS перед захватом
+  микрофона `navigator.audioSession.type` переводится в `play-and-record`,
+  после захвата — в `playback`, при выключении восстанавливается (WebKit bug
+  218012; работает не на всех версиях — NOT TESTED на устройстве).
 - **Cloudflare:** Worker сигнализации и Web Viewer публикуются через
   GitHub Actions при push в `main` (`deploy-signaling.yml`,
   `deploy-web.yml`): Worker `screen-share-signaling`, Pages-проект

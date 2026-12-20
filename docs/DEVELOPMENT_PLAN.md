@@ -1,7 +1,7 @@
-# КАДР 4.0.6 — план разработки
+# КАДР 4.0.7 — план разработки
 
 Исходная версия: 3.1.4 (`mlotov/kadr`, commit c3e9c72).
-Новый репозиторий: `mlotov/kadr2`. Предыдущая версия: 4.0.5.
+Новый репозиторий: `mlotov/kadr2`. Предыдущая версия: 4.0.6.
 
 ## Этапы
 
@@ -23,6 +23,29 @@
 | 14 | Сборка Windows 4.0.5, тег, GitHub Release | DONE |
 | 15 | 4.0.6: микрофон зрителя без режима звонка на телефоне | DONE (код и юнит-тесты; живые устройства NOT TESTED) |
 | 16 | Релиз 4.0.6: версия, документация, установщик, GitHub Release, публикация Web Viewer | DONE |
+| 17 | 4.0.7: Web Audio-микшер воспроизведения и раздельные громкости «Звук экрана» / «Голос ведущего» | DONE (код, юнит-тесты, браузерный тест Chromium; живой телефон NOT TESTED) |
+| 18 | Релиз 4.0.7: версия, документация, установщик, GitHub Release, публикация Web Viewer | DONE |
+
+## Что сделано в 4.0.7
+
+Жалобы: на телефоне включение микрофона зрителя «уполовинивает» и меняет
+звук трансляции; ползунок громкости в Web Viewer не влияет на громкость;
+нужны отдельные громкости системного звука и голоса ведущего.
+
+| Пункт | Статус | Где |
+|-------|--------|-----|
+| Web Audio-микшер вывода: `system` и `host` → мастер-GainNode → destination | DONE | `web-viewer/src/playback-mixer.js` (`PlaybackMixer`) |
+| `<video>` только для картинки и всегда `muted`; продолжает играть поток (нужно Chromium для подачи удалённого звука в Web Audio) | DONE (браузерный тест Chromium) | `web-viewer/src/player.js`, `tests/playback-mixer.browser.mjs` |
+| Мастер-mute не сбрасывает громкости; до «Начать просмотр» звук не выводится | DONE | `player.js`, `playback-mixer.js`, юнит-тесты |
+| Синхронный prime/resume AudioContext в жестах; сохранение контекста при переподключении (`clearTracks`), закрытие в `reset` | DONE | `player.js`, `viewer.js` (`startWatch`, ползунки, кнопки звука), юнит-тесты |
+| Кнопка «Включить звук» при приостановленном системой AudioContext | DONE | `_onMixerState`, `resumeIfNeeded`, юнит-тест |
+| Классификация удалённых аудиодорожек: mid из `RTCTrackEvent` + offer SDP; msid/направление; метки потока; по умолчанию system | DONE | `shared/webrtc/audio-routing.js` (`classifyRemoteAudioTrack`), `web-viewer/src/webrtc.js` (`remoteSdp`, `ontrack {mid, streamId}`, `classifyAudioTrack`) |
+| Два ползунка «Звук экрана» и «Голос ведущего» с процентами, сохранение в `kadr-viewer-audio-mix-v1` (100/100) | DONE | `web-viewer/index.html`, `mobile-ui.js`, `viewer.js`, `playback-mixer.js`, CSS |
+| Резервный режим без Web Audio: `<video>.volume`/`muted`, только общая громкость | DONE | `player.js`, `mobile-ui.js`, юнит-тест |
+| iOS: обходной путь `navigator.audioSession` (`play-and-record` до захвата → `playback` после, восстановление) | DONE (код и юнит-тесты); на устройстве NOT TESTED | `web-viewer/src/audio-session.js`, `viewer.js` |
+| Честные тексты про ограничения Android Chrome / iOS; убрано «звук не меняется» | DONE | `shared/audio/device-policy.js`, `viewer.js`, `index.html`, тест разметки |
+| Живая проверка на телефоне (микрофон + звук трансляции, ползунки) | NOT TESTED — нет устройств | — |
+| Android Chrome: communication mode при микрофоне | PARTIAL — ограничение платформы, обхода уровня страницы нет; помогают ползунки/наушники | документировано в README/CHANGELOG |
 
 ## Что сделано в 4.0.6
 
@@ -63,12 +86,27 @@
 ## Границы работы
 
 Полный объём ТЗ (переработка UI, новые функции, нативный движок) не
-помещается в одну сессию. В 4.0.6 сделан только согласованный объём:
-исправление влияния микрофона зрителя на звук трансляции, тесты,
-форматирование Rust и релиз. Остальные пункты честно отмечены как
-NOT IMPLEMENTED / PARTIAL / NOT TESTED в `IMPLEMENTATION_STATUS.md`.
+помещается в одну сессию. В 4.0.7 сделан только согласованный объём:
+Web Audio-микшер вывода, две раздельные громкости, классификация дорожек,
+iOS-обход аудиосессии (NOT TESTED), честные тексты, тесты и релиз.
+Остальные пункты честно отмечены как NOT IMPLEMENTED / PARTIAL /
+NOT TESTED в `IMPLEMENTATION_STATUS.md`.
 
 ## Проверки
+
+- `node --test --test-reporter=tap "tests/*.test.mjs"` — 207/207
+  (196 тестов 4.0.6 + 11 новых в `tests/viewer-playback-mixer.test.mjs`).
+- `node tests/playback-mixer.browser.mjs` — OK: реальный Chromium + WebRTC,
+  два тона, RMS на выходе микшера (раздельные громкости и mute подтверждены).
+- `node scripts/build-web.mjs`, `node scripts/build-desktop.mjs` — OK.
+- `cargo test --locked` — 12 passed, 1 ignored; `rustfmt --check` — OK.
+- `npx tauri build --bundles nsis` — установщик 4.0.7 собран (см.
+  `RELEASE_CHECKLIST.md`).
+- CI GitHub Actions и публикация Web Viewer/Worker — см. `TEST_REPORT.md`.
+- Реальный прогон между двумя устройствами и на телефонах не выполнялся
+  (NOT TESTED).
+
+## Проверки 4.0.6
 
 - `node --test --test-reporter=tap "tests/*.test.mjs"` — 196/196
   (см. `TEST_REPORT.md`).

@@ -1,4 +1,4 @@
-# Состояние реализации КАДР 4.0.6
+# Состояние реализации КАДР 4.0.7
 
 Обновляется после каждого этапа. Статусы: DONE, PARTIAL, BLOCKED,
 NOT TESTED, NOT IMPLEMENTED.
@@ -78,6 +78,25 @@ NOT TESTED, NOT IMPLEMENTED.
 | Реальная проверка на телефонах Android/iOS и двух устройствах | NOT TESTED | нет второго устройства и телефона |
 | Rust: `rustfmt --check` | DONE | отформатированы `audio_loopback.rs`, `firewall.rs`, `lib.rs`, `setup.rs` |
 
+## Версия 4.0.7 — громкость и звук на телефоне (Web Audio-микшер)
+
+| Пункт | Статус | Примечание |
+|-------|--------|------------|
+| Web Audio-микшер вывода: группы `system` и `host` → мастер-GainNode → destination | DONE | `web-viewer/src/playback-mixer.js`; юнит-тесты |
+| `<video>` всегда `muted` в режиме микшера, но продолжает играть поток (нужно Chromium для удалённого звука в Web Audio) | DONE | `player.js`; подтверждено реальным браузерным тестом Chromium |
+| Ползунок громкости реально влияет на звук (Web Audio GainNode, а не `<video>.volume`) | DONE | юнит-тесты + измерение RMS в Chromium |
+| Отдельные ползунки «Звук экрана» (системный звук) и «Голос ведущего» (микрофон ведущего) | DONE | `index.html`, `mobile-ui.js`, `viewer.js`, CSS |
+| Мастер-выключатель глушит, не сбрасывая громкости; до «Начать просмотр» звук не выводится | DONE | `playback-mixer.js`, `player.js`, тесты |
+| Сохранение громкостей в браузере (`kadr-viewer-audio-mix-v1`, по умолчанию 100/100) | DONE | `loadPlaybackPrefs`/`savePlaybackPrefs`, тесты |
+| Классификация удалённых аудиодорожек по mid/msid/направлению | DONE | `classifyRemoteAudioTrack`, `ViewerPeer.classifyAudioTrack`, `ontrack` с `{mid, streamId}`; тесты |
+| Синхронный prime/resume AudioContext в жестах; сохранение при переподключении, закрытие при сбросе | DONE | `player.js` (`primeAudio`, `resumeAudio`, `clearTracks`, `reset`), тесты |
+| Кнопка «Включить звук» при приостановленном системой AudioContext | DONE | `_onMixerState`, `resumeIfNeeded`, тест |
+| Резервный режим без Web Audio: `<video>.volume`/`muted`, общая громкость, ползунок голоса отключён | DONE | `player.js`, `mobile-ui.js`, тест |
+| iOS: обходной путь `navigator.audioSession` (`play-and-record` → `playback`, восстановление) | DONE (код, юнит-тесты); на устройстве NOT TESTED | `web-viewer/src/audio-session.js`, `viewer.js` |
+| Честные тексты: убрано «звук не меняется», указаны ограничения Android Chrome / iOS | DONE | `device-policy.js`, `index.html`, `viewer.js`, тест разметки |
+| Звук на реальном телефоне при включённом микрофоне (iOS Safari / Android Chrome) | NOT TESTED | нет устройств; ограничения платформ (Chromium communication mode, WebKit 311451) остаются |
+| Android Chrome: полное устранение смены аудиорежима при микрофоне | PARTIAL / ограничение платформы | обхода уровня страницы нет; помогают раздельные ползунки и наушники |
+
 ## Что остаётся не реализованным
 
 | Пункт | Статус |
@@ -120,3 +139,18 @@ NOT TESTED, NOT IMPLEMENTED.
 | CI на коммите 4.0.6 | DONE — success (JS-тесты, сборки, Worker dry-run, `cargo check`, `cargo test`, `cargo fmt --check`) |
 | Публикация Web Viewer и Worker через CI | DONE — workflow success; живой `viewer.js` содержит код 4.0.6, `/health` Worker отвечает HTTP 200 |
 | Живая проверка микрофона зрителя на Android/iOS | NOT TESTED — нет устройств; на iOS ограничение WebKit 311451 |
+
+## Сборка и релиз 4.0.7
+
+| Пункт | Статус |
+|-------|--------|
+| Версия 4.0.7 во всех файлах | DONE |
+| Документация (README, CHANGELOG, план, статус, архитектура, аудиодвижок, тесты, производительность, чек-лист, устранение неполадок) | DONE |
+| `node --test --test-reporter=tap "tests/*.test.mjs"` | DONE — 207/207 |
+| `node tests/playback-mixer.browser.mjs` (Chromium + WebRTC, RMS) | DONE — OK |
+| `cargo test --locked` | DONE — 12 passed, 1 ignored |
+| `rustfmt --check` | DONE |
+| Windows installer NSIS | DONE — см. `RELEASE_CHECKLIST.md` |
+| GitHub Release v4.0.7 | DONE — см. `RELEASE_CHECKLIST.md` |
+| CI на коммите 4.0.7 и публикация Web Viewer/Worker | DONE — см. `TEST_REPORT.md` |
+| Живая проверка звука и ползунков на телефоне | NOT TESTED — нет устройств |
