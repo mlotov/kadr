@@ -14,6 +14,7 @@ import {
 import { runCloudflareSetup, validateSetupInput } from '../shared/setup/app-setup.js';
 import { renderQr } from './qr.js';
 import { isCaptureSupported, getSources, listAudioDevices } from './capture.js';
+import { systemAudioStatus } from './system-audio.js';
 import { runDiagnostics } from './diagnostics.js';
 
 const $ = (id) => document.getElementById(id);
@@ -60,7 +61,8 @@ const el = {
   noiseSuppression: $('noiseSuppression'),
   echoCancellation: $('echoCancellation'),
   autoGainControl: $('autoGainControl'),
-  systemAudio: $('systemAudio'),
+  screenAudioMode: $('screenAudioMode'),
+  screenAudioWarn: $('screenAudioWarn'),
   viewerMicEnabled: $('viewerMicEnabled'),
 
   watchLinkInput: $('watchLinkInput'),
@@ -95,6 +97,7 @@ const el = {
   diagLoss: $('diagLoss'),
   diagPath: $('diagPath'),
   diagCodec: $('diagCodec'),
+  diagScreenAudio: $('diagScreenAudio'),
   diagLimit: $('diagLimit'),
   diagBudget: $('diagBudget'),
   diagIce: $('diagIce'),
@@ -156,8 +159,11 @@ const el = {
 
 const DIAG_IDS = [
   'diagRoomState', 'diagWebrtc', 'diagResolution', 'diagFps', 'diagBitrate',
-  'diagRtt', 'diagJitter', 'diagLoss', 'diagPath', 'diagCodec', 'diagLimit', 'diagBudget', 'diagIce', 'diagStage', 'diagError',
+  'diagRtt', 'diagJitter', 'diagLoss', 'diagPath', 'diagCodec', 'diagScreenAudio', 'diagLimit', 'diagBudget', 'diagIce', 'diagStage', 'diagError',
 ];
+
+// Состояние нативного захвата системного звука (проверяется при старте).
+let systemAudioSupport = { supported: true, tauri: true, build: 0, minBuild: 19041, error: '', format: '' };
 
 let settings = loadSettings(BUILD_CONFIG);
 let sources = [];
@@ -225,7 +231,8 @@ function applySettingsToControls() {
   el.noiseSuppression.checked = settings.noiseSuppression !== false;
   el.echoCancellation.checked = settings.echoCancellation !== false;
   el.autoGainControl.checked = settings.autoGainControl !== false;
-  el.systemAudio.checked = !!settings.systemAudio;
+  el.screenAudioMode.value = settings.systemAudio === false ? 'off' : 'system';
+  if (!systemAudioSupport.supported) el.screenAudioMode.value = 'off';
   el.viewerMicEnabled.checked = settings.viewerMicEnabled === true;
   syncMicControls();
 }
@@ -310,6 +317,34 @@ function renderSources() {
 }
 
 /* ------------------------- Устройства звука ------------------------- */
+
+/* Проверка поддержки нативного звука экрана (Windows 10 2004+ и Tauri). */
+async function refreshSystemAudioSupport() {
+  const st = await systemAudioStatus();
+  systemAudioSupport = {
+    supported: !!st.supported,
+    tauri: st.tauri !== false,
+    build: Number(st.build) || 0,
+    minBuild: Number(st.minBuild) || 19041,
+    error: st.error || '',
+    format: st.format || '',
+  };
+  const warn = el.screenAudioWarn;
+  if (!st.supported) {
+    settings.systemAudio = false;
+    el.screenAudioMode.value = 'off';
+    persist();
+    if (warn) {
+      warn.hidden = false;
+      warn.textContent = st.tauri === false
+        ? 'Звук экрана доступен только в приложении Кадр. Здесь трансляция идёт без звука системы.'
+        : `Звук экрана недоступен: нужна Windows 10 версии 2004 (сборка ${st.minBuild || 19041}) или новее (установлена сборка ${st.build || '?'}). Трансляция продолжится без звука системы.`;
+    }
+  } else if (warn) {
+    warn.hidden = true;
+  }
+  renderHost();
+}
 
 async function refreshDevices() {
   audioDevices = await listAudioDevices();
@@ -408,6 +443,20 @@ function formatDiag(d) {
       ? (s.path === 'TURN' ? 'TURN (ретранслятор)' : `P2P (${s.localType || '?'} → ${s.remoteType || '?'})`)
       : '—',
     diagCodec: s.codec || '—',
+    diagScreenAudio: (() => {
+      if (!s.screenAudioSource && !s.screenAudioActive) return '—';
+      if (s.screenAudioSource === 'выключен') return 'выключен';
+      const parts = [];
+      parts.push(s.screenAudioActive ? (s.screenAudioSource || 'захват активен') : (s.screenAudioSource || 'не активен'));
+      if (s.screenAudioFormat) parts.push(s.screenAudioFormat);
+      if (s.screenAudioActive) {
+        const db = Number(s.screenAudioLevelDb);
+        parts.push('уровень ' + (Number.isFinite(db) ? db.toFixed(1) : '-120.0') + ' dBFS');
+      }
+      if (s.screenAudioReconnects > 0) parts.push('переактиваций: ' + s.screenAudioReconnects);
+      if (s.screenAudioError) parts.push('ошибка: ' + s.screenAudioError);
+      return parts.join(' · ');
+    })(),
     diagLimit: s.qualityLimitationReason
       ? ({ cpu: 'процессор', bandwidth: 'сеть', other: 'другое', none: 'нет' }[s.qualityLimitationReason] || s.qualityLimitationReason)
       : '—',
@@ -528,7 +577,7 @@ function renderHost() {
   el.noiseSuppression.disabled = !settings.micEnabled;
   el.echoCancellation.disabled = !settings.micEnabled;
   el.autoGainControl.disabled = !settings.micEnabled;
-  el.systemAudio.disabled = false;
+  el.screenAudioMode.disabled = !systemAudioSupport.supported;
   el.viewerMicEnabled.disabled = false;
   el.btnRefreshDevices.disabled = false;
   el.btnRefreshSources.disabled = false;
@@ -1393,18 +1442,21 @@ function bind() {
   el.noiseSuppression.addEventListener('change', onMicProcessing);
   el.echoCancellation.addEventListener('change', onMicProcessing);
   el.autoGainControl.addEventListener('change', onMicProcessing);
-  el.systemAudio.addEventListener('change', () => {
-    const want = el.systemAudio.checked;
+  el.screenAudioMode.addEventListener('change', () => {
+    const want = el.screenAudioMode.value === 'system';
     settings.systemAudio = want;
     persist();
     if (host.active) {
       host.setSystemAudio(want).then((res) => {
-        // Пользователь закрыл системный выбор источника — возвращаем как было.
+        // Не удалось включить (нет поддержки Windows или ошибка активации) —
+        // возвращаем выбор и показываем причину.
         if (res && res.ok === false) {
           settings.systemAudio = !want;
-          el.systemAudio.checked = !want;
+          el.screenAudioMode.value = want ? 'off' : 'system';
           persist();
+          showToast(res.error || 'Не удалось включить звук экрана.', 'error', 6000);
         }
+        renderHost();
       });
     }
   });
@@ -1534,6 +1586,7 @@ async function init() {
   // Список источников и устройств подгружаем параллельно.
   refreshSources();
   refreshDevices();
+  await refreshSystemAudioSupport();
   // Проверка брандмауэра Windows (в браузере/не-Windows — не поддерживается).
   refreshFirewallStatus({ silent: true });
 }

@@ -100,8 +100,12 @@ export async function acquireMic(deviceId, options = {}) {
 /* Захват экрана/окна. source: { kind: 'monitor'|'window'|'', title } —
    подсказка для системного выбора. contentHint: 'detail' (рабочий стол,
    документы, таблицы) или 'motion' (игры, видео). Возвращает
-   { stream, videoTrack, screenAudioTrack, settings }. */
-export async function acquireDisplay({ source, fps = 60, qualityHeight = 1080, systemAudio = true, contentHint = 'detail' } = {}) {
+   { stream, videoTrack, screenAudioTrack: null, settings }.
+
+   Звук экрана здесь НЕ запрашивается (audio: false всегда): системный звук
+   приходит из нативного WASAPI process loopback (см. system-audio.js) и
+   исключает процессы Kadr. Браузерный захват звука вернул бы эхо зрителя. */
+export async function acquireDisplay({ source, fps = 60, qualityHeight = 1080, contentHint = 'detail' } = {}) {
   if (!isCaptureSupported()) {
     const err = new Error('getDisplayMedia недоступен в этом WebView2');
     err.name = 'NotSupportedError';
@@ -118,13 +122,8 @@ export async function acquireDisplay({ source, fps = 60, qualityHeight = 1080, s
 
   // Разные версии WebView2/Chromium по-разному принимают ограничения —
   // пробуем от подробных к простым. Отмену пользователем не повторяем.
+  // audio: false — звук системы захватывается отдельно и нативно.
   const attempts = [];
-  if (systemAudio) {
-    // Системный звук — без голосовой обработки: музыка и видео должны
-    // идти как есть.
-    attempts.push({ video: videoWithHint, audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false } });
-    attempts.push({ video: baseVideo, audio: true });
-  }
   attempts.push({ video: videoWithHint, audio: false });
   attempts.push({ video: { frameRate: { ideal: fps } }, audio: false });
   attempts.push({ video: true, audio: false });
@@ -152,11 +151,11 @@ export async function acquireDisplay({ source, fps = 60, qualityHeight = 1080, s
     throw err;
   }
   setContentHint(videoTrack, contentHint);
-  const screenAudioTrack = stream.getAudioTracks()[0] || null;
-  if (screenAudioTrack) {
-    try { screenAudioTrack.contentHint = 'music'; } catch { /* необязательно */ }
+  // На всякий случай гасим аудиодорожки, если WebView2 их всё же вернул.
+  for (const t of stream.getAudioTracks()) {
+    try { t.stop(); } catch { /* уже */ }
   }
   const settings = typeof videoTrack.getSettings === 'function' ? videoTrack.getSettings() : {};
-  return { stream, videoTrack, screenAudioTrack, settings };
+  return { stream, videoTrack, screenAudioTrack: null, settings };
 }
 

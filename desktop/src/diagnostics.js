@@ -232,12 +232,24 @@ export async function runDiagnostics({ signalingBaseUrl = '', viewerBaseUrl = ''
   push('mic', 'Микрофон', sup.noiseSuppression || sup.echoCancellation ? 'ok' : 'warn',
     `шумоподавление: ${sup.noiseSuppression ? 'да' : 'нет'}, эхоподавление: ${sup.echoCancellation ? 'да' : 'нет'}, АРУ: ${sup.autoGainControl ? 'да' : 'нет'}`);
 
-  // 7. Системный звук (по текущему захвату, если идёт трансляция).
+  // 7. Звук экрана: нативный WASAPI process loopback (исключает процессы Kadr).
+  //    В диагностике: источник, формат, уровень сигнала, ошибки, переактивации.
   if (host && host.active) {
-    push('systemAudio', 'Системный звук', host.screenAudioTrack ? 'ok' : 'warn',
-      host.screenAudioTrack ? 'дорожка системного звука есть' : 'системный звук не захвачен');
+    const d = host.getDiagnostics();
+    const active = !!d.screenAudioActive;
+    const source = d.screenAudioSource || (active ? 'захват активен' : 'не активен');
+    const parts = [source];
+    if (d.screenAudioFormat) parts.push(d.screenAudioFormat);
+    if (active) {
+      const db = Number(d.screenAudioLevelDb);
+      parts.push('уровень ' + (Number.isFinite(db) ? db.toFixed(1) : '-120.0') + ' dBFS');
+    }
+    parts.push('переактиваций: ' + (Number(d.screenAudioReconnects) || 0));
+    if (d.screenAudioError) parts.push('ошибка: ' + d.screenAudioError);
+    const status = active ? 'ok' : (source === 'выключен' ? 'skip' : 'warn');
+    push('screenAudio', 'Звук экрана', status, parts.join('; '));
   } else {
-    push('systemAudio', 'Системный звук', 'skip', 'проверяется во время трансляции');
+    push('screenAudio', 'Звук экрана', 'skip', 'проверяется во время трансляции');
   }
 
   // 8. Настройки FPS.

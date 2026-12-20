@@ -27,6 +27,7 @@ import {
 } from '../shared/webrtc/ice.js';
 import { validateSettings } from './settings.js';
 import { acquireDisplay, acquireMic, setContentHint, readMicProcessing, micProcessingMatches } from './capture.js';
+import { NativeSystemAudio, systemAudioStatus, SYSTEM_AUDIO_FORMAT, SYSTEM_AUDIO_SOURCE } from './system-audio.js';
 import { computeOutboundBudget, scaleBitrates } from '../shared/webrtc/outbound-budget.js';
 import { degradationFor } from '../shared/webrtc/mic-processing.js';
 import {
@@ -148,6 +149,8 @@ export class HostSession {
     this.captureStream = null;
     this.videoTrack = null;
     this.screenAudioTrack = null;
+    this.audioCapture = null;
+    this.screenAudioInfo = null;
     this.micStream = null;
     this.micTrack = null;
     this.baseWidth = 1920;
@@ -219,7 +222,6 @@ export class HostSession {
         source,
         fps: this.fpsCap,
         qualityHeight: this.qualityHeight,
-        systemAudio: settings.systemAudio !== false,
         contentHint: this.contentHint,
       });
     } catch (err) {
@@ -253,7 +255,11 @@ export class HostSession {
     this.baseFps = Math.round(s.frameRate || this.fpsCap) || this.fpsCap;
     this.videoTrack.addEventListener('ended', this.onCaptureEnded);
 
-    // 2. Микрофон (необязателен: без него трансляция всё равно идёт).
+    // 2. Системный звук: нативный WASAPI process loopback (без процессов Kadr).
+    await this.startScreenAudio(settings);
+    if (this.closing || this.destroyed) { this.cleanupLocal(); this.starting = false; return { ok: false, error: 'cancelled' }; }
+
+    // 3. Микрофон (необязателен: без него трансляция всё равно идёт).
     let micNote = 'Микрофон выключен.';
     if (settings.micEnabled) {
       const mic = await acquireMic(settings.micDeviceId, this.micProcessing);
@@ -281,7 +287,7 @@ export class HostSession {
       micNote,
     };
 
-    // 3. Комната на сервере сигнализации.
+    // 4. Комната на сервере сигнализации.
     this.setStatus('Создаём комнату…', 'work');
     this.enterStartupStage('creating-room');
     this.startStartupWatchdog();
@@ -529,10 +535,9 @@ export class HostSession {
 
   /* Сменить экран/окно во время трансляции: новый поток сразу встаёт
      во все соединения через replaceTrack, без пересогласования. */
-  async switchSource({ systemAudio } = {}) {
+  async switchSource() {
     if (!this.active || this.closing || !this.videoTrack) return { ok: false, error: 'Трансляция не запущена' };
     const settings = this.getSettings() || {};
-    const useSystemAudio = systemAudio === undefined ? settings.systemAudio !== false : !!systemAudio;
     const source = (this.getSources() || []).find((s) => s.id === settings.sourceId) || null;
     let display;
     try {
@@ -540,7 +545,6 @@ export class HostSession {
         source,
         fps: this.fpsCap,
         qualityHeight: this.qualityHeight,
-        systemAudio: useSystemAudio,
         contentHint: this.contentHint,
       });
     } catch (err) {
@@ -558,7 +562,6 @@ export class HostSession {
     const oldTrack = this.videoTrack;
     this.captureStream = newStream;
     this.videoTrack = newTrack;
-    this.screenAudioTrack = display.screenAudioTrack || null;
     const s = display.settings || {};
     this.baseWidth = Math.round(s.width || newTrack.getSettings().width || 1920);
     this.baseHeight = Math.round(s.height || newTrack.getSettings().height || 1080);
@@ -569,8 +572,7 @@ export class HostSession {
     for (const entry of this.peers.values()) {
       if (entry.closed) continue;
       try { if (entry.videoSender) await entry.videoSender.replaceTrack(newTrack); } catch { /* попробуем дальше */ }
-      try { if (entry.screenAudioSender) await entry.screenAudioSender.replaceTrack(this.screenAudioTrack); } catch { /* звук необязателен */ }
-      if (this.screenAudioTrack) tuneAudioSender(entry.screenAudioSender, SCREEN_AUDIO_MAX_BITRATE);
+      // Звук системы не зависит от выбранного экрана и остаётся прежним.
       this.applyPeerQuality(entry, entry.requestedProfile || this.hostProfile(), { notify: false });
     }
 
@@ -587,7 +589,6 @@ export class HostSession {
       width: this.baseWidth,
       height: this.baseHeight,
       fps: this.baseFps,
-      hasScreenAudio: !!this.screenAudioTrack,
     };
     this.emit('toast', { text: 'Источник показа обновлён.', kind: 'ok' });
     this.emit('state');
@@ -646,25 +647,122 @@ export class HostSession {
     return { ok: true };
   }
 
-  /* Звук системы на ходу: выключить можно сразу, включение требует
-     нового выбора источника (системный диалог захвата). */
+  /* Запуск нативного захвата системного звука (WASAPI process loopback).
+     Звук самого Kadr и всех его дочерних процессов WebView2 в захват не
+     попадает. При недоступности звук выключается, трансляция идёт дальше. */
+  async startScreenAudio(settings) {
+    await this.stopScreenAudio();
+    this.screenAudioInfo = {
+      enabled: settings.systemAudio !== false,
+      active: false,
+      supported: true,
+      source: 'выключен',
+      format: SYSTEM_AUDIO_FORMAT,
+      levelDb: -120,
+      underruns: 0,
+      bufferedMs: 0,
+      error: '',
+      reconnects: 0,
+    };
+    if (settings.systemAudio === false) return;
+    const st = await systemAudioStatus();
+    this.screenAudioInfo.supported = st.supported;
+    this.screenAudioInfo.format = st.format || SYSTEM_AUDIO_FORMAT;
+    if (!st.supported) {
+      this.screenAudioInfo.source = 'недоступен';
+      this.screenAudioInfo.error = st.tauri === false
+        ? 'Звук системы доступен только в приложении Кадр.'
+        : (st.error || `Звук системы недоступен: нужна Windows 10 версии 2004 (сборка ${st.minBuild || 19041}) или новее (установлена сборка ${st.build || '?'}).`);
+      this.emit('toast', { text: this.screenAudioInfo.error + ' Трансляция продолжится без звука системы.', kind: 'info' });
+      this.emit('state');
+      return;
+    }
+    try {
+      if (!this.audioCapture) {
+        this.audioCapture = new NativeSystemAudio({ onStats: (s) => this.onScreenAudioStats(s) });
+      }
+      const track = await this.audioCapture.start();
+      if (this.closing || this.destroyed) { await this.stopScreenAudio(); return; }
+      this.screenAudioTrack = track;
+      this.screenAudioInfo.active = true;
+      this.screenAudioInfo.source = st.source || SYSTEM_AUDIO_SOURCE;
+      this.screenAudioInfo.error = '';
+    } catch (err) {
+      this.screenAudioTrack = null;
+      this.screenAudioInfo.active = false;
+      this.screenAudioInfo.source = 'ошибка активации';
+      this.screenAudioInfo.error = String((err && err.message) || err || 'Не удалось запустить захват системного звука.');
+      await this.stopScreenAudio();
+      this.emit('toast', { text: this.screenAudioInfo.error + ' Трансляция продолжится без звука системы.', kind: 'error' });
+    }
+  }
+
+  onScreenAudioStats(stats) {
+    if (!this.screenAudioInfo) return;
+    const s = stats || {};
+    this.screenAudioInfo.levelDb = Number.isFinite(s.levelDb) ? s.levelDb : -120;
+    this.screenAudioInfo.underruns = Number(s.underruns) || 0;
+    this.screenAudioInfo.bufferedMs = Number(s.bufferedMs) || 0;
+  }
+
+  async stopScreenAudio() {
+    const cap = this.audioCapture;
+    this.audioCapture = null;
+    if (cap) {
+      try { await cap.stop(); } catch { /* уже */ }
+    }
+    const oldTrack = this.screenAudioTrack;
+    this.screenAudioTrack = null;
+    if (oldTrack) { try { oldTrack.stop(); } catch { /* уже */ } }
+    if (this.screenAudioInfo) this.screenAudioInfo.active = false;
+  }
+
+  /* Звук экрана на ходу: выключение и включение без нового выбора источника.
+     Трансляция заранее создаёт аудиотрансивер с треком null, поэтому трек
+     подставляется через replaceTrack без пересогласования. */
   async setSystemAudio(enabled) {
     const want = !!enabled;
-    if (!this.active || this.closing) return { ok: true };
+    if (this.closing) return { ok: true };
+    if (!this.active) return { ok: true };
     if (!want) {
-      const old = this.screenAudioTrack;
-      this.screenAudioTrack = null;
       for (const entry of this.peers.values()) {
         if (entry.closed || !entry.screenAudioSender) continue;
         try { await entry.screenAudioSender.replaceTrack(null); } catch { /* уже */ }
       }
-      if (old) { try { old.stop(); } catch { /* уже */ } }
+      await this.stopScreenAudio();
+      if (this.screenAudioInfo) {
+        this.screenAudioInfo.enabled = false;
+        this.screenAudioInfo.active = false;
+        this.screenAudioInfo.levelDb = -120;
+        this.screenAudioInfo.error = '';
+        this.screenAudioInfo.source = 'выключен';
+      }
       if (this.captureInfo) this.captureInfo.hasScreenAudio = false;
       this.emit('state');
       return { ok: true };
     }
-    if (this.screenAudioTrack) return { ok: true };
-    return await this.switchSource({ systemAudio: true });
+    if (this.screenAudioTrack) {
+      if (this.screenAudioInfo) this.screenAudioInfo.enabled = true;
+      return { ok: true };
+    }
+    const settings = { ...(this.getSettings() || {}), systemAudio: true };
+    await this.startScreenAudio(settings);
+    if (!this.screenAudioTrack) {
+      const error = (this.screenAudioInfo && this.screenAudioInfo.error) || 'Звук системы недоступен.';
+      this.emit('state');
+      return { ok: false, error };
+    }
+    for (const entry of this.peers.values()) {
+      if (entry.closed || !entry.screenAudioSender) continue;
+      try {
+        await entry.screenAudioSender.replaceTrack(this.screenAudioTrack);
+        tuneAudioSender(entry.screenAudioSender, SCREEN_AUDIO_MAX_BITRATE);
+      } catch { /* попробуем дальше */ }
+    }
+    if (this.captureInfo) this.captureInfo.hasScreenAudio = true;
+    if (this.screenAudioInfo) this.screenAudioInfo.enabled = true;
+    this.emit('state');
+    return { ok: true };
   }
 
   /* Обработка микрофона на ходу: шумоподавление, эхоподавление, АРУ.
@@ -797,6 +895,7 @@ export class HostSession {
 
   getDiagnostics() {
     const peers = [...this.peers.values()];
+    const audio = this.screenAudioInfo || null;
     const primary = peers.find((p) => p.state === 'connected' && p.lastStats) ||
       peers.find((p) => p.lastStats) || peers[0] || null;
     const s = primary ? primary.lastStats : null;
@@ -837,6 +936,13 @@ export class HostSession {
       iceSent: primary ? formatCandidateCounts(primary.sentIce) : '',
       iceRecv: primary ? formatCandidateCounts(primary.recvIce) : '',
       iceErrors: primary ? primary.iceErrors : 0,
+      screenAudioActive: !!(audio && audio.active),
+      screenAudioSource: audio ? audio.source : '',
+      screenAudioFormat: audio ? audio.format : SYSTEM_AUDIO_FORMAT,
+      screenAudioLevelDb: audio && Number.isFinite(audio.levelDb) ? audio.levelDb : -120,
+      screenAudioError: audio ? audio.error : '',
+      screenAudioReconnects: audio ? (Number(audio.reconnects) || 0) : 0,
+      screenAudioUnderruns: audio ? (Number(audio.underruns) || 0) : 0,
       lastError: this.lastError || (primary && primary.lastError) || '',
       viewers,
     };
@@ -1938,6 +2044,17 @@ export class HostSession {
       }
       if (minOut != null) this.availableOutgoingBps = minOut;
       if (changed) this.rebalanceBudget();
+      // Переактивации и ошибки WASAPI-захвата (смена устройства вывода).
+      if (this.screenAudioInfo && this.screenAudioInfo.active) {
+        try {
+          const st = await systemAudioStatus();
+          if (st) {
+            this.screenAudioInfo.reconnects = Number(st.reconnects) || 0;
+            if (st.error) this.screenAudioInfo.error = st.error;
+            else if (this.screenAudioInfo.active && this.screenAudioInfo.reconnects === 0) this.screenAudioInfo.error = '';
+          }
+        } catch { /* необязательно */ }
+      }
       if (changed && this.active) this.emit('diag', this.getDiagnostics());
     } catch { /* статистика необязательна */ } finally {
       this.statsBusy = false;
@@ -2033,9 +2150,14 @@ export class HostSession {
     }
     stopStream(this.micStream);
     stopStream(this.captureStream);
+    const cap = this.audioCapture;
+    this.audioCapture = null;
+    if (cap) { try { const p = cap.stop(); if (p && p.catch) p.catch(() => {}); } catch { /* уже */ } }
+    if (this.screenAudioTrack) { try { this.screenAudioTrack.stop(); } catch { /* уже */ } }
     this.captureStream = null;
     this.videoTrack = null;
     this.screenAudioTrack = null;
+    this.screenAudioInfo = null;
     this.micStream = null;
     this.micTrack = null;
     this.captureInfo = null;
