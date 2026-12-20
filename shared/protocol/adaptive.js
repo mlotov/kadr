@@ -20,7 +20,7 @@
    Неизвестные показатели не считаются хорошими: соответствующая
    проверка пропускается. Состояния адаптации отдаются в диагностику. */
 
-import { RESOLUTIONS, FPS_OPTIONS, bitrateFor, normalizeProfile, resolutionLabel } from '../constants/index.js';
+import { RESOLUTIONS, FPS_OPTIONS, ALL_FPS_OPTIONS, bitrateFor, normalizeProfile, resolutionLabel } from '../constants/index.js';
 
 export const ADAPTIVE_DEFAULTS = Object.freeze({
   downLossPct: 5,
@@ -51,9 +51,11 @@ export const ADAPTIVE_STATES = Object.freeze({
   MANUAL: 'MANUAL',
 });
 
-/* Лестницы от лучшего к худшему. */
+/* Лестницы от лучшего к худшему. Экспериментальные 90/120 входят в лестницу,
+   но потолок по умолчанию (deviceMaxFps=60) их не выбирает: частота выше 60
+   запрашивается только при явном подтверждённом потолке устройства/источника. */
 export const RESOLUTION_LADDER = Object.freeze(RESOLUTIONS.slice().reverse().map((r) => r.height));
-export const FPS_LADDER = Object.freeze(FPS_OPTIONS.slice().sort((a, b) => b - a));
+export const FPS_LADDER = Object.freeze(ALL_FPS_OPTIONS.slice().sort((a, b) => b - a));
 
 function nextLower(list, value) {
   const i = list.indexOf(value);
@@ -76,9 +78,9 @@ export class AdaptiveQualityController {
     this.onRequest = onRequest || (() => {});
     this.now = now;
 
-    const startFps = FPS_OPTIONS.includes(Number(initialFps)) ? Number(initialFps) : null;
-    const deviceFps = FPS_OPTIONS.includes(Number(deviceMaxFps)) ? Number(deviceMaxFps) : null;
-    const legacyFps = FPS_OPTIONS.includes(Number(fps)) ? Number(fps) : 30;
+    const startFps = ALL_FPS_OPTIONS.includes(Number(initialFps)) ? Number(initialFps) : null;
+    const deviceFps = ALL_FPS_OPTIONS.includes(Number(deviceMaxFps)) ? Number(deviceMaxFps) : null;
+    const legacyFps = ALL_FPS_OPTIONS.includes(Number(fps)) ? Number(fps) : 30;
 
     // Потолок устройства. Если явно задан initialFps, то fps — это
     // возможность устройства, а не стартовая частота.
@@ -168,7 +170,7 @@ export class AdaptiveQualityController {
   /* Потолок устройства по FPS: стартовая частота при этом не меняется. */
   setDeviceMaxFps(fps) {
     const f = Number(fps);
-    if (!FPS_OPTIONS.includes(f)) return;
+    if (!ALL_FPS_OPTIONS.includes(f)) return;
     this.deviceMaxFps = f;
     this._applyCeilings('device');
   }
@@ -178,7 +180,7 @@ export class AdaptiveQualityController {
     const h = Number(maxHeight);
     const f = Number(maxFps);
     if (Number.isFinite(h) && h > 0) this.sourceMaxHeight = h;
-    if (FPS_OPTIONS.includes(f)) this.sourceMaxFps = f;
+    if (ALL_FPS_OPTIONS.includes(f)) this.sourceMaxFps = f;
     this._applyCeilings('source');
   }
 
@@ -201,7 +203,7 @@ export class AdaptiveQualityController {
   requestManual(height, fps) {
     const h = Number(height);
     if (!RESOLUTIONS.some((r) => r.height === h)) return false;
-    const f = FPS_OPTIONS.includes(Number(fps)) ? Number(fps) : this.fps;
+    const f = ALL_FPS_OPTIONS.includes(Number(fps)) ? Number(fps) : this.fps;
     this.manual = true;
     this.state = ADAPTIVE_STATES.MANUAL;
     if (h !== this.height || f !== this.fps) {
@@ -224,7 +226,7 @@ export class AdaptiveQualityController {
   confirmApplied(height, fps) {
     const h = Number(height);
     if (!RESOLUTIONS.some((r) => r.height === h)) return;
-    const f = FPS_OPTIONS.includes(Number(fps)) ? Number(fps) : this.fps;
+    const f = ALL_FPS_OPTIONS.includes(Number(fps)) ? Number(fps) : this.fps;
     if (h !== this.height || f !== this.fps) {
       this.lastSwitchAt = this.now();
       this.height = h;

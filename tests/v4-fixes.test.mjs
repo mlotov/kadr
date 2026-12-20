@@ -202,6 +202,12 @@ test('адаптация: стартовые 30 к/с не запрещают 60
   const good = { lossPct: 0.2, rttMs: 40, jitterMs: 5, fps: 30 };
   t = 100000;
   for (let i = 0; i < 8; i++) ctl.noteSample(good);
+  // Первая ступень по лестнице FPS: 30 → 50.
+  assert.equal(ctl.current.fps, 50);
+  // Следующая ступень (50 → 60) — после подтверждения фактических 50 к/с.
+  t += 16000;
+  const good50 = { ...good, fps: 50 };
+  for (let i = 0; i < 8; i++) ctl.noteSample(good50);
   assert.equal(ctl.current.fps, 60);
   assert.equal(ctl.diagnostics().initialFps, 30);
   assert.equal(ctl.diagnostics().deviceMaxFps, 60);
@@ -227,8 +233,8 @@ test('адаптация: низкий FPS без подтверждения с�
   const s = { lossPct: 0.1, rttMs: 30, jitterMs: 2, fps: 5 };
   t = 8000;
   ctl.noteSample(s); ctl.noteSample(s); ctl.noteSample(s);
-  // Первый шаг вниз по лестнице FPS: 30 → 24.
-  assert.equal(ctl.current.fps, 24);
+  // Первый шаг вниз по лестнице FPS: 30 → 25.
+  assert.equal(ctl.current.fps, 25);
   assert.equal(ctl.state, ADAPTIVE_STATES.ENCODER_LIMITED);
 });
 
@@ -239,5 +245,6 @@ test('адаптация: перегрузка сети даёт состоян�
   const s = { lossPct: 12, rttMs: 600, jitterMs: 150, fps: 28 };
   ctl.noteSample(s); ctl.noteSample(s); ctl.noteSample(s);
   assert.equal(ctl.state, ADAPTIVE_STATES.NETWORK_LIMITED);
-  assert.equal(ctl.current.height, 720);
+  // Первая ступень вниз по лестнице разрешений: 1080 → 900.
+  assert.equal(ctl.current.height, 900);
 });

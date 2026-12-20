@@ -2,8 +2,9 @@
    и разбор сохранённого. Чистые функции — без localStorage, чтобы их
    можно было тестировать вне браузера. */
 
-import { RESOLUTIONS, FPS_OPTIONS, QUALITY_MODES, CONTENT_HINTS } from '../constants/index.js';
+import { RESOLUTIONS, ALL_FPS_OPTIONS, QUALITY_MODES, CONTENT_HINTS } from '../constants/index.js';
 import { isPresetId } from '../video/presets.js';
+import { normalizeCodecChoice } from '../video/codec-manager.js';
 
 export const SETTINGS_KEY = 'ss-desktop-settings-v3';
 
@@ -18,6 +19,7 @@ export function defaultSettings(buildConfig = {}) {
     qualityMode: 'auto',          // 'fixed' | 'auto'
     allowViewerQuality: true,
     contentHint: 'detail',        // 'detail' | 'motion'
+    videoCodec: 'auto',           // 'auto' | 'h264' | 'vp8' | 'vp9' | 'av1' | 'hevc'
     maxBitrate: 0,                // 0 = по профилю
     maxViewers: 2,
     micEnabled: true,
@@ -43,10 +45,11 @@ export function normalizeStoredSettings(raw, base) {
   if (typeof raw.roomName === 'string') out.roomName = raw.roomName.replace(/[\u0000-\u001f\u007f]/g, ' ').slice(0, 48);
   if (isPresetId(raw.preset)) out.preset = raw.preset;
   if (RESOLUTIONS.some((q) => q.height === raw.qualityHeight)) out.qualityHeight = raw.qualityHeight;
-  if (FPS_OPTIONS.includes(raw.fpsCap)) out.fpsCap = raw.fpsCap;
+  if (ALL_FPS_OPTIONS.includes(raw.fpsCap)) out.fpsCap = raw.fpsCap;
   if (QUALITY_MODES.includes(raw.qualityMode)) out.qualityMode = raw.qualityMode;
   if (typeof raw.allowViewerQuality === 'boolean') out.allowViewerQuality = raw.allowViewerQuality;
   if (CONTENT_HINTS.includes(raw.contentHint)) out.contentHint = raw.contentHint;
+  out.videoCodec = normalizeCodecChoice(raw.videoCodec);
   // Ручной лимит допускает до 100 Мбит/с (LAN, локальные сети).
   if (Number.isFinite(raw.maxBitrate)) out.maxBitrate = Math.max(0, Math.min(100_000_000, Math.round(raw.maxBitrate)));
   if (Number.isFinite(raw.maxViewers)) out.maxViewers = Math.max(1, Math.min(4, Math.floor(raw.maxViewers)));
@@ -75,6 +78,7 @@ export function serializeSettings(settings) {
     qualityMode: settings.qualityMode === 'fixed' ? 'fixed' : 'auto',
     allowViewerQuality: settings.allowViewerQuality !== false,
     contentHint: CONTENT_HINTS.includes(settings.contentHint) ? settings.contentHint : 'detail',
+    videoCodec: normalizeCodecChoice(settings.videoCodec),
     maxBitrate: Number(settings.maxBitrate) || 0,
     maxViewers: settings.maxViewers,
     micEnabled: !!settings.micEnabled,

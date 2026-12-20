@@ -245,20 +245,30 @@ test('адаптивное качество: гистерезис, ручной 
   phone.setDeviceMaxHeight(360);
   assert.equal(phone.current.height, 360);
   assert.equal(qualityForMaxHeight(720).label, '720p');
-  assert.equal(QUALITIES.length, 6);
+  assert.equal(QUALITIES.length, 8);
 });
 
 test('качество: разрешение и FPS независимы, 4K в списке', () => {
-  assert.deepEqual(RESOLUTIONS.map((r) => r.height), [360, 480, 720, 1080, 1440, 2160]);
-  assert.deepEqual([...FPS_OPTIONS], [15, 24, 30, 60]);
+  assert.deepEqual(RESOLUTIONS.map((r) => r.height), [360, 480, 540, 720, 900, 1080, 1440, 2160]);
+  assert.deepEqual([...FPS_OPTIONS], [15, 24, 25, 30, 50, 60]);
   // 720p 60 к/с допустим и имеет более высокий битрейт, чем 720p 30 к/с.
   assert.ok(bitrateFor(720, 60) > bitrateFor(720, 30));
   assert.equal(bitrateFor(720, 30), 3000000);
+  // 540p и 900p — новые ступени между классическими разрешениями.
+  assert.ok(bitrateFor(540, 30) > bitrateFor(480, 30));
+  assert.ok(bitrateFor(900, 30) > bitrateFor(720, 30) && bitrateFor(900, 30) < bitrateFor(1080, 30));
+  // 25 и 50 к/с — новые стандартные частоты.
+  assert.ok(bitrateFor(1080, 50) > bitrateFor(1080, 30));
+  assert.ok(bitrateFor(1080, 25) < bitrateFor(1080, 30));
   const p = normalizeProfile({ height: 720, fps: 60 });
   assert.equal(p.fps, 60);
   assert.equal(p.bitrate, bitrateFor(720, 60));
+  assert.equal(normalizeProfile({ height: 900, fps: 30 }).height, 900);
+  assert.equal(normalizeProfile({ height: 540, fps: 25 }).height, 540);
+  // Экспериментальные 90/120 проходят только через полный список.
+  assert.equal(normalizeProfile({ height: 1080, fps: 120 }).fps, 120);
   assert.equal(normalizeProfile({ height: 720, fps: 47 }), null);
-  assert.equal(normalizeProfile({ height: 900, fps: 30 }), null);
+  assert.equal(normalizeProfile({ height: 600, fps: 30 }), null);
   // Битрейт ограничивается сверху.
   // Ручной потолок допускает до 100 Мбит/с.
   assert.equal(normalizeProfile({ height: 360, fps: 15, bitrate: 999_000_000 }).bitrate, 100_000_000);
@@ -275,9 +285,14 @@ test('адаптация: 60 FPS проверяется по выбранной 
   t = ADAPTIVE_DEFAULTS.minDownIntervalMs;
   ctl.noteSample(s); ctl.noteSample(s); ctl.noteSample(s);
   // Сначала снижается частота кадров, разрешение остаётся.
+  // Лестница FPS: 60 → 50 → 30 → 25 → 24 → 15.
+  assert.equal(ctl.current.height, 1080);
+  assert.equal(ctl.current.fps, 50);
+  assert.deepEqual(req.at(-1), [1080, 50, 'auto-down']);
+  t += ADAPTIVE_DEFAULTS.minDownIntervalMs;
+  ctl.noteSample(s); ctl.noteSample(s); ctl.noteSample(s);
   assert.equal(ctl.current.height, 1080);
   assert.equal(ctl.current.fps, 30);
-  assert.deepEqual(req.at(-1), [1080, 30, 'auto-down']);
 });
 
 test('адаптация: неизвестные показатели не считаются хорошими', () => {
@@ -301,8 +316,12 @@ test('адаптация: перегрузка процессора снижае
   t = ADAPTIVE_DEFAULTS.minDownIntervalMs;
   ctl.noteSample(s); ctl.noteSample(s); ctl.noteSample(s);
   assert.equal(ctl.current.height, 1080);
-  assert.equal(ctl.current.fps, 30);
+  assert.equal(ctl.current.fps, 50);
   assert.equal(req.at(-1)[2], 'auto-down');
+  t += ADAPTIVE_DEFAULTS.minDownIntervalMs;
+  ctl.noteSample(s); ctl.noteSample(s); ctl.noteSample(s);
+  assert.equal(ctl.current.height, 1080);
+  assert.equal(ctl.current.fps, 30);
 });
 
 test('адаптация: фиксированный режим блокирует автоматику', () => {
@@ -315,5 +334,6 @@ test('адаптация: фиксированный режим блокируе
   assert.equal(ctl.current.height, 1080);
   ctl.setLocked(false);
   for (let i = 0; i < 3; i++) ctl.noteSample(bad);
-  assert.equal(ctl.current.height, 720);
+  // Первая ступень вниз по лестнице разрешений: 1080 → 900.
+  assert.equal(ctl.current.height, 900);
 });

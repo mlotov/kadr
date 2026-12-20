@@ -126,6 +126,10 @@
             </select>
           </label>
           <label class="field">
+            <span>Видеокодек</span>
+            <select id="videoCodec"></select>
+          </label>
+          <label class="field">
             <span>Максимальный битрейт, Мбит/с (0 — по профилю, до 100)</span>
             <input id="maxBitrate" type="number" min="0" max="100" step="0.1" value="0" autocomplete="off">
           </label>
@@ -309,11 +313,13 @@
           <dt>Разрешение</dt><dd id="diagResolution">—</dd>
           <dt>FPS</dt><dd id="diagFps">—</dd>
           <dt>Битрейт</dt><dd id="diagBitrate">—</dd>
-          <dt>RTT</dt><dd id="diagRtt">—</dd>
+          <dt>RTT (туда и обратно)</dt><dd id="diagRtt">—</dd>
           <dt>Джиттер</dt><dd id="diagJitter">—</dd>
           <dt>Потери</dt><dd id="diagLoss">—</dd>
           <dt>Тип соединения</dt><dd id="diagPath">—</dd>
-          <dt>Кодек</dt><dd id="diagCodec">—</dd>
+          <dt>Кодек (фактический)</dt><dd id="diagCodec">—</dd>
+          <dt>Кодек (выбранный)</dt><dd id="diagCodecRequested">—</dd>
+          <dt>Кодирование кадра</dt><dd id="diagEncode">—</dd>
           <dt>Звук экрана</dt><dd id="diagScreenAudio">—</dd>
           <dt>Причина снижения качества</dt><dd id="diagLimit">—</dd>
           <dt>Исходящая нагрузка</dt><dd id="diagBudget">—</dd>

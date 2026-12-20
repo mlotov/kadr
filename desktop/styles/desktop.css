@@ -278,6 +278,10 @@ input[type="checkbox"] { width: 16px; height: 16px; flex: none; margin: 0; accen
 .viewer-name { overflow: hidden; font-size: 12px; font-weight: 650; text-overflow: ellipsis; white-space: nowrap; }
 .viewer-sub { overflow: hidden; color: var(--muted); font-size: 10.5px; text-overflow: ellipsis; white-space: nowrap; }
 .viewer-kick { flex: none; }
+.viewer-voice { display: flex; align-items: center; gap: 7px; flex: none; }
+.viewer-voice input[type="range"] { width: 78px; margin: 0; accent-color: var(--accent); }
+.viewer-voice-val { min-width: 32px; color: var(--muted); font-size: 10.5px; text-align: right; }
+.viewer-voice-mute[data-muted="1"] { border-color: var(--warn); color: var(--warn); }
 
 /* Diagnostics */
 .diag-grid { display: grid; grid-template-columns: minmax(115px, 40%) minmax(0, 1fr); gap: 7px 14px; margin: 6px 0 0; font-size: 11.5px; }

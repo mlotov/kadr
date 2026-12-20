@@ -8,9 +8,23 @@
    (getCapabilities), а не только по User-Agent. */
 
 import { orderedVideoCodecs, applyVideoCodecPreferences } from '../shared/webrtc/codecs.js';
+import { codecOrderFor } from '../shared/video/codec-manager.js';
 import { setSenderParams } from '../shared/webrtc/sender-params.js';
 
 export { orderedVideoCodecs };
+
+/* Применить выбранный пользователем видеокодек (Codec Manager).
+   preference: 'auto' | 'h264' | 'vp8' | 'vp9' | 'av1' | 'hevc'.
+   Если запрошенного кодека нет в возможностях браузера, остаётся
+   совместимый порядок (H.264 первым) — без ложного обещания. */
+export function preferVideoCodec(pc, preference = 'auto') {
+  try {
+    if (typeof RTCRtpSender === 'undefined' || !RTCRtpSender.getCapabilities) return false;
+    const order = codecOrderFor(preference, RTCRtpSender.getCapabilities.bind(RTCRtpSender));
+    if (!order.length) return false;
+    return applyVideoCodecPreferences(pc, order);
+  } catch { return false; }
+}
 
 export function pcState(pc) {
   if (!pc) return 'closed';

@@ -342,7 +342,13 @@ test('адаптация: после потолка разрешения рас�
   const good = { lossPct: 0.2, rttMs: 40, jitterMs: 5, fps: 30 };
   t = 100000;
   for (let i = 0; i < 8; i++) ctl.noteSample(good);
-  // Разрешение уже на потолке источника — поднимаем FPS.
+  // Разрешение уже на потолке источника — поднимаем FPS по ступеням: 30 → 50 → 60.
+  assert.equal(ctl.current.height, 1080);
+  assert.equal(ctl.current.fps, 50);
+  // Чтобы подняться на следующую ступень, фактический FPS должен подтвердить 50 к/с.
+  const good50 = { ...good, fps: 50 };
+  t += 16000;
+  for (let i = 0; i < 8; i++) ctl.noteSample(good50);
   assert.equal(ctl.current.height, 1080);
   assert.equal(ctl.current.fps, 60);
 });

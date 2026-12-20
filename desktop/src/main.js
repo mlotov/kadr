@@ -2,7 +2,9 @@
    WatchSession (режим «Смотреть»), настройки и команды Rust. */
 
 import { BUILD_CONFIG } from './config.js';
-import { RESOLUTIONS, FPS_OPTIONS, bitrateFor } from '../shared/constants/index.js';
+import { RESOLUTIONS, FPS_OPTIONS, ALL_FPS_OPTIONS, EXPERIMENTAL_FPS_OPTIONS, bitrateFor } from '../shared/constants/index.js';
+import { CODEC_CHOICES, normalizeCodecChoice, codecChoiceLabel } from '../shared/video/codec-manager.js';
+import { measureRefreshHz, fpsAvailable } from '../shared/video/fps-capability.js';
 import { bpsToMbps, mbpsToBps } from '../shared/units/bitrate.js';
 import { meterPosition } from '../shared/audio/levels.js';
 import { PRESETS, presetSettings, matchPreset, isPresetId } from '../shared/video/presets.js';
@@ -61,6 +63,7 @@ const el = {
   quality: $('quality'),
   fpsCap: $('fpsCap'),
   contentHint: $('contentHint'),
+  videoCodec: $('videoCodec'),
   maxBitrate: $('maxBitrate'),
   allowViewerQuality: $('allowViewerQuality'),
   maxViewers: $('maxViewers'),
@@ -116,6 +119,8 @@ const el = {
   diagLoss: $('diagLoss'),
   diagPath: $('diagPath'),
   diagCodec: $('diagCodec'),
+  diagCodecRequested: $('diagCodecRequested'),
+  diagEncode: $('diagEncode'),
   diagScreenAudio: $('diagScreenAudio'),
   diagLimit: $('diagLimit'),
   diagBudget: $('diagBudget'),
@@ -178,7 +183,7 @@ const el = {
 
 const DIAG_IDS = [
   'diagRoomState', 'diagWebrtc', 'diagResolution', 'diagFps', 'diagBitrate',
-  'diagRtt', 'diagJitter', 'diagLoss', 'diagPath', 'diagCodec', 'diagScreenAudio', 'diagLimit', 'diagBudget', 'diagIce', 'diagStage', 'diagError',
+  'diagRtt', 'diagJitter', 'diagLoss', 'diagPath', 'diagCodec', 'diagCodecRequested', 'diagEncode', 'diagScreenAudio', 'diagLimit', 'diagBudget', 'diagIce', 'diagStage', 'diagError',
 ];
 
 // Состояние нативного захвата системного звука (проверяется при старте).
@@ -225,17 +230,65 @@ function fillSelect(select, options) {
 
 function initSelects() {
   fillSelect(el.preset, PRESETS.map((p) => [p.id, p.label]));
+  // Разрешение задаётся высотой; ширина сохраняет пропорции источника
+  // (в том числе ультраширокие 21:9 и вертикальные мониторы), поэтому
+  // в подписи — типичная ширина 16:9, а не жёсткое требование.
   fillSelect(el.quality, RESOLUTIONS.slice().reverse().map((r) => [
     r.height,
-    `${r.label} — ${Math.round((r.height * 16) / 9)}×${r.height}`,
+    `${r.label} — до ${Math.round((r.height * 16) / 9)}×${r.height}`,
   ]));
   fillSelect(el.fpsCap, FPS_OPTIONS.slice().reverse().map((f) => [f, `${f} к/с`]));
+  if (el.videoCodec) fillSelect(el.videoCodec, CODEC_CHOICES.map((c) => [c.id, c.label]));
+  addExperimentalFpsOptions();
   const maxViewersOptions = [];
   for (let i = 1; i <= 4; i++) {
     const word = i === 1 ? 'зритель' : (i < 5 ? 'зрителя' : 'зрителей');
     maxViewersOptions.push([i, `${i} ${word}`]);
   }
   fillSelect(el.maxViewers, maxViewersOptions);
+}
+
+/* Экспериментальные 90/120 к/с добавляются в список только если экран
+   действительно сообщает подходящую частоту обновления. Если измерить
+   её не удалось — не обещаем режим. */
+let fpsRefreshHz = null;
+async function addExperimentalFpsOptions() {
+  try {
+    fpsRefreshHz = await measureRefreshHz(
+      (cb) => requestAnimationFrame(cb),
+      () => performance.now(),
+    );
+  } catch { fpsRefreshHz = null; }
+  const hz = Number(fpsRefreshHz);
+  const stored = Number(settings.fpsCap);
+  const storedExperimental = EXPERIMENTAL_FPS_OPTIONS.includes(stored);
+  if (!el.fpsCap || !Number.isFinite(hz) || hz < 90) {
+    // Экран не подтвердил 90+ Гц (или частоту не удалось измерить):
+    // сохранённые экспериментальные 90/120 честно откатываем на 60.
+    if (storedExperimental) {
+      settings.fpsCap = 60;
+      persist();
+      if (el.fpsCap) el.fpsCap.value = '60';
+      showToast('Экспериментальная частота кадров недоступна на этом экране. Выбрано 60 к/с.', 'info', 4500);
+    }
+    return;
+  }
+  for (const f of EXPERIMENTAL_FPS_OPTIONS) {
+    if (!fpsAvailable(f, { refreshHz: hz, sourceFps: hz })) continue;
+    if ([...el.fpsCap.options].some((o) => Number(o.value) === f)) continue;
+    const opt = document.createElement('option');
+    opt.value = String(f);
+    opt.textContent = `${f} к/с (эксперимент)`;
+    opt.dataset.experimental = '1';
+    el.fpsCap.insertBefore(opt, el.fpsCap.firstChild);
+  }
+  if (storedExperimental && !fpsAvailable(stored, { refreshHz: hz, sourceFps: hz })) {
+    // Сохранённые 120 при экране 90 Гц: 90 доступно, 120 — нет.
+    settings.fpsCap = 60;
+    persist();
+    showToast(`Экран ${hz} Гц не подтверждает ${stored} к/с. Выбрано 60 к/с.`, 'info', 4500);
+  }
+  if (ALL_FPS_OPTIONS.includes(Number(settings.fpsCap))) el.fpsCap.value = String(settings.fpsCap);
 }
 
 function applySettingsToControls() {
@@ -245,6 +298,7 @@ function applySettingsToControls() {
   el.quality.value = String(settings.qualityHeight);
   el.fpsCap.value = String(settings.fpsCap);
   el.contentHint.value = ['detail', 'balanced', 'motion'].includes(settings.contentHint) ? settings.contentHint : 'detail';
+  if (el.videoCodec) el.videoCodec.value = normalizeCodecChoice(settings.videoCodec);
   // Внутри настройки хранятся в бит/с, в поле показываем Мбит/с.
   el.maxBitrate.value = String(bpsToMbps(settings.maxBitrate));
   el.allowViewerQuality.checked = settings.allowViewerQuality !== false;
@@ -498,6 +552,8 @@ function formatDiag(d) {
       ? (s.path === 'TURN' ? 'TURN (ретранслятор)' : `P2P (${s.localType || '?'} → ${s.remoteType || '?'})`)
       : '—',
     diagCodec: s.codec || '—',
+    diagCodecRequested: s.codecRequested || 'Авто',
+    diagEncode: s.encodeMs != null ? `${Number(s.encodeMs).toFixed(1)} мс` : 'Нет данных',
     diagScreenAudio: (() => {
       if (!s.screenAudioSource && !s.screenAudioActive) return '—';
       if (s.screenAudioSource === 'выключен') return 'выключен';
@@ -636,6 +692,35 @@ function renderViewers(list, maxViewers) {
     sub.textContent = parts.join(' · ');
     info.appendChild(sub);
     item.appendChild(info);
+
+    // Голос конкретного зрителя: громкость и mute только на этом ПК.
+    if (v.mic) {
+      const voice = document.createElement('div');
+      voice.className = 'viewer-voice';
+      const mute = document.createElement('button');
+      mute.type = 'button';
+      mute.className = 'btn ghost small viewer-voice-mute';
+      mute.dataset.voiceMute = v.id;
+      mute.dataset.muted = v.voiceMuted ? '1' : '0';
+      mute.textContent = v.voiceMuted ? 'Выкл' : 'Звук';
+      mute.title = v.voiceMuted ? 'Включить голос зрителя' : 'Заглушить голос зрителя';
+      voice.appendChild(mute);
+      const vol = document.createElement('input');
+      vol.type = 'range';
+      vol.min = '0';
+      vol.max = '100';
+      vol.step = '1';
+      vol.value = String(Math.round((v.voiceVolume == null ? 1 : v.voiceVolume) * 100));
+      vol.dataset.voiceVolume = v.id;
+      vol.setAttribute('aria-label', `Громкость голоса: ${v.name || 'Зритель'}`);
+      vol.title = 'Громкость голоса зрителя';
+      voice.appendChild(vol);
+      const val = document.createElement('span');
+      val.className = 'viewer-voice-val';
+      val.textContent = `${vol.value}%`;
+      voice.appendChild(val);
+      item.appendChild(voice);
+    }
 
     const kick = document.createElement('button');
     kick.type = 'button';
@@ -1519,7 +1604,12 @@ function bind() {
   });
   el.fpsCap.addEventListener('change', async () => {
     const f = Number(el.fpsCap.value);
-    if (!FPS_OPTIONS.includes(f)) return;
+    if (!ALL_FPS_OPTIONS.includes(f)) return;
+    if (EXPERIMENTAL_FPS_OPTIONS.includes(f) && !fpsAvailable(f, { refreshHz: fpsRefreshHz, sourceFps: fpsRefreshHz })) {
+      showToast('Ваш экран или захват не подтверждает эту частоту кадров. Оставлено прежнее значение.', 'info', 4000);
+      el.fpsCap.value = String(settings.fpsCap);
+      return;
+    }
     settings.fpsCap = f;
     markCustomPreset();
     persist();
@@ -1539,6 +1629,22 @@ function bind() {
     persist();
     if (host.active) host.setContentHint(settings.contentHint);
   });
+  if (el.videoCodec) {
+    el.videoCodec.addEventListener('change', () => {
+      settings.videoCodec = normalizeCodecChoice(el.videoCodec.value);
+      markCustomPreset();
+      persist();
+      if (host.active) {
+        const res = host.setVideoCodec(settings.videoCodec);
+        showToast(
+          res && res.ok === false
+            ? res.note
+            : `Кодек «${codecChoiceLabel(settings.videoCodec)}» применяется к новым подключениям.`,
+          'info', 3500,
+        );
+      }
+    });
+  }
   el.maxBitrate.addEventListener('change', () => {
     const v = Math.max(0, Math.min(100, Number(el.maxBitrate.value) || 0));
     settings.maxBitrate = mbpsToBps(v);
@@ -1690,12 +1796,30 @@ function bind() {
     showToast(locked ? 'Комната закрыта для новых зрителей.' : 'Комната снова открыта для новых зрителей.', 'info');
   });
 
-  // Список зрителей: делегирование для кнопок «Отключить».
+  // Список зрителей: делегирование для кнопок «Отключить» и голоса зрителя.
   el.viewerList.addEventListener('click', (e) => {
-    const target = e.target && e.target.closest ? e.target.closest('button[data-kick]') : null;
+    const target = e.target && e.target.closest ? e.target.closest('button[data-kick], button[data-voice-mute]') : null;
     if (!target) return;
+    if (target.dataset.voiceMute) {
+      const id = target.dataset.voiceMute;
+      const nextMuted = target.dataset.muted !== '1';
+      if (id) host.setViewerVoiceMuted(id, nextMuted);
+      return;
+    }
     const id = target.dataset.kick;
     if (id) host.kickViewer(id);
+  });
+  el.viewerList.addEventListener('input', (e) => {
+    const target = e.target;
+    if (!target || !target.dataset || !target.dataset.voiceVolume) return;
+    const label = target.parentElement && target.parentElement.querySelector('.viewer-voice-val');
+    if (label) label.textContent = `${target.value}%`;
+  });
+  el.viewerList.addEventListener('change', (e) => {
+    const target = e.target;
+    if (!target || !target.dataset || !target.dataset.voiceVolume) return;
+    const id = target.dataset.voiceVolume;
+    if (id) host.setViewerVoiceVolume(id, Number(target.value) / 100);
   });
 
   // Режим «Смотреть».

@@ -102,3 +102,31 @@ export function nextSample(report, prev = null) {
     reset: !same,
   };
 }
+
+/* Сквозная задержка не равна RTT: RTT — время пакета туда и обратно.
+   Здесь только достоверно измеримые составляющие; неизвестное — null.
+   e2eMs намеренно не вычисляется из RTT: без синхронизированных часов
+   захвата и отображения корректная оценка невозможна. */
+export function latencyBreakdown({ rtt, jitter, encodeMs, decodeMs, jitterBufferMs } = {}) {
+  const num = (v) => {
+    if (v == null || v === '') return null;
+    const n = Number(v);
+    return Number.isFinite(n) && n >= 0 ? n : null;
+  };
+  const out = {
+    rttMs: num(rtt),
+    jitterMs: num(jitter),
+    encodeMs: num(encodeMs),
+    decodeMs: num(decodeMs),
+    jitterBufferMs: num(jitterBufferMs),
+    e2eMs: null,
+  };
+  return out;
+}
+
+/* «Нет данных» вместо выдуманного нуля. */
+export function formatMs(v) {
+  const n = Number(v);
+  if (v == null || v === '' || !Number.isFinite(n) || n < 0) return 'Нет данных';
+  return `${Math.round(n)} мс`;
+}

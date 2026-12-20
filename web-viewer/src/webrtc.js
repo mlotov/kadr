@@ -9,8 +9,9 @@ import { PROTOCOL_VERSION, DEFAULT_STUN, RESOLUTIONS, FPS_OPTIONS, bitrateFor, n
 import {
   addRemoteIceCandidate, addCandidateToCounts, formatCandidateCounts,
 } from '../shared/webrtc/ice.js';
-import { orderedVideoCodecs, applyVideoCodecPreferences } from '../shared/webrtc/codecs.js';
-import { lossDelta, streamKey } from '../shared/webrtc/stats.js';
+import { applyVideoCodecPreferences } from '../shared/webrtc/codecs.js';
+import { codecOrderForOffer } from '../shared/video/codec-manager.js';
+import { lossDelta, streamKey, perFrameMs, jitterBufferMs, latencyBreakdown } from '../shared/webrtc/stats.js';
 import { parseInboundAudioStats } from '../shared/webrtc/audio-stats.js';
 import { findAudioRecvMid, findViewerMicMid, viewerMicDirection } from '../shared/webrtc/audio-routing.js';
 export { findAudioRecvMid, findViewerMicMid };
@@ -28,10 +29,11 @@ export function pcState(pc) {
 }
 
 /* Выбор видеокодека на стороне зрителя (перед createAnswer).
-   Тот же порядок, что и у отправителя: H.264 Baseline → прочие H.264 →
-   VP8 → VP9 → AV1. Приоритет — по фактическим возможностям браузера
-   (getCapabilities), а не только по User-Agent. */
-export function preferViewerVideoCodecs(pc) {
+   Порядок берётся из offer ведущего (Codec Manager ведущего), чтобы
+   выбранный им кодек действительно согласовался. Если offer не содержит
+   списка кодеков — используется общий совместимый порядок:
+   H.264 Baseline → прочие H.264 → VP8 → VP9 → AV1 → HEVC. */
+export function preferViewerVideoCodecs(pc, offerSdp = '') {
   try {
     if (!pc || typeof pc.getTransceivers !== 'function') return;
     const getCaps = (typeof RTCRtpReceiver !== 'undefined' && RTCRtpReceiver.getCapabilities)
@@ -39,7 +41,8 @@ export function preferViewerVideoCodecs(pc) {
       : (typeof RTCRtpSender !== 'undefined' && RTCRtpSender.getCapabilities
         ? RTCRtpSender.getCapabilities.bind(RTCRtpSender) : null);
     if (!getCaps) return;
-    const ordered = orderedVideoCodecs(getCaps);
+    const sdp = offerSdp || (pc.remoteDescription && pc.remoteDescription.sdp) || '';
+    const ordered = codecOrderForOffer(sdp, getCaps);
     if (!ordered.length) return;
     applyVideoCodecPreferences(pc, ordered);
   } catch { /* необязательная настройка */ }
@@ -181,7 +184,7 @@ export class ViewerPeer {
       await pc.setRemoteDescription({ type: 'offer', sdp });
       this.recordRemoteSdp(sdp);
       this.prepareMicTransceiver();
-      preferViewerVideoCodecs(pc);
+      preferViewerVideoCodecs(pc, sdp);
       const answer = await pc.createAnswer();
       await pc.setLocalDescription(answer);
       this.sendAnswer(pc.localDescription.sdp);
@@ -205,7 +208,7 @@ export class ViewerPeer {
     await pc.setRemoteDescription({ type: 'offer', sdp });
     this.recordRemoteSdp(sdp);
     this.prepareMicTransceiver();
-    preferViewerVideoCodecs(pc);
+    preferViewerVideoCodecs(pc, sdp);
     const answer = await pc.createAnswer();
     await pc.setLocalDescription(answer);
     this.sendAnswer(pc.localDescription.sdp);
@@ -352,6 +355,8 @@ export class ViewerPeer {
       lossPct: null,
       framesDropped: null,
       framesDecoded: null,
+      decodeMs: null,
+      jitterBufferMs: null,
       codec: '',
       path: '',
       availableOutgoingBitrate: null,
@@ -408,6 +413,24 @@ export class ViewerPeer {
         });
         if (d) out.lossPct = d.lossPct;
       }
+      // Среднее время декодирования кадра и задержка jitter-буфера —
+      // только по разнице соседних замеров, иначе null («нет данных»).
+      if (prev && prev.key === key) {
+        const dec = perFrameMs({
+          time: inbound.totalDecodeTime,
+          frames: inbound.framesDecoded,
+          prevTime: prev.totalDecodeTime,
+          prevFrames: prev.framesDecoded,
+        });
+        if (dec != null) out.decodeMs = Math.round(dec * 10) / 10;
+        const jb = jitterBufferMs({
+          delay: inbound.jitterBufferDelay,
+          emitted: inbound.jitterBufferEmittedCount,
+          prevDelay: prev.jitterBufferDelay,
+          prevEmitted: prev.jitterBufferEmittedCount,
+        });
+        if (jb != null) out.jitterBufferMs = Math.round(jb * 10) / 10;
+      }
       this.prev = {
         key,
         ts: now,
@@ -415,6 +438,9 @@ export class ViewerPeer {
         packetsLost: Number.isFinite(lost) ? lost : 0,
         packetsReceived: Number.isFinite(received) ? received : 0,
         framesDecoded,
+        totalDecodeTime: Number(inbound.totalDecodeTime) || 0,
+        jitterBufferDelay: Number(inbound.jitterBufferDelay) || 0,
+        jitterBufferEmittedCount: Number(inbound.jitterBufferEmittedCount) || 0,
       };
     }
 
@@ -434,6 +460,14 @@ export class ViewerPeer {
         out.remoteType = rt;
       }
     }
+    // RTT — не сквозная задержка: отдаём составляющие по отдельности,
+    // сквозная оценка остаётся null, пока её нельзя честно измерить.
+    out.latency = latencyBreakdown({
+      rtt: out.rttMs,
+      jitter: out.jitterMs,
+      decodeMs: out.decodeMs,
+      jitterBufferMs: out.jitterBufferMs,
+    });
     this.lastStats = out;
     return out;
   }

@@ -41,6 +41,8 @@ export class ViewerUI {
       statCodec: $('statCodec'),
       statPath: $('statPath'),
       statJitter: $('statJitter'),
+      statDecode: $('statDecode'),
+      statJitterBuffer: $('statJitterBuffer'),
       statDropped: $('statDropped'),
       statLatency: $('statLatency'),
       statRoomState: $('statRoomState'),
@@ -156,7 +158,13 @@ export class ViewerUI {
     this._setText(this.el.statPath, s.path ? (s.path === 'TURN' ? 'TURN (ретранслятор)' : 'P2P (напрямую)') : '—');
     this._setText(this.el.statJitter, s.jitterMs == null ? 'Недоступно' : s.jitterMs + ' мс');
     this._setText(this.el.statDropped, s.framesDropped == null ? 'Недоступно' : String(s.framesDropped));
-    this._setText(this.el.statLatency, s.rttMs == null ? 'Недоступно' : s.rttMs + ' мс');
+    // RTT — это не сквозная задержка. Показываем только достоверные
+    // составляющие; сквозную оценку не выдумываем.
+    const lat = s.latency || null;
+    const ms = (v) => (v == null || !Number.isFinite(Number(v)) ? 'Нет данных' : Math.round(Number(v)) + ' мс');
+    this._setText(this.el.statDecode, ms(lat ? lat.decodeMs : s.decodeMs));
+    this._setText(this.el.statJitterBuffer, ms(lat ? lat.jitterBufferMs : s.jitterBufferMs));
+    this._setText(this.el.statLatency, lat && lat.e2eMs != null ? ms(lat.e2eMs) : 'Нет данных');
     this._setText(this.el.statRoomState, roomState || '—');
   }
 

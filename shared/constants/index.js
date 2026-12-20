@@ -16,20 +16,28 @@ export const ROOM_ID_LENGTH = 6;
 export const RESOLUTIONS = Object.freeze([
   Object.freeze({ label: '360p',  height: 360 }),
   Object.freeze({ label: '480p',  height: 480 }),
+  Object.freeze({ label: '540p',  height: 540 }),
   Object.freeze({ label: '720p',  height: 720 }),
+  Object.freeze({ label: '900p',  height: 900 }),
   Object.freeze({ label: '1080p', height: 1080 }),
   Object.freeze({ label: '2K',    height: 1440 }),
   Object.freeze({ label: '4K',    height: 2160 }),
 ]);
 
-export const FPS_OPTIONS = Object.freeze([15, 24, 30, 60]);
+/* Основные режимы частоты кадров. Экспериментальные (90/120) включаются
+   только там, где весь путь реально их поддерживает: см. video/fps-capability.js. */
+export const FPS_OPTIONS = Object.freeze([15, 24, 25, 30, 50, 60]);
+export const EXPERIMENTAL_FPS_OPTIONS = Object.freeze([90, 120]);
+export const ALL_FPS_OPTIONS = Object.freeze([...FPS_OPTIONS, ...EXPERIMENTAL_FPS_OPTIONS]);
 export const DEFAULT_FPS = 30;
 
 /* Потолок битрейта по высоте при 30 к/с. Для 60 к/с берётся множитель. */
 export const BITRATE_BY_HEIGHT = Object.freeze({
   360: 900_000,
   480: 1_500_000,
+  540: 2_200_000,
   720: 3_000_000,
+  900: 5_000_000,
   1080: 6_000_000,
   1440: 10_000_000,
   2160: 18_000_000,
@@ -49,8 +57,12 @@ export const QUALITY_MODES = Object.freeze(['fixed', 'auto']);
 
 export function fpsBitrateFactor(fps) {
   const f = Number(fps) || DEFAULT_FPS;
+  if (f >= 120) return 2.4;
+  if (f >= 90) return 2.0;
   if (f >= 60) return 1.5;
+  if (f >= 50) return 1.35;
   if (f >= 30) return 1;
+  if (f >= 25) return 0.9;
   if (f >= 24) return 0.9;
   return 0.7;
 }
@@ -81,7 +93,7 @@ export function normalizeProfile(input) {
   const res = RESOLUTIONS.find((r) => r.height === height);
   if (!res) return null;
   const fps = Number(input.fps);
-  if (!FPS_OPTIONS.includes(fps)) return null;
+  if (!ALL_FPS_OPTIONS.includes(fps)) return null;
   let bitrate = Number(input.bitrate);
   if (!Number.isFinite(bitrate) || bitrate <= 0) bitrate = bitrateFor(height, fps);
   bitrate = Math.max(MIN_BITRATE, Math.min(MANUAL_MAX_BITRATE, Math.round(bitrate)));

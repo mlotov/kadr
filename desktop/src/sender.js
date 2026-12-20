@@ -9,7 +9,7 @@ import {
   DEFAULT_STUN, LIMITS, PROTOCOL_VERSION,
   labelForHeight, ERROR_MESSAGES,
   VOICE_BITRATE, SCREEN_AUDIO_MAX_BITRATE,
-  RESOLUTIONS, FPS_OPTIONS, bitrateFor, normalizeProfile, resolutionLabel, CONTENT_HINTS,
+  RESOLUTIONS, FPS_OPTIONS, ALL_FPS_OPTIONS, bitrateFor, normalizeProfile, resolutionLabel, CONTENT_HINTS,
   MIN_BITRATE, MAX_BITRATE, MANUAL_MAX_BITRATE,
 } from '../shared/constants/index.js';
 import {
@@ -33,8 +33,10 @@ import { MicMixer } from './mic-mixer.js';
 import { NativeSystemAudio, systemAudioStatus, SYSTEM_AUDIO_FORMAT, SYSTEM_AUDIO_SOURCE } from './system-audio.js';
 import { computeOutboundBudget, scaleBitrates } from '../shared/webrtc/outbound-budget.js';
 import { degradationFor } from '../shared/webrtc/mic-processing.js';
+import { latencyBreakdown } from '../shared/webrtc/stats.js';
+import { normalizeCodecChoice, codecChoiceLabel, codecFallbackMessage, supportsCodec } from '../shared/video/codec-manager.js';
 import {
-  pcState, preferH264, preferOpus, setSenderParams, tuneAudioSender, stopStream, explainCaptureError,
+  pcState, preferVideoCodec, preferOpus, setSenderParams, tuneAudioSender, stopStream, explainCaptureError,
 } from './rtc-utils.js';
 
 const FETCH_TIMEOUT_MS = 15000;
@@ -141,6 +143,7 @@ export class HostSession {
     this.qualityMode = 'auto';
     this.allowViewerQuality = true;
     this.contentHint = 'detail';
+    this.videoCodec = 'auto';
     this.maxBitrate = 0;
     this.viewerMicEnabled = false;
     this.micProcessing = { noiseSuppression: true, echoCancellation: true, autoGainControl: true };
@@ -217,7 +220,8 @@ export class HostSession {
     this.reconnectAttempt = 0;
     this.beginStartup();
     this.qualityHeight = RESOLUTIONS.some((r) => r.height === settings.qualityHeight) ? settings.qualityHeight : 1080;
-    this.fpsCap = FPS_OPTIONS.includes(settings.fpsCap) ? settings.fpsCap : 30;
+    this.fpsCap = ALL_FPS_OPTIONS.includes(settings.fpsCap) ? settings.fpsCap : 30;
+    this.videoCodec = normalizeCodecChoice(settings.videoCodec);
     this.qualityMode = settings.qualityMode === 'fixed' ? 'fixed' : 'auto';
     this.allowViewerQuality = settings.allowViewerQuality !== false;
     this.contentHint = CONTENT_HINTS.includes(settings.contentHint) ? settings.contentHint : 'detail';
@@ -397,7 +401,7 @@ export class HostSession {
      В автоматическом — стартовый профиль для новых зрителей. */
   hostProfile() {
     const height = RESOLUTIONS.some((r) => r.height === this.qualityHeight) ? this.qualityHeight : 1080;
-    const fps = FPS_OPTIONS.includes(this.fpsCap) ? this.fpsCap : 30;
+    const fps = ALL_FPS_OPTIONS.includes(this.fpsCap) ? this.fpsCap : 30;
     let bitrate = bitrateFor(height, fps);
     // Ручной лимит — это потолок, который может быть и выше таблицы:
     // так пользователь сам повышает качество, а не только снижает его.
@@ -422,7 +426,7 @@ export class HostSession {
      track.getSettings(). Если браузер не дал выбранный предел — честно
      сообщаем и запоминаем фактическое значение. */
   async setFpsCap(fps) {
-    const f = FPS_OPTIONS.includes(Number(fps)) ? Number(fps) : this.fpsCap;
+    const f = ALL_FPS_OPTIONS.includes(Number(fps)) ? Number(fps) : this.fpsCap;
     this.fpsCap = f;
     if (!this.active) { this.emit('state'); return { ok: true, fps: f }; }
     let actual = f;
@@ -488,6 +492,26 @@ export class HostSession {
     return true;
   }
 
+  /* Выбор видеокодека (Codec Manager). Предпочтение применяется к новым
+     соединениям; в уже идущей трансляции смена кодека требует
+     пересогласования SDP, поэтому она вступает в силу для новых
+     подключений — об этом честно сообщаем. Если браузер не поддерживает
+     запрошенный кодек, остаётся совместимый порядок (H.264 первым). */
+  setVideoCodec(id) {
+    const choice = normalizeCodecChoice(id);
+    this.videoCodec = choice;
+    let note = '';
+    try {
+      const caps = (typeof RTCRtpSender !== 'undefined' && RTCRtpSender.getCapabilities)
+        ? RTCRtpSender.getCapabilities.bind(RTCRtpSender) : null;
+      note = codecFallbackMessage(choice, caps) || '';
+      this.codecSupported = choice === 'auto' ? true : supportsCodec(choice, caps);
+    } catch { this.codecSupported = true; }
+    if (note) this.emit('toast', { text: note, kind: 'info' });
+    this.emit('state');
+    return { ok: !note, codec: choice, note, label: codecChoiceLabel(choice) };
+  }
+
   setMaxBitrate(bps) {
     const n = Number(bps);
     this.maxBitrate = Number.isFinite(n) && n > 0 ? Math.max(MIN_BITRATE, Math.min(MANUAL_MAX_BITRATE, Math.round(n))) : 0;
@@ -531,7 +555,7 @@ export class HostSession {
   sourceLimits() {
     return {
       sourceMaxHeight: Math.max(2, Math.round(this.baseHeight || 1080)),
-      sourceMaxFps: FPS_OPTIONS.includes(this.fpsCap) ? this.fpsCap : 30,
+      sourceMaxFps: ALL_FPS_OPTIONS.includes(this.fpsCap) ? this.fpsCap : 30,
     };
   }
 
@@ -1032,10 +1056,11 @@ export class HostSession {
   }
 
   /* Включить или выключить звук микрофонов зрителей у отправителя.
-     Это локальное воспроизведение на компьютере ведущего: громкость всегда 1,
-     управляем только через muted. При включении обязательно вызываем play()
-     синхронно в том же пользовательском жесте (клик по флажку), иначе
-     автовоспроизведение может быть заблокировано.
+     Это локальное воспроизведение на компьютере ведущего; громкость и
+     mute у каждого зрителя свои (setViewerVoiceVolume / setViewerVoiceMuted).
+     При включении обязательно вызываем play() синхронно в том же
+     пользовательском жесте (клик по флажку), иначе автовоспроизведение
+     может быть заблокировано.
      Системный звук захватывает весь ПК, кроме WebView2 и его AudioService,
      поэтому голос зрителя в трансляцию не возвращается; но микрофон ведущего
      может услышать колонки — отсюда предупреждение про эхо на одном ПК. */
@@ -1045,10 +1070,10 @@ export class HostSession {
       const audio = entry.remoteAudio;
       if (audio) {
         try {
-          audio.volume = 1;
-          audio.muted = !this.viewerMicEnabled;
+          audio.volume = entry.voiceVolume == null ? 1 : entry.voiceVolume;
+          audio.muted = !this.viewerMicEnabled || entry.voiceMuted === true;
           // play() — синхронно, до любых await: остаёмся в жесте пользователя.
-          if (this.viewerMicEnabled) {
+          if (this.viewerMicEnabled && !entry.voiceMuted) {
             const p = audio.play();
             if (p && typeof p.catch === 'function') p.catch(() => { /* повторим по unmute */ });
           }
@@ -1060,6 +1085,38 @@ export class HostSession {
         profile: this.hostProfile(), ...this.sourceLimits(),
       }));
     }
+    this.emit('state');
+    return true;
+  }
+
+  /* Громкость и mute голоса конкретного зрителя в аудиомикшере ведущего.
+     Действуют на локальное воспроизведение и не влияют на то, что слышат
+     другие зрители. */
+  setViewerVoiceVolume(viewerId, volume) {
+    const entry = this.peers.get(viewerId);
+    if (!entry) return false;
+    const n = Number(volume);
+    entry.voiceVolume = Number.isFinite(n) ? Math.max(0, Math.min(1, n)) : 1;
+    try {
+      if (entry.remoteAudio) entry.remoteAudio.volume = entry.voiceVolume;
+    } catch { /* уже */ }
+    this.emit('state');
+    return true;
+  }
+
+  setViewerVoiceMuted(viewerId, muted) {
+    const entry = this.peers.get(viewerId);
+    if (!entry) return false;
+    entry.voiceMuted = muted === true;
+    try {
+      if (entry.remoteAudio) {
+        entry.remoteAudio.muted = !this.viewerMicEnabled || entry.voiceMuted;
+        if (!entry.remoteAudio.muted) {
+          const p = entry.remoteAudio.play();
+          if (p && typeof p.catch === 'function') p.catch(() => { /* нет данных */ });
+        }
+      }
+    } catch { /* уже */ }
     this.emit('state');
     return true;
   }
@@ -1112,6 +1169,9 @@ export class HostSession {
         iceRecv: e ? formatCandidateCounts(e.recvIce) : '',
         iceErrors: e ? e.iceErrors : 0,
         mic: !!(e && e.micLive),
+        voiceVolume: e && Number.isFinite(e.voiceVolume) ? e.voiceVolume : 1,
+        voiceMuted: !!(e && e.voiceMuted),
+        codec: e && e.lastStats && e.lastStats.codec ? e.lastStats.codec : '',
       });
     }
     const order = { connected: 0, connecting: 1, new: 2 };
@@ -1158,6 +1218,16 @@ export class HostSession {
       localType: s ? s.localType : '',
       remoteType: s ? s.remoteType : '',
       codec: s && s.codec ? s.codec : '',
+      videoCodec: this.videoCodec,
+      codecRequested: codecChoiceLabel(this.videoCodec),
+      encodeMs: s && s.encodeMs != null ? s.encodeMs : null,
+      // RTT — не сквозная задержка. Отдаём только измеримые составляющие;
+      // e2eMs остаётся null, пока нет достоверного измерения.
+      latency: latencyBreakdown({
+        rtt: s && s.rttMs,
+        jitter: s && s.jitterMs,
+        encodeMs: s && s.encodeMs,
+      }),
       qualityLabel: primary ? primary.qualityLabel : '',
       iceSent: primary ? formatCandidateCounts(primary.sentIce) : '',
       iceRecv: primary ? formatCandidateCounts(primary.recvIce) : '',
@@ -1707,6 +1777,7 @@ export class HostSession {
       videoSender: null, micSender: null, screenAudioSender: null,
       micTr: null, screenAudioTr: null,
       remoteMicTrack: null, remoteAudio: null, remoteMicCleanup: null, micLive: false,
+      voiceVolume: 1, voiceMuted: false,
       viewerMicBytes: 0, viewerMicBytesPrev: 0, viewerMicActiveAt: 0, viewerMicLastSentAt: 0, viewerMicLastLive: null,
       sentIce: {}, recvIce: {}, recvIceSeen: new Set(), iceErrors: 0,
     };
@@ -1773,7 +1844,7 @@ export class HostSession {
       // Приём микрофона зрителя идёт по линии микрофона ведущего (sendrecv).
       const remoteMic = entry.micTr.receiver ? entry.micTr.receiver.track : null;
       if (remoteMic) this.attachRemoteMic(entry, remoteMic);
-      preferH264(pc);
+      preferVideoCodec(pc, this.videoCodec);
       preferOpus(pc);
     } catch (err) {
       entry.lastError = 'Не удалось добавить дорожки: ' + (err && err.message ? err.message : String(err));
@@ -1789,11 +1860,11 @@ export class HostSession {
   }
 
   /* Воспроизведение микрофона зрителя на компьютере отправителя.
-     Громкость всегда 1; включение/выключение — только через muted.
-     Голос зрителя не возвращается в трансляцию: системный звук захватывает
-     только чужие процессы (WebView2 и его AudioService исключены). Но
-     микрофон ведущего может услышать колонки — поэтому в настройках есть
-     предупреждение. */
+     Громкость и mute у каждого зрителя свои; глобально звук включается
+     через setViewerMicEnabled. Голос зрителя не возвращается в трансляцию:
+     системный звук захватывает только чужие процессы (WebView2 и его
+     AudioService исключены). Но микрофон ведущего может услышать колонки —
+     поэтому в настройках есть предупреждение. */
   attachRemoteMic(entry, track) {
     if (!entry || entry.closed || !track || entry.remoteMicTrack === track) return;
     entry.remoteMicTrack = track;
@@ -1802,10 +1873,10 @@ export class HostSession {
       audio = new Audio();
       audio.autoplay = true;
       audio.playsInline = true;
-      audio.volume = 1;
-      audio.muted = !this.viewerMicEnabled;
+      audio.volume = entry.voiceVolume == null ? 1 : entry.voiceVolume;
+      audio.muted = !this.viewerMicEnabled || entry.voiceMuted === true;
       audio.srcObject = new MediaStream([track]);
-      if (this.viewerMicEnabled) {
+      if (this.viewerMicEnabled && !entry.voiceMuted) {
         const p = audio.play();
         if (p && typeof p.catch === 'function') p.catch(() => { /* повторим по unmute */ });
       }
@@ -1814,9 +1885,10 @@ export class HostSession {
     }
     entry.remoteAudio = audio;
     const kick = () => {
-      if (entry.closed || !entry.remoteAudio || !this.viewerMicEnabled) return;
+      if (entry.closed || !entry.remoteAudio || !this.viewerMicEnabled || entry.voiceMuted) return;
       try {
         entry.remoteAudio.muted = false;
+        entry.remoteAudio.volume = entry.voiceVolume == null ? 1 : entry.voiceVolume;
         const p = entry.remoteAudio.play();
         if (p && typeof p.catch === 'function') p.catch(() => { /* нет данных */ });
       } catch { /* уже */ }
@@ -2391,7 +2463,7 @@ export class HostSession {
       ts: now, width: 0, height: 0, resolution: '', fps: 0, bitrateMbps: 0,
       rttMs: null, jitterMs: null, lossPct: 0, framesEncoded: 0, codec: '', path: '',
       localType: '', remoteType: '', availableOutgoingBitrate: null,
-      qualityLimitationReason: '', framesDropped: 0, viewerMicBytes,
+      qualityLimitationReason: '', framesDropped: 0, viewerMicBytes, encodeMs: null,
     };
     if (outVideo) {
       if (typeof outVideo.qualityLimitationReason === 'string') out.qualityLimitationReason = outVideo.qualityLimitationReason;
@@ -2411,9 +2483,18 @@ export class HostSession {
         const dFrames = out.framesEncoded - prev.framesEncoded;
         if (dt > 0.2 && dBytes >= 0) out.bitrateMbps = (dBytes * 8) / dt / 1e6;
         if (dt > 0.2 && dFrames >= 0) out.fps = dFrames / dt;
+        // Среднее время кодирования кадра: 1000 * d(totalEncodeTime) / d(framesEncoded).
+        const encTime = Number(outVideo.totalEncodeTime);
+        if (Number.isFinite(encTime) && Number.isFinite(prev.encodeTime) && prev.framesEncoded != null) {
+          const dT = encTime - prev.encodeTime;
+          if (dFrames > 0 && dT >= 0) out.encodeMs = Math.round((1000 * dT / dFrames) * 10) / 10;
+        }
       }
       if (!out.fps && Number(outVideo.framesPerSecond) > 0) out.fps = Number(outVideo.framesPerSecond);
-      entry.prevStats = { ts: now, bytesSent: Number(outVideo.bytesSent) || 0, framesEncoded: out.framesEncoded };
+      entry.prevStats = {
+        ts: now, bytesSent: Number(outVideo.bytesSent) || 0, framesEncoded: out.framesEncoded,
+        encodeTime: Number.isFinite(Number(outVideo.totalEncodeTime)) ? Number(outVideo.totalEncodeTime) : null,
+      };
     }
     if (remoteInbound) {
       if (Number.isFinite(remoteInbound.roundTripTime)) out.rttMs = Math.round(remoteInbound.roundTripTime * 1000);
