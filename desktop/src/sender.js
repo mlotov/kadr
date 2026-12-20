@@ -650,8 +650,10 @@ export class HostSession {
   }
 
   /* Запуск нативного захвата системного звука (WASAPI process loopback).
-     Звук самого Kadr и всех его дочерних процессов WebView2 в захват не
-     попадает. При недоступности звук выключается, трансляция идёт дальше. */
+     Исключается процесс WebView2 и его дочерние процессы (AudioService),
+     поэтому звук самого Kadr в захват не попадает: WASAPI исключает только
+     непосредственных детей цели, а AudioService — внук screen-share.exe.
+     При недоступности звук выключается, трансляция идёт дальше. */
   async startScreenAudio(settings) {
     await this.stopScreenAudio();
     this.screenAudioInfo = {
@@ -691,7 +693,9 @@ export class HostSession {
       if (this.closing || this.destroyed) { await this.stopScreenAudio(); return; }
       this.screenAudioTrack = track;
       this.screenAudioInfo.active = true;
-      this.screenAudioInfo.source = st.source || SYSTEM_AUDIO_SOURCE;
+      const live = this.audioCapture.startStatus || {};
+      this.screenAudioInfo.source = live.source || st.source || SYSTEM_AUDIO_SOURCE;
+      this.screenAudioInfo.reconnects = Number(live.reconnects) || 0;
       this.screenAudioInfo.error = '';
     } catch (err) {
       this.screenAudioTrack = null;
@@ -833,9 +837,9 @@ export class HostSession {
      управляем только через muted. При включении обязательно вызываем play()
      синхронно в том же пользовательском жесте (клик по флажку), иначе
      автовоспроизведение может быть заблокировано.
-     Системный звук захватывает весь ПК, кроме процессов Kadr, поэтому голос
-     зрителя в трансляцию не возвращается; но микрофон ведущего может услышать
-     колонки — отсюда предупреждение про эхо на одном ПК. */
+     Системный звук захватывает весь ПК, кроме WebView2 и его AudioService,
+     поэтому голос зрителя в трансляцию не возвращается; но микрофон ведущего
+     может услышать колонки — отсюда предупреждение про эхо на одном ПК. */
   setViewerMicEnabled(enabled) {
     this.viewerMicEnabled = enabled === true;
     for (const entry of this.peers.values()) {
@@ -1577,8 +1581,9 @@ export class HostSession {
   /* Воспроизведение микрофона зрителя на компьютере отправителя.
      Громкость всегда 1; включение/выключение — только через muted.
      Голос зрителя не возвращается в трансляцию: системный звук захватывает
-     только чужие процессы (Kadr и WebView2 исключены). Но микрофон ведущего
-     может услышать колонки — поэтому в настройках есть предупреждение. */
+     только чужие процессы (WebView2 и его AudioService исключены). Но
+     микрофон ведущего может услышать колонки — поэтому в настройках есть
+     предупреждение. */
   attachRemoteMic(entry, track) {
     if (!entry || entry.closed || !track || entry.remoteMicTrack === track) return;
     entry.remoteMicTrack = track;

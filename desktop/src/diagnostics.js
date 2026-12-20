@@ -232,7 +232,7 @@ export async function runDiagnostics({ signalingBaseUrl = '', viewerBaseUrl = ''
   push('mic', 'Микрофон', sup.noiseSuppression || sup.echoCancellation ? 'ok' : 'warn',
     `шумоподавление: ${sup.noiseSuppression ? 'да' : 'нет'}, эхоподавление: ${sup.echoCancellation ? 'да' : 'нет'}, АРУ: ${sup.autoGainControl ? 'да' : 'нет'}`);
 
-  // 7. Звук экрана: нативный WASAPI process loopback (исключает процессы Kadr).
+  // 7. Звук экрана: нативный WASAPI process loopback (исключает WebView2 и его AudioService).
   //    В диагностике: источник, формат, уровень сигнала, ошибки, переактивации.
   if (host && host.active) {
     const d = host.getDiagnostics();

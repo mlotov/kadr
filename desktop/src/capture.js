@@ -104,7 +104,8 @@ export async function acquireMic(deviceId, options = {}) {
 
    Звук экрана здесь НЕ запрашивается (audio: false всегда): системный звук
    приходит из нативного WASAPI process loopback (см. system-audio.js) и
-   исключает процессы Kadr. Браузерный захват звука вернул бы эхо зрителя. */
+   исключает процесс WebView2 с его AudioService. Браузерный захват звука
+   вернул бы эхо зрителя. */
 export async function acquireDisplay({ source, fps = 60, qualityHeight = 1080, contentHint = 'detail' } = {}) {
   if (!isCaptureSupported()) {
     const err = new Error('getDisplayMedia недоступен в этом WebView2');

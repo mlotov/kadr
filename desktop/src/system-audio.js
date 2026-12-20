@@ -1,6 +1,7 @@
 /* Системный звук Desktop: WASAPI process loopback в Rust (исключает
-   процессы Kadr и все их дочерние процессы, включая WebView2) →
-   PCM-блоки через Tauri Channel → AudioWorklet → MediaStreamTrack.
+   процесс браузера WebView2 и его дочерние процессы, включая AudioService,
+   который рендерит весь звук Kadr) → PCM-блоки через Tauri Channel →
+   AudioWorklet → MediaStreamTrack.
 
    getDisplayMedia с audio:false больше не используется для звука системы,
    поэтому звук самого Kadr (включая голос зрителя) в трансляцию не попадает. */
@@ -67,6 +68,7 @@ export class NativeSystemAudio {
     this.track = null;
     this.channel = null;
     this.active = false;
+    this.startStatus = null;
     this.stats = {
       levelDb: -120, underruns: 0, overruns: 0, bufferedMs: 0,
       contextRate: 0, resampled: false, prebufferMs: SYSTEM_AUDIO_PREBUFFER_MS,
@@ -154,9 +156,12 @@ export class NativeSystemAudio {
       // пока идёт активация WASAPI.
       this.active = true;
       try {
-        await invoke('start_system_audio', { onChunk: channel });
+        // Возвращаем фактический статус после активации: в нём уже указан
+        // PID процесса WebView2, исключённого из захвата системного звука.
+        this.startStatus = await invoke('start_system_audio', { onChunk: channel });
       } catch (err) {
         this.active = false;
+        this.startStatus = null;
         throw new Error(String((err && err.message) || err || 'Не удалось запустить захват системного звука.'));
       }
       try { if (ctx.state === 'suspended') await ctx.resume(); } catch { /* необязательно */ }
@@ -173,6 +178,7 @@ export class NativeSystemAudio {
     const wasActive = this.active;
     this.active = false;
     this.starting = false;
+    this.startStatus = null;
     const channel = this.channel;
     this.channel = null;
     if (channel) {

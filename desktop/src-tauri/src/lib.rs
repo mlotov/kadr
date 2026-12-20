@@ -59,9 +59,9 @@ fn status_snapshot(state: &Arc<Mutex<AudioState>>) -> SystemAudioStatus {
         active: st.active,
         format: audio_loopback::format_description().to_string(),
         source: if st.target_pid > 0 {
-            format!("WASAPI process loopback, исключение процессов Kadr (PID {})", st.target_pid)
+            format!("WASAPI process loopback, исключение Kadr/WebView2 (PID {})", st.target_pid)
         } else {
-            "WASAPI process loopback, исключение процессов Kadr".to_string()
+            "WASAPI process loopback, исключение Kadr/WebView2".to_string()
         },
         reconnects: st.reconnects,
         error: st.error,
@@ -116,7 +116,7 @@ fn start_blocking(
             active: false,
             reconnects: 0,
             error: String::new(),
-            target_pid: std::process::id(),
+            target_pid: 0,
         }));
         rt.state = state.clone();
         (state.clone(), Arc::new(AtomicBool::new(false)))
@@ -124,8 +124,8 @@ fn start_blocking(
 
     let (ready_tx, ready_rx) = std::sync::mpsc::channel::<Result<(), String>>();
     let worker_state = state_arc.clone();
+    let worker_state_target = state_arc.clone();
     let worker_stop = stop_flag.clone();
-    let target_pid = std::process::id();
 
     let join = std::thread::Builder::new()
         .name("kadr-system-audio".to_string())
@@ -142,10 +142,20 @@ fn start_blocking(
                     st.error = reason.to_string();
                 }
             };
-            audio_loopback::run_loopback(
+            // Исключаем из системного звука процесс браузера WebView2 (его
+            // AudioService — внук screen-share.exe и при исключении только
+            // PID Kadr оставался в захвате, возвращая голос зрителя).
+            let mut resolve_target = || {
+                let pid = audio_loopback::resolve_kadr_exclude_target(std::process::id())?;
+                if let Ok(mut st) = worker_state_target.lock() {
+                    st.target_pid = pid;
+                }
+                Ok(pid)
+            };
+            audio_loopback::run_loopback_resolved(
                 &worker_stop,
-                target_pid,
                 true,
+                &mut resolve_target,
                 &mut ready,
                 &mut on_chunk_fn,
                 &mut on_reconnect,

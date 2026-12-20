@@ -1,9 +1,13 @@
 // Захват системного звука без самого Kadr.
 //
 // WASAPI process loopback в режиме PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE
-// исключает из захвата указанный процесс и всё его дерево дочерних процессов
-// (включая msedgewebview2.exe WebView2). Так голос зрителя и любой звук окна
-// Kadr не попадает в трансляцию, а звук остальных программ передаётся.
+// исключает из захвата указанный процесс и его непосредственные дочерние
+// процессы, но НЕ внуков. Звук WebView2 рендерит utility-процесс AudioService,
+// который является внуком screen-share.exe (screen-share.exe → msedgewebview2.exe
+// → AudioService). Поэтому целью исключения должен быть процесс браузера
+// WebView2: тогда AudioService и остальные процессы WebView2 исключаются.
+// Так голос зрителя и любой звук окна Kadr не попадает в трансляцию, а звук
+// остальных программ передаётся.
 //
 // Формат задаётся явно: PCM 16 бит, 48 кГц, стерео. GetMixFormat не используется.
 // Поток event-driven (AUDCLNT_STREAMFLAGS_EVENTCALLBACK), при тишине отправляются
@@ -311,6 +315,143 @@ fn open_session(target_pid: u32, exclude_tree: bool) -> Result<Session, String> 
     Ok(session)
 }
 
+/* ---------- Выбор цели исключения (процесс WebView2) ---------- */
+
+/// Запись таблицы процессов (нужна только для выбора цели исключения).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProcEntry {
+    pub pid: u32,
+    pub ppid: u32,
+    pub name: String,
+}
+
+/// Выбирает корневой процесс WebView2 среди потомков текущего процесса Kadr.
+///
+/// Целью EXCLUDE_TARGET_PROCESS_TREE должен быть именно процесс браузера
+/// WebView2 (прямой или ближайший потомок screen-share.exe), а не сам
+/// screen-share.exe: иначе AudioService — внук screen-share.exe — остаётся
+/// в захвате, и голос зрителя, воспроизводимый в окне Kadr, возвращается
+/// в системный звук трансляции.
+pub fn select_webview2_root(current_pid: u32, procs: &[ProcEntry]) -> Option<u32> {
+    use std::collections::{HashMap, HashSet, VecDeque};
+
+    let mut children: HashMap<u32, Vec<usize>> = HashMap::new();
+    for (i, p) in procs.iter().enumerate() {
+        children.entry(p.ppid).or_default().push(i);
+    }
+
+    // Обход в ширину от процесса Kadr: ищем msedgewebview2.exe, не заходя
+    // в чужие деревья процессов, и берём ближайший к Kadr уровень.
+    let mut visited: HashSet<u32> = HashSet::new();
+    visited.insert(current_pid);
+    let mut queue: VecDeque<(u32, usize)> = VecDeque::new();
+    queue.push_back((current_pid, 0));
+    let mut candidates: Vec<(usize, u32)> = Vec::new();
+    while let Some((pid, depth)) = queue.pop_front() {
+        let Some(list) = children.get(&pid) else { continue };
+        for &idx in list {
+            let p = &procs[idx];
+            if p.pid == current_pid || !visited.insert(p.pid) {
+                continue;
+            }
+            let child_depth = depth + 1;
+            if p.name.eq_ignore_ascii_case("msedgewebview2.exe") {
+                candidates.push((child_depth, p.pid));
+            }
+            queue.push_back((p.pid, child_depth));
+        }
+    }
+    let min_depth = candidates.iter().map(|(d, _)| *d).min()?;
+    let top: Vec<u32> = candidates
+        .into_iter()
+        .filter(|(d, _)| *d == min_depth)
+        .map(|(_, pid)| pid)
+        .collect();
+    if top.len() == 1 {
+        return Some(top[0]);
+    }
+    // Если на одном уровне несколько процессов WebView2 (например, браузер
+    // и вспомогательный процесс), выбираем тот, у которого больше потомков.
+    let mut best = top[0];
+    let mut best_score = 0usize;
+    for pid in top {
+        let mut seen: HashSet<u32> = HashSet::new();
+        let mut q: VecDeque<u32> = VecDeque::new();
+        q.push_back(pid);
+        let mut count = 0usize;
+        while let Some(cur) = q.pop_front() {
+            let Some(list) = children.get(&cur) else { continue };
+            for &idx in list {
+                let child = procs[idx].pid;
+                if seen.insert(child) {
+                    count += 1;
+                    q.push_back(child);
+                }
+            }
+        }
+        if count > best_score {
+            best_score = count;
+            best = pid;
+        }
+    }
+    Some(best)
+}
+
+#[cfg(windows)]
+fn read_process_table() -> Result<Vec<ProcEntry>, String> {
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
+    };
+
+    let mut out = Vec::new();
+    // SAFETY: снимок закрывается до выхода; entry принадлежит текущей функции.
+    unsafe {
+        let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0).map_err(|e| {
+            format!("Не удалось получить список процессов для исключения звука Kadr: {e}")
+        })?;
+        let mut entry = PROCESSENTRY32W {
+            dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
+            ..Default::default()
+        };
+        if Process32FirstW(snapshot, &mut entry).is_ok() {
+            loop {
+                let end = entry
+                    .szExeFile
+                    .iter()
+                    .position(|&c| c == 0)
+                    .unwrap_or(entry.szExeFile.len());
+                out.push(ProcEntry {
+                    pid: entry.th32ProcessID,
+                    ppid: entry.th32ParentProcessID,
+                    name: String::from_utf16_lossy(&entry.szExeFile[..end]),
+                });
+                if Process32NextW(snapshot, &mut entry).is_err() {
+                    break;
+                }
+            }
+        }
+        let _ = CloseHandle(snapshot);
+    }
+    Ok(out)
+}
+
+/// PID процесса WebView2, который нужно исключить из захвата системного звука.
+/// Ошибка вместо тихого отката на PID Kadr: иначе голос зрителя снова попадёт
+/// в трансляцию, и лучше честно выключить системный звук с сообщением.
+#[cfg(windows)]
+pub fn resolve_kadr_exclude_target(current_pid: u32) -> Result<u32, String> {
+    let procs = read_process_table()?;
+    select_webview2_root(current_pid, &procs).ok_or_else(|| {
+        "Не найден процесс WebView2 для исключения звука Kadr из системного звука.".to_string()
+    })
+}
+
+#[cfg(not(windows))]
+pub fn resolve_kadr_exclude_target(current_pid: u32) -> Result<u32, String> {
+    Ok(current_pid)
+}
+
 /* ---------- Чтение PCM ---------- */
 
 struct Chunker<'a> {
@@ -418,10 +559,26 @@ fn hr_error(context: &str, e: windows::core::Error) -> String {
 /// `ready` вызывается один раз после первой попытки активации.
 /// `on_chunk` получает PCM 48 кГц/16 бит/стерео блоками по 20 мс; верните
 /// false, чтобы остановить захват. `on_reconnect` сообщает о переактивации.
+#[allow(dead_code)]
 pub fn run_loopback(
     stop: &AtomicBool,
     target_pid: u32,
     exclude_tree: bool,
+    ready: &mut dyn FnMut(Result<(), String>),
+    on_chunk: &mut dyn FnMut(&[u8]) -> bool,
+    on_reconnect: &mut dyn FnMut(u32, &str),
+) {
+    let mut resolve = move || Ok(target_pid);
+    run_loopback_resolved(stop, exclude_tree, &mut resolve, ready, on_chunk, on_reconnect);
+}
+
+/// То же, что `run_loopback`, но PID цели исключения определяется перед
+/// каждой активацией (в том числе после переактивации): процесс WebView2
+/// мог перезапуститься и получить новый PID.
+pub fn run_loopback_resolved(
+    stop: &AtomicBool,
+    exclude_tree: bool,
+    resolve_target: &mut dyn FnMut() -> Result<u32, String>,
     ready: &mut dyn FnMut(Result<(), String>),
     on_chunk: &mut dyn FnMut(&[u8]) -> bool,
     on_reconnect: &mut dyn FnMut(u32, &str),
@@ -446,7 +603,11 @@ pub fn run_loopback(
         if stop.load(Ordering::Relaxed) {
             break;
         }
-        match open_session(target_pid, exclude_tree) {
+        let opened = match resolve_target() {
+            Ok(target_pid) => open_session(target_pid, exclude_tree),
+            Err(e) => Err(e),
+        };
+        match opened {
             Ok(session) => {
                 if !ready_called {
                     ready_called = true;
@@ -498,6 +659,75 @@ pub fn run_loopback(
     if com_ok {
         // SAFETY: парная к CoInitializeEx на этом же потоке.
         unsafe { CoUninitialize() };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn proc(pid: u32, ppid: u32, name: &str) -> ProcEntry {
+        ProcEntry { pid, ppid, name: name.to_string() }
+    }
+
+    #[test]
+    fn webview2_root_prefers_browser_over_audio_service() {
+        // screen-share.exe (100) → msedgewebview2.exe (200, браузер)
+        //   ├─ msedgewebview2.exe (210, AudioService — рендерит голос зрителя)
+        //   └─ msedgewebview2.exe (220, renderer)
+        let procs = vec![
+            proc(100, 1, "screen-share.exe"),
+            proc(200, 100, "msedgewebview2.exe"),
+            proc(210, 200, "msedgewebview2.exe"),
+            proc(220, 200, "msedgewebview2.exe"),
+        ];
+        assert_eq!(select_webview2_root(100, &procs), Some(200));
+    }
+
+    #[test]
+    fn webview2_root_ignores_foreign_process_trees() {
+        let procs = vec![
+            proc(100, 1, "screen-share.exe"),
+            proc(300, 1, "other.exe"),
+            proc(310, 300, "msedgewebview2.exe"),
+            proc(320, 310, "msedgewebview2.exe"),
+        ];
+        assert_eq!(select_webview2_root(100, &procs), None);
+    }
+
+    #[test]
+    fn webview2_root_handles_nested_and_sibling_processes() {
+        let procs = vec![
+            proc(100, 1, "screen-share.exe"),
+            proc(150, 100, "helper.exe"),
+            proc(200, 150, "msedgewebview2.exe"), // ближайший WebView2 глубже
+            proc(210, 200, "msedgewebview2.exe"),
+            proc(400, 1, "unrelated.exe"),
+            proc(410, 400, "msedgewebview2.exe"),
+        ];
+        // 410 не потомок 100 и игнорируется; 200 — самый верхний WebView2
+        // в дереве Kadr, поэтому целью будет он, а не его AudioService 210.
+        assert_eq!(select_webview2_root(100, &procs), Some(200));
+    }
+
+    #[test]
+    fn webview2_root_picks_largest_subtree_at_same_depth() {
+        let procs = vec![
+            proc(100, 1, "screen-share.exe"),
+            proc(200, 100, "msedgewebview2.exe"), // браузер с потомками
+            proc(201, 200, "msedgewebview2.exe"),
+            proc(202, 200, "msedgewebview2.exe"),
+            proc(203, 200, "msedgewebview2.exe"),
+            proc(300, 100, "msedgewebview2.exe"), // одиночный helper
+        ];
+        assert_eq!(select_webview2_root(100, &procs), Some(200));
+    }
+
+    #[test]
+    fn webview2_root_handles_no_children_and_ignores_self() {
+        assert_eq!(select_webview2_root(100, &[]), None);
+        let procs = vec![proc(100, 1, "screen-share.exe")];
+        assert_eq!(select_webview2_root(100, &procs), None);
     }
 }
 
