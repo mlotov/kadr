@@ -6,16 +6,18 @@
       `desktop/src-tauri/Cargo.toml`, `tauri.conf.json`
 - [x] Новый идентификатор `dev.kadr.desktop` (параллельно со старым KADR)
 - [x] Ссылки на репозиторий ведут в `mlotov/kadr2`
-- [x] Секретов в репозитории нет
+- [x] Секретов в репозитории и в установщике нет
 - [x] `node --test tests/*.test.mjs` — 145/145
 - [x] `node scripts/build-web.mjs` и `build-desktop.mjs`
 - [x] `cargo check --locked`
 
 ## Сборка
 
-- [ ] `npx tauri build --bundles nsis`
-- [ ] Установщик `КАДР_4.0.0_x64-setup.exe` получен
-- [ ] SHA-256 посчитан и записан в `SHA256SUMS.txt`
+- [x] `npx tauri build --bundles nsis`
+- [x] Установщик `KADR_4.0.0_x64-setup.exe` (1 547 997 байт)
+- [x] SHA-256 посчитан: `8aa25f0d4d8bdbb2f89068363dd54612d8b5d4ec5d7da58d86ee773db958dfa2`
+- [x] SHA256SUMS.txt приложен к релизу
+- [x] Скачанный с GitHub файл совпадает по SHA-256 с исходным
 
 ## Проверка установщика
 
@@ -28,12 +30,19 @@
 - [ ] Повторный запуск
 - [ ] Удаление приложения
 
+Проверка установки не выполнялась: она меняет систему пользователя,
+а второго устройства для сквозной проверки трансляции не было.
+Установщик проверен как корректный NSIS-архив PE32, размер и SHA-256
+совпадают; запуск приложения не проверялся.
+
 ## Публикация
 
-- [ ] Push в `mlotov/kadr2` (ветка main)
-- [ ] Тег `v4.0.0`
-- [ ] GitHub Release с установщиком и `SHA256SUMS.txt`
-- [ ] Ссылка на скачивание проверена
+- [x] Push в `mlotov/kadr2` (ветка main, commit 8e8d5b1)
+- [x] Тег `v4.0.0`
+- [x] GitHub Release с установщиком, SHA256SUMS.txt и CHANGELOG.md
+- [x] Ссылка на скачивание проверена
+- [x] Релиз помечен как latest, не draft и не prerelease
+- [x] Старый репозиторий `mlotov/kadr` не изменён (latest v3.1.4)
 
 ## Известные ограничения релиза
 
@@ -43,3 +52,4 @@
   в настройках приложения либо собрать с `SS_SIGNALING_URL`.
 - Новая инфраструктура Cloudflare (`kadr2-signaling`, `kadr2-viewer`) не
   создана: нет авторизации Cloudflare у владельца.
+- Portable-версия и MSI не собирались: в проекте настроен только NSIS.
