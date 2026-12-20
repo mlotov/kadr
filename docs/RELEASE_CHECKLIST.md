@@ -53,30 +53,31 @@
 
 ## Публикация
 
-- [x] Коммит кода и документации 4.0.6 в `main`
-- [x] Тег `v4.0.6`
-- [x] Push в `mlotov/kadr2` (ветка `main` и тег `v4.0.6`)
-- [x] GitHub Release `v4.0.6` (не draft, не prerelease, latest) с
-      установщиком, `SHA256SUMS-4.0.6.txt` и `CHANGELOG.md`
+- [x] Коммит кода и документации 4.0.7 в `main`
+- [x] Тег `v4.0.7`
+- [x] Push в `mlotov/kadr2` (ветка `main` и тег `v4.0.7`)
+- [x] GitHub Release `v4.0.7` (не draft, не prerelease, latest) с
+      установщиком, `SHA256SUMS-4.0.7.txt` и `CHANGELOG.md`
 - [x] Скачанный с GitHub установщик совпадает по SHA-256 с исходным
 - [x] Ссылка на скачивание проверена:
-      https://github.com/mlotov/kadr2/releases/download/v4.0.6/KADR_4.0.6_x64-setup.exe
+      https://github.com/mlotov/kadr2/releases/download/v4.0.7/KADR_4.0.7_x64-setup.exe
 - [x] Старый репозиторий `mlotov/kadr` не изменён (push выполнялся только
       в `mlotov/kadr2`)
 
 Фактические результаты на 20.12.2026:
 
-- коммиты: `7062b09` (rustfmt), `3b77bbe` (код и тесты 4.0.6),
-  `359114e` (документация 4.0.6); тег `v4.0.6` на `359114e`;
-- Release: https://github.com/mlotov/kadr2/releases/tag/v4.0.6 —
-  `KADR_4.0.6_x64-setup.exe` 1 573 043 байта, `SHA256SUMS-4.0.6.txt`,
-  `CHANGELOG.md`; `isDraft: false`, `isPrerelease: false`, latest;
-- скачанный через `releases/download` установщик: 1 573 043 байта,
-  SHA-256 `2ff57c18798226739ef7e431e90edd817495ab512e9b52573861a5ab0db021f4`
-  — совпадает с локальным;
-- CI (run 50635542855, коммит `359114e`): success — JS-тесты и сборки
-  фронтендов, проверка Worker, `cargo check`, `cargo test`,
-  `cargo fmt --check`.
+- коммиты: `975a401` (код и тесты 4.0.7), `c4120ec` (документация 4.0.7);
+  тег `v4.0.7` на `c4120ec`;
+- Release: https://github.com/mlotov/kadr2/releases/tag/v4.0.7 —
+  `KADR_4.0.7_x64-setup.exe` 1 574 208 байт, `SHA256SUMS-4.0.7.txt`,
+  `CHANGELOG.md`; `isDraft: false`, `isPrerelease: false`, latest; название
+  «КАДР 4.0.7 — Web Audio-микшер и раздельные громкости в Web Viewer»;
+- скачанный через `releases/download` установщик: 1 574 208 байт,
+  SHA-256 `8e6efafbb7c39e8fc048783283f3178b4b2898b2cc8b79abb72817d15b89fc02`
+  — совпадает с локальным; PE-заголовок `MZ`;
+- CI (run 50640739923, коммит `c4120ec`): success — JS-тесты 207/207 и
+  сборки фронтендов, аудиоинтеграционный тест, проверка Worker, `cargo check`,
+  `cargo test` (12 passed, 1 ignored), `cargo fmt --check`.
 
 ## Публикация Web Viewer и сигнализации
 
@@ -85,22 +86,25 @@
 в репозитории). Адреса: https://screen-share-bax.pages.dev и
 https://screen-share-signaling.daglydagly.workers.dev.
 
-- [x] Workflow `Deploy Web Viewer` завершился успешно после push 4.0.6
+- [x] Workflow `Deploy Web Viewer` завершился успешно после push 4.0.7
 - [x] Workflow `Deploy Signaling Server` завершился успешно
-- [x] Опубликованный `viewer.js` содержит код 4.0.6 (`kadr-viewer-mic-audio-v2`,
-      `createSoftwareMicChain`), а не прежнюю сборку
+- [x] Опубликованный `player.js`/`playback-mixer.js`/`viewer.js` содержат
+      код 4.0.7 (`PlaybackMixer`, `volumeVoice`, `createIosMicSessionGuard`),
+      а не прежнюю сборку
 
 Фактические результаты:
 
-- `Deploy Web Viewer` (run 50635542622) и `Deploy Signaling Server`
-  (run 50635542800) для push `359114e` — success;
-- живой https://screen-share-bax.pages.dev отдаёт HTML с выключенным
-  `micEchoCancellation` и `/src/viewer.js` (41 178 байт), содержащий
-  `kadr-viewer-mic-audio-v2`, `createSoftwareMicChain`,
-  `buildRawMicConstraints` и не содержащий вызовов `buildMicConstraints(`;
-  `/src/mic-chain.js` (HTTP 200) содержит `kadr-mic` и
-  `primeMicAudioContext`; `/shared/audio/software-mic-processing.js`
-  (HTTP 200) содержит `buildRawMicConstraints`;
+- `Deploy Web Viewer` (run 50640739885) и `Deploy Signaling Server`
+  (run 50640739949) для push `c4120ec` — success;
+- живой https://screen-share-bax.pages.dev: HTML (HTTP 200) содержит два
+  ползунка `#volume` и `#volumeVoice`, подписи «Звук экрана»/«Голос
+  ведущего», `mixNote` и не содержит старого обещания «звук трансляции не
+  меняется»; `/src/player.js` (17 690 байт) — `PlaybackMixer`;
+  `/src/playback-mixer.js` (HTTP 200, 11 227 байт) — `PlaybackMixer`;
+  `/src/audio-session.js` (HTTP 200) — `audioSession`;
+  `/shared/webrtc/audio-routing.js` (HTTP 200) — `classifyRemoteAudioTrack`;
+  `/src/viewer.js` (HTTP 200, 43 385 байт) — `setSystemVolume`, `volumeVoice`,
+  импорт `playback-mixer`, `createIosMicSessionGuard`;
 - `GET https://screen-share-signaling.daglydagly.workers.dev/health` —
   HTTP 200, `{"ok":true,"service":"screen-share-signaling","protocol":2}`.
 
@@ -115,7 +119,15 @@ https://screen-share-signaling.daglydagly.workers.dev.
   `screen-share-signaling` (не `kadr2-*`).
 - Portable-версия и MSI не собирались: в проекте настроен только NSIS.
 - На iOS Safari активный микрофон зрителя по-прежнему может ухудшать
-  воспроизведение (ограничение WebKit 311451).
+  воспроизведение (ограничение WebKit 311451); обход
+  `navigator.audioSession` (`play-and-record` → `playback`) по отчётам
+  помогает не на всех версиях и на устройстве NOT TESTED.
+- На Android Chrome при включённом микрофоне браузер может переключать
+  аудиорежим в communication mode (ограничение Chromium): звук вывода может
+  меняться независимо от Web Audio-микшера; помогают раздельные ползунки и
+  наушники, полного обхода на стороне страницы нет.
+- Без Web Audio (резервный режим) доступна только общая громкость «Звук
+  экрана», отдельная громкость «Голос ведущего» не работает.
 - Реальная передача между двумя устройствами, 90/120 Гц, кодеки
-  VP9/AV1/HEVC, голос зрителей и микрофон зрителя на Android/iOS
-  не проверялись вживую (NOT TESTED).
+  VP9/AV1/HEVC, голос зрителей, микрофон зрителя и ползунки громкости на
+  реальных телефонах Android/iOS не проверялись вживую (NOT TESTED).

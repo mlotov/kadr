@@ -147,13 +147,29 @@ non-default manifests` — только warning. `rustfmt --check` по всем
 
 | Команда | Результат |
 |---------|-----------|
-| `node scripts/build-web.mjs` | OK, 43 файла, 378.5 КБ |
-| `node scripts/build-desktop.mjs` | OK, 48 файлов, 661.9 КБ |
+| `node scripts/build-web.mjs` | OK, 45 файлов, 412.4 КБ |
+| `node scripts/build-desktop.mjs` | OK, 48 файлов, 665.8 КБ |
 | `node --check` изменённых JS | OK |
 | `cargo test --locked` | 12 passed, 1 ignored |
-| npx --no-install tauri build --bundles nsis | OK, ~1.4 мин (инкрементальная сборка); установщик `KADR_4.0.6_x64-setup.exe` 1 573 043 байта (см. `RELEASE_CHECKLIST.md`) |
+| `node tests/playback-mixer.browser.mjs` | OK, реальный Chromium + WebRTC, RMS на выходе микшера |
+| `npx --no-install tauri build --bundles nsis` | OK, ~1.3 мин (инкрементальная сборка); установщик `KADR_4.0.7_x64-setup.exe` 1 574 208 байт (см. `RELEASE_CHECKLIST.md`) |
 
-## CI и публикация 4.0.6 (20.12.2026)
+## CI и публикация 4.0.7 (20.12.2026)
+
+| Проверка | Результат |
+|----------|-----------|
+| CI GitHub Actions на `c4120ec` (run 50640739923) | success: JS-тесты 207/207, аудиоинтеграционный тест, сборки Web Viewer и Desktop, Worker dry-run, `cargo check`, `cargo test` 12 passed / 1 ignored, `cargo fmt --check` |
+| Deploy Web Viewer, push `c4120ec` (run 50640739885) | success |
+| Deploy Signaling Server, push `c4120ec` (run 50640739949) | success |
+| Живой Web Viewer https://screen-share-bax.pages.dev | HTTP 200: HTML с двумя ползунками `#volume` и `#volumeVoice`, подписями «Звук экрана»/«Голос ведущего» и `mixNote`; `/src/player.js` содержит `PlaybackMixer`, `/src/playback-mixer.js` — `PlaybackMixer`, `/src/audio-session.js` — `audioSession`, `/shared/webrtc/audio-routing.js` — `classifyRemoteAudioTrack`, `/src/viewer.js` — `setSystemVolume`/`volumeVoice`/`playback-mixer`/`createIosMicSessionGuard`; старого обещания «звук трансляции не меняется» нет |
+| Живой Worker https://screen-share-signaling.daglydagly.workers.dev/health | HTTP 200, `{"ok":true,"service":"screen-share-signaling","protocol":2}` |
+| GitHub Release v4.0.7 | Не draft, не prerelease, latest; название «КАДР 4.0.7 — Web Audio-микшер и раздельные громкости в Web Viewer»; установщик, SHA256SUMS, CHANGELOG загружены; скачанный установщик 1 574 208 байт, SHA-256 `8e6efafbb7c39e8fc048783283f3178b4b2898b2cc8b79abb72817d15b89fc02` совпал |
+| Живая проверка звука и ползунков на телефонах Android/iOS | NOT TESTED (нет устройств) |
+
+Примечание: браузерный тест `tests/playback-mixer.browser.mjs` требует
+Playwright и в CI не запускается (в CI идёт `tests/audio-pc.integration.mjs`
+при наличии Chromium); локально он пройден на Chrome через Playwright
+(Chromium-канал).
 
 | Проверка | Результат |
 |----------|-----------|
@@ -187,6 +203,11 @@ PATH="/c/msys64/mingw64/bin:$PATH" cargo test --locked
 - Согласование VP9/AV1/HEVC между ведущим и зрителем в реальных
   браузерах; поведение при смене кодека во время трансляции.
 - Воспроизведение голоса зрителя с персональной громкостью и mute.
+- 4.0.7: звук Web Viewer и раздельные ползунки «Звук экрана»/«Голос
+  ведущего» на реальном телефоне (Android Chrome, iOS Safari); поведение
+  `<video muted>` + Web Audio-микшера на реальном iPhone/Android и
+  `navigator.audioSession` на конкретной версии iOS. Всё это проверено
+  только юнит-тестами, браузерным тестом Chromium на ПК и по коду.
 - Влияние микрофона зрителя на звук трансляции на реальных телефонах
   (Android Chrome и iOS Safari): живого устройства нет. Для Android вывод
   основан на коде Chromium (communication mode только при наличии

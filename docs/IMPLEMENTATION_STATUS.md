@@ -150,7 +150,9 @@ NOT TESTED, NOT IMPLEMENTED.
 | `node tests/playback-mixer.browser.mjs` (Chromium + WebRTC, RMS) | DONE — OK |
 | `cargo test --locked` | DONE — 12 passed, 1 ignored |
 | `rustfmt --check` | DONE |
-| Windows installer NSIS | DONE — см. `RELEASE_CHECKLIST.md` |
-| GitHub Release v4.0.7 | DONE — см. `RELEASE_CHECKLIST.md` |
-| CI на коммите 4.0.7 и публикация Web Viewer/Worker | DONE — см. `TEST_REPORT.md` |
+| Windows installer NSIS | DONE — `KADR_4.0.7_x64-setup.exe`, 1 574 208 байт, SHA-256 `8e6efafbb7c39e8fc048783283f3178b4b2898b2cc8b79abb72817d15b89fc02`; см. `RELEASE_CHECKLIST.md` |
+| GitHub Release v4.0.7 | DONE — https://github.com/mlotov/kadr2/releases/tag/v4.0.7 (установщик, SHA256SUMS, CHANGELOG; скачанный файл 1 574 208 байт совпал по SHA-256) |
+| CI на коммите 4.0.7 | DONE — run 50640739923 на `c4120ec`: success (JS-тесты 207/207, аудиоинтеграционный тест, сборки, Worker dry-run, `cargo check`, `cargo test` 12 passed / 1 ignored, `cargo fmt --check`) |
+| Публикация Web Viewer и Worker через CI | DONE — `Deploy Web Viewer` (50640739885) и `Deploy Signaling Server` (50640739949) success; живой `viewer.js`/`player.js`/`playback-mixer.js` содержат код 4.0.7, `/health` Worker отвечает HTTP 200 |
 | Живая проверка звука и ползунков на телефоне | NOT TESTED — нет устройств |
+| Живая проверка микрофона зрителя на Android/iOS | NOT TESTED — нет устройств; на iOS ограничение WebKit 311451 |
