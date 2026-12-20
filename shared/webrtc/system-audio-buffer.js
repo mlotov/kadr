@@ -1,29 +1,52 @@
 /* Кольцевой буфер системного звука: PCM 16 бит / 48 кГц / стерео →
    плавный поток для MediaStreamAudioDestinationNode.
 
-   Зачем отдельный модуль:
-     • WebView2 может создать AudioContext с частотой, отличной от 48 кГц
-       (например, 44.1 кГц). Тогда вход передискретизируется линейной
-       интерполяцией, а не играет с неверной скоростью.
-     • Перед началом вывода накапливается предбуфер (по умолчанию 80 мс),
-       чтобы первые блоки из Rust не вызвали «дёрганье» и щелчки.
-     • На старте после паузы и на затухании перед нехваткой данных
-       применяются линейные фейды 2–5 мс — без щелчков на стыках.
-     • Нехватка данных (underrun) и переполнение (overrun) считаются
-       честно и отдаются в диагностику.
+   Возможности:
+     • Передискретизация под частоту AudioContext (линейная интерполяция).
+     • Предбуфер с режимами: low (20–30 мс), balance (40–60 мс),
+       stability (80–120 мс), auto (адаптивный).
+     • Плавная адаптация: при underrun целевой буфер растёт, при долгой
+       стабильной работе медленно уменьшается. Без бесконечного роста
+       задержки.
+     • Компенсация рассинхронизации часов: медленная ограниченная
+       коррекция отношения частот (±0.5 %, слышимых скачков высоты нет).
+     • Фейды 2–5 мс на старте и при нехватке данных.
+     • Честный подсчёт underrun/overrun и статистика.
 
    Модуль не зависит от Web Audio API и тестируется в Node. */
 
 export const SYSTEM_AUDIO_INPUT_RATE = 48000;
 
+/* Целевые диапазоны предбуфера, мс. Это стартовые цели для проверки
+   на реальном оборудовании, а не гарантия сквозной задержки. */
+export const BUFFER_MODES = Object.freeze({
+  low: Object.freeze({ min: 20, start: 25, max: 30 }),
+  balance: Object.freeze({ min: 40, start: 50, max: 60 }),
+  stability: Object.freeze({ min: 80, start: 80, max: 120 }),
+  auto: Object.freeze({ min: 25, start: 50, max: 100 }),
+});
+
+/* Предел коррекции часов: 0.5 %. */
+export const MAX_DRIFT_CORRECTION = 0.005;
+
 function clamp(v, min, max) {
   return Math.min(max, Math.max(min, v));
 }
 
+export function normalizeBufferMode(mode) {
+  return Object.prototype.hasOwnProperty.call(BUFFER_MODES, mode) ? mode : 'stability';
+}
+
 export function normalizeSystemAudioOptions(opts = {}) {
   const o = opts || {};
+  const mode = normalizeBufferMode(o.mode);
+  const range = BUFFER_MODES[mode];
   const contextRate = clamp(Number(o.contextRate) || 48000, 8000, 192000);
-  const prebufferMs = clamp(Number.isFinite(Number(o.prebufferMs)) ? Number(o.prebufferMs) : 80, 20, 500);
+  const prebufferMs = clamp(
+    Number.isFinite(Number(o.prebufferMs)) ? Number(o.prebufferMs) : range.start,
+    20,
+    500,
+  );
   const ringMs = clamp(Number.isFinite(Number(o.ringMs)) ? Number(o.ringMs) : 200, prebufferMs + 40, 1000);
   // Фейды по требованию: 2–5 мс.
   const fadeMs = clamp(Number.isFinite(Number(o.fadeMs)) ? Number(o.fadeMs) : 3, 2, 5);
@@ -32,14 +55,18 @@ export function normalizeSystemAudioOptions(opts = {}) {
     prebufferMs,
     ringMs,
   );
-  return { inputRate: SYSTEM_AUDIO_INPUT_RATE, contextRate, prebufferMs, ringMs, fadeMs, maxBufferedMs };
+  return { inputRate: SYSTEM_AUDIO_INPUT_RATE, contextRate, prebufferMs, ringMs, fadeMs, maxBufferedMs, mode };
 }
 
 export class SystemAudioBuffer {
   constructor(options = {}) {
     this.opts = normalizeSystemAudioOptions(options);
-    const { inputRate, contextRate, prebufferMs, ringMs, fadeMs, maxBufferedMs } = this.opts;
+    const { inputRate, contextRate, prebufferMs, ringMs, fadeMs, maxBufferedMs, mode } = this.opts;
     this.capacity = Math.max(1024, Math.round((ringMs * inputRate) / 1000));
+    this.mode = mode;
+    this.rangeMs = BUFFER_MODES[mode];
+    // Текущая цель предбуфера (может расти и уменьшаться).
+    this.targetPrebufferMs = prebufferMs;
     this.prebufferFrames = Math.max(1, Math.round((prebufferMs * inputRate) / 1000));
     this.maxBufferedFrames = Math.max(this.prebufferFrames, Math.round((maxBufferedMs * inputRate) / 1000));
     // Сколько входных кадров приходится на один выходной кадр.
@@ -57,6 +84,12 @@ export class SystemAudioBuffer {
     this.overrunFrames = 0;
     this.peak = 0;
     this.totalFrames = 0;
+    // Коррекция рассинхронизации часов.
+    this.driftCorrection = 0;
+    // Адаптация цели.
+    this.adjustOutFrames = 0;
+    this.stableOutFrames = 0;
+    this.underrunsSinceAdjust = 0;
   }
 
   reset() {
@@ -69,6 +102,30 @@ export class SystemAudioBuffer {
     this.overrunFrames = 0;
     this.peak = 0;
     this.totalFrames = 0;
+    this.driftCorrection = 0;
+    this.adjustOutFrames = 0;
+    this.stableOutFrames = 0;
+    this.underrunsSinceAdjust = 0;
+  }
+
+  /* Сменить режим на ходу: цель и границы пересчитываются, данные и
+     счётчики сохраняются. */
+  setMode(mode) {
+    const m = normalizeBufferMode(mode);
+    this.mode = m;
+    this.rangeMs = BUFFER_MODES[m];
+    this.targetPrebufferMs = this.rangeMs.start;
+    this.prebufferFrames = Math.max(1, Math.round((this.targetPrebufferMs * this.opts.inputRate) / 1000));
+    this.maxBufferedFrames = Math.max(
+      this.prebufferFrames,
+      Math.round(((this.targetPrebufferMs + 60) * this.opts.inputRate) / 1000),
+    );
+    return m;
+  }
+
+  /* Текущее отношение чтения с учётом коррекции часов. */
+  effectiveRatio() {
+    return this.ratio * (1 + this.driftCorrection);
   }
 
   _dropOldest(frames) {
@@ -115,13 +172,13 @@ export class SystemAudioBuffer {
     const n = this.capacity;
     let written = 0;
     if (this.started) {
-      const ratio = this.ratio;
       const cap = n;
       for (let i = 0; i < frames; i++) {
         // Для линейной интерполяции нужны два соседних кадра.
         if (this.available < 2) {
           // Нехватка данных: остаток блока — тишина, плавно гасим хвост.
           this.underrunFrames += frames - i;
+          this.underrunsSinceAdjust += 1;
           const from = Math.max(0, i - this.fadeFrames);
           for (let k = from; k < i; k++) {
             const g = (i - k) / this.fadeFrames;
@@ -137,6 +194,7 @@ export class SystemAudioBuffer {
           this.fadeInRemaining = 0;
           break;
         }
+        const ratio = this.effectiveRatio();
         const base = Math.floor(this.readPos);
         const frac = this.readPos - base;
         const idx0 = ((base % cap) + cap) % cap;
@@ -171,7 +229,53 @@ export class SystemAudioBuffer {
       }
     }
     this.totalFrames += frames;
+    if (written > 0) this._adapt(frames);
     return written;
+  }
+
+  /* Медленная коррекция часов и цели предбуфера.
+
+     Коррекция: ошибка заполнения (available / target − 1) плавно
+     переводится в отношение частот. Шаг крошечный (не более 0.02 % за
+     блок), предел ±0.5 % — высота звука не прыгает.
+
+     Цель: after underrun растёт на 10 мс, после 5 с стабильной работы
+     уменьшается на 5 мс в границах режима. Так буфер не накапливает
+     задержку бесконечно. */
+  _adapt(frames) {
+    const targetFrames = Math.max(1, this.targetPrebufferMs * this.opts.inputRate / 1000);
+    const fill = this.available / targetFrames;
+    const err = clamp(fill - 1, -1, 1);
+    const step = clamp(err * 0.0002, -0.0002, 0.0002);
+    this.driftCorrection = clamp(this.driftCorrection + step, -MAX_DRIFT_CORRECTION, MAX_DRIFT_CORRECTION);
+
+    this.adjustOutFrames += frames;
+    const perSecond = this.opts.contextRate;
+    if (this.adjustOutFrames >= perSecond) {
+      this.adjustOutFrames = 0;
+      const range = this.rangeMs;
+      if (this.underrunsSinceAdjust > 0) {
+        this._setTargetMs(this.targetPrebufferMs + 10); // не ниже текущего, вверх
+        this.stableOutFrames = 0;
+      } else {
+        this.stableOutFrames += perSecond;
+        if (this.stableOutFrames >= perSecond * 5 && this.targetPrebufferMs > range.min) {
+          this._setTargetMs(this.targetPrebufferMs - 5); // стабильно — уменьшаем
+          this.stableOutFrames = 0;
+        }
+      }
+      this.underrunsSinceAdjust = 0;
+    }
+  }
+
+  _setTargetMs(ms) {
+    const range = this.rangeMs;
+    const next = clamp(ms, range.min, range.max);
+    if (next === this.targetPrebufferMs) return;
+    this.targetPrebufferMs = next;
+    this.prebufferFrames = Math.max(1, Math.round((next * this.opts.inputRate) / 1000));
+    const maxMs = Math.min(this.opts.ringMs, next + 60);
+    this.maxBufferedFrames = Math.max(this.prebufferFrames, Math.round((maxMs * this.opts.inputRate) / 1000));
   }
 
   /* Снимок статистики за интервал; peak сбрасывается. */
@@ -189,6 +293,9 @@ export class SystemAudioBuffer {
       inputRate: this.opts.inputRate,
       resampled: this.resampled,
       prebufferMs: this.opts.prebufferMs,
+      targetPrebufferMs: this.targetPrebufferMs,
+      mode: this.mode,
+      driftPpm: Math.round(this.driftCorrection * 1e6),
       fadeMs: this.opts.fadeMs,
       started: this.started,
     };

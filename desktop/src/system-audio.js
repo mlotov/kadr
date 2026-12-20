@@ -7,12 +7,15 @@
    поэтому звук самого Kadr (включая голос зрителя) в трансляцию не попадает. */
 
 import { invoke, isTauri } from './tauri.js';
+import { peakDb, rmsDb, isClipping } from '../shared/audio/levels.js';
 
 export const SYSTEM_AUDIO_FORMAT = 'PCM 16 бит, 48 кГц, стерео';
 export const SYSTEM_AUDIO_SOURCE = 'WASAPI process loopback (весь ПК, кроме Kadr)';
-// Предбуфер AudioWorklet: накапливаем не меньше 80 мс, прежде чем отдавать
-// звук в MediaStreamTrack (защита от «дёрганья» на старте и после пауз).
-export const SYSTEM_AUDIO_PREBUFFER_MS = 80;
+// Предбуфер AudioWorklet. Режим auto: старт 50 мс, рост при нехватке
+// данных и медленное уменьшение при стабильной работе. Границы и логика —
+// в shared/webrtc/system-audio-buffer.js.
+export const SYSTEM_AUDIO_MODE = 'auto';
+export const SYSTEM_AUDIO_PREBUFFER_MS = 50;
 export const SYSTEM_AUDIO_RING_MS = 200;
 export const SYSTEM_AUDIO_FADE_MS = 3;
 
@@ -73,6 +76,12 @@ export class NativeSystemAudio {
       levelDb: -120, underruns: 0, overruns: 0, bufferedMs: 0,
       contextRate: 0, resampled: false, prebufferMs: SYSTEM_AUDIO_PREBUFFER_MS,
     };
+    // Аудиомикшер: громкость и mute системного звука.
+    this.gain = null;
+    this.analyser = null;
+    this.levelBuf = null;
+    this.volume = 1;
+    this.muted = false;
     this.starting = false;
   }
 
@@ -106,6 +115,7 @@ export class NativeSystemAudio {
         processorOptions: {
           inputRate: 48000,
           contextRate,
+          mode: SYSTEM_AUDIO_MODE,
           prebufferMs: SYSTEM_AUDIO_PREBUFFER_MS,
           ringMs: SYSTEM_AUDIO_RING_MS,
           fadeMs: SYSTEM_AUDIO_FADE_MS,
@@ -114,8 +124,18 @@ export class NativeSystemAudio {
       this.node = node;
       const dest = ctx.createMediaStreamDestination();
       this.dest = dest;
-      // В динамики НЕ подключаем: звук уходит только в WebRTC-трек.
-      node.connect(dest);
+      // Регулятор громкости и анализатор уровня. В динамики НЕ подключаем:
+      // звук уходит только в WebRTC-трек.
+      const gain = ctx.createGain();
+      const analyser = ctx.createAnalyser();
+      analyser.fftSize = 1024;
+      this.gain = gain;
+      this.analyser = analyser;
+      this.levelBuf = new Float32Array(analyser.fftSize);
+      this.applyVolume();
+      node.connect(gain);
+      gain.connect(analyser);
+      analyser.connect(dest);
       const track = dest.stream.getAudioTracks()[0];
       if (!track) throw new Error('Не удалось создать аудиодорожку системного звука.');
       try { track.contentHint = 'music'; } catch { /* необязательно */ }
@@ -132,6 +152,9 @@ export class NativeSystemAudio {
           contextRate: Number(msg.contextRate) || 0,
           resampled: msg.resampled === true,
           prebufferMs: Number(msg.prebufferMs) || SYSTEM_AUDIO_PREBUFFER_MS,
+          targetPrebufferMs: Number(msg.targetPrebufferMs) || 0,
+          mode: String(msg.mode || SYSTEM_AUDIO_MODE),
+          driftPpm: Number(msg.driftPpm) || 0,
         };
         try { this.onStats({ ...this.stats }); } catch { /* необязательно */ }
       };
@@ -207,9 +230,48 @@ export class NativeSystemAudio {
     if (ctx) {
       try { await ctx.close(); } catch { /* уже */ }
     }
+    this.gain = null;
+    this.analyser = null;
+    this.levelBuf = null;
     this.stats = {
       levelDb: -120, underruns: 0, overruns: 0, bufferedMs: 0,
       contextRate: 0, resampled: false, prebufferMs: SYSTEM_AUDIO_PREBUFFER_MS,
     };
+  }
+
+  /* Громкость системного звука 0…1. Влияет только на то, что уходит
+     зрителям, и не трогает локальное воспроизведение других программ. */
+  setVolume(v) {
+    const n = Number(v);
+    this.volume = Number.isFinite(n) ? Math.max(0, Math.min(1, n)) : 1;
+    this.applyVolume();
+    return this.volume;
+  }
+
+  setMuted(muted) {
+    this.muted = muted === true;
+    this.applyVolume();
+    return this.muted;
+  }
+
+  applyVolume() {
+    if (!this.gain) return;
+    try {
+      this.gain.gain.value = this.muted ? 0 : this.volume;
+    } catch { /* контекст закрыт */ }
+  }
+
+  /* Текущие уровни для индикаторов: пик, RMS и клиппинг. */
+  levels() {
+    if (!this.analyser || !this.levelBuf) {
+      return { levelDb: -120, rmsDb: -120, clipping: false };
+    }
+    try {
+      this.analyser.getFloatTimeDomainData(this.levelBuf);
+      const p = peakDb(this.levelBuf);
+      return { levelDb: p, rmsDb: rmsDb(this.levelBuf), clipping: isClipping(this.levelBuf) && !this.muted };
+    } catch {
+      return { levelDb: -120, rmsDb: -120, clipping: false };
+    }
   }
 }

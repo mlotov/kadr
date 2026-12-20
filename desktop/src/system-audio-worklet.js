@@ -12,6 +12,7 @@ class SystemAudioProcessor extends AudioWorkletProcessor {
     const o = (options && options.processorOptions) || {};
     this.buf = new SystemAudioBuffer({
       contextRate: o.contextRate || sampleRate || 48000,
+      mode: o.mode,
       prebufferMs: o.prebufferMs,
       ringMs: o.ringMs,
       fadeMs: o.fadeMs,

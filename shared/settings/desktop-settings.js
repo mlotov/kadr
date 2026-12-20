@@ -26,6 +26,8 @@ export function defaultSettings(buildConfig = {}) {
     echoCancellation: true,
     autoGainControl: true,
     systemAudio: true,
+    screenAudioVolume: 1,          // громкость системного звука для зрителей
+    screenAudioMuted: false,
     viewerMicEnabled: true,       // ведущий по умолчанию принимает микрофон зрителя
     sourceId: '',
   };
@@ -52,6 +54,8 @@ export function normalizeStoredSettings(raw, base) {
   if (typeof raw.echoCancellation === 'boolean') out.echoCancellation = raw.echoCancellation;
   if (typeof raw.autoGainControl === 'boolean') out.autoGainControl = raw.autoGainControl;
   if (typeof raw.systemAudio === 'boolean') out.systemAudio = raw.systemAudio;
+  if (Number.isFinite(raw.screenAudioVolume)) out.screenAudioVolume = Math.max(0, Math.min(1, Number(raw.screenAudioVolume)));
+  if (typeof raw.screenAudioMuted === 'boolean') out.screenAudioMuted = raw.screenAudioMuted;
   if (typeof raw.viewerMicEnabled === 'boolean') out.viewerMicEnabled = raw.viewerMicEnabled;
   if (typeof raw.sourceId === 'string') out.sourceId = raw.sourceId.slice(0, 200);
   return out;
@@ -75,6 +79,8 @@ export function serializeSettings(settings) {
     echoCancellation: settings.echoCancellation !== false,
     autoGainControl: settings.autoGainControl !== false,
     systemAudio: !!settings.systemAudio,
+    screenAudioVolume: Number.isFinite(Number(settings.screenAudioVolume)) ? Math.max(0, Math.min(1, Number(settings.screenAudioVolume))) : 1,
+    screenAudioMuted: settings.screenAudioMuted === true,
     viewerMicEnabled: settings.viewerMicEnabled !== false,
     sourceId: settings.sourceId || '',
   };

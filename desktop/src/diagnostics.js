@@ -243,7 +243,10 @@ export async function runDiagnostics({ signalingBaseUrl = '', viewerBaseUrl = ''
     if (active) {
       const db = Number(d.screenAudioLevelDb);
       parts.push('уровень ' + (Number.isFinite(db) ? db.toFixed(1) : '-120.0') + ' dBFS');
-      parts.push('буфер ' + (Number(d.screenAudioBufferedMs) || 0) + ' мс (предбуфер ' + (Number(d.screenAudioPrebufferMs) || 80) + ' мс)');
+      const target = Number(d.screenAudioTargetPrebufferMs) || Number(d.screenAudioPrebufferMs) || 50;
+      const modeName = { low: 'низкая задержка', balance: 'баланс', stability: 'устойчивость', auto: 'авто' }[d.screenAudioMode] || 'авто';
+      parts.push('буфер ' + (Number(d.screenAudioBufferedMs) || 0) + ' мс (цель ' + target + ' мс, режим: ' + modeName + ')');
+      if (Number(d.screenAudioDriftPpm)) parts.push('коррекция часов ' + (Number(d.screenAudioDriftPpm) / 1000).toFixed(2) + ' ‰');
       parts.push('недобор ' + (Number(d.screenAudioUnderruns) || 0) + ', переполнение ' + (Number(d.screenAudioOverruns) || 0));
       const rate = Number(d.screenAudioContextRate) || 0;
       if (rate > 0) {

@@ -221,6 +221,15 @@ input[type="checkbox"] { width: 16px; height: 16px; flex: none; margin: 0; accen
 .status[data-kind="error"] { border-color: #553333; background: #2c1c1e; color: #ffbaba; }
 .status[data-kind="error"] .status-dot { background: var(--err); }
 @keyframes pulse { 50% { opacity: .42; } }
+/* Аудиомикшер: громкость и индикатор уровня. */
+.mixer-row { display: flex; align-items: flex-end; gap: 12px; margin-top: 10px; }
+.mixer-row .field.grow { flex: 1; }
+.meter { position: relative; height: 8px; margin-top: 8px; overflow: hidden; border: 1px solid var(--border); border-radius: 999px; background: #14171c; }
+.meter-fill { display: block; width: 0; height: 100%; border-radius: inherit; background: linear-gradient(90deg, #3f9e6d 0%, #b6a53f 72%, #c4544c 100%); transition: width 90ms linear; }
+.meter-fill[data-hot="1"] { background: #c4544c; }
+.meter-scale { display: flex; justify-content: space-between; gap: 8px; margin-top: 4px; font-size: 11px; color: var(--muted); }
+.meter-scale .clip { color: var(--err); font-weight: 600; }
+
 .notice { margin-top: 10px; padding: 10px 12px; border: 1px solid var(--border); border-radius: 10px; font-size: 12px; line-height: 1.5; }
 .notice.warn { border-color: #5b4b2b; background: #282319; color: #ead49f; }
 .notice.ok { border-color: #2b4938; background: #18251d; color: #b9e8c9; }

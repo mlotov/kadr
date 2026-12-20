@@ -176,6 +176,23 @@
             <option value="off">Выключен</option>
           </select>
         </label>
+        <div id="screenAudioMixer" class="mixer-row">
+          <label class="field grow">
+            <span>Громкость звука экрана</span>
+            <input id="screenAudioVolume" type="range" min="0" max="1" step="0.05" value="1">
+          </label>
+          <label class="check compact">
+            <input id="screenAudioMute" type="checkbox">
+            <span>Без звука</span>
+          </label>
+        </div>
+        <div class="meter" role="img" aria-label="Уровень системного звука">
+          <span id="screenAudioMeter" class="meter-fill"></span>
+        </div>
+        <div class="meter-scale">
+          <span id="screenAudioLevelText">Уровень: нет данных</span>
+          <span id="screenAudioClip" class="clip" hidden>перегрузка</span>
+        </div>
         <div id="screenAudioWarn" class="notice warn" hidden></div>
         <p class="hint">
           Звук самого Kadr, включая голос зрителя, в трансляцию не попадает:

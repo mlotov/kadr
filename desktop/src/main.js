@@ -4,6 +4,7 @@
 import { BUILD_CONFIG } from './config.js';
 import { RESOLUTIONS, FPS_OPTIONS, bitrateFor } from '../shared/constants/index.js';
 import { bpsToMbps, mbpsToBps } from '../shared/units/bitrate.js';
+import { meterPosition } from '../shared/audio/levels.js';
 import { PRESETS, presetSettings, matchPreset, isPresetId } from '../shared/video/presets.js';
 import { normalizeSignalingBase } from '../shared/protocol/signaling.js';
 import { normalizeBaseUrl } from '../shared/protocol/invite.js';
@@ -71,6 +72,11 @@ const el = {
   autoGainControl: $('autoGainControl'),
   screenAudioMode: $('screenAudioMode'),
   screenAudioWarn: $('screenAudioWarn'),
+  screenAudioVolume: $('screenAudioVolume'),
+  screenAudioMute: $('screenAudioMute'),
+  screenAudioMeter: $('screenAudioMeter'),
+  screenAudioLevelText: $('screenAudioLevelText'),
+  screenAudioClip: $('screenAudioClip'),
   viewerMicEnabled: $('viewerMicEnabled'),
 
   watchLinkInput: $('watchLinkInput'),
@@ -244,6 +250,8 @@ function applySettingsToControls() {
   el.autoGainControl.checked = settings.autoGainControl !== false;
   el.screenAudioMode.value = settings.systemAudio === false ? 'off' : 'system';
   if (!systemAudioSupport.supported) el.screenAudioMode.value = 'off';
+  el.screenAudioVolume.value = String(settings.screenAudioVolume ?? 1);
+  el.screenAudioMute.checked = settings.screenAudioMuted === true;
   el.viewerMicEnabled.checked = settings.viewerMicEnabled !== false;
   syncMicControls();
 }
@@ -516,6 +524,25 @@ function formatDiag(d) {
   };
 }
 
+/* Индикатор уровня системного звука для аудиомикшера. */
+function renderScreenAudioMixer() {
+  if (!el.screenAudioMeter) return;
+  const on = host.active && systemAudioSupport.supported;
+  const levels = on ? host.getScreenAudioLevels() : { levelDb: -120, rmsDb: -120, clipping: false };
+  const db = Number(levels.levelDb);
+  const pos = meterPosition(db);
+  el.screenAudioMeter.style.width = `${Math.round(pos * 100)}%`;
+  el.screenAudioMeter.dataset.hot = pos > 0.9 ? '1' : '0';
+  if (el.screenAudioLevelText) {
+    el.screenAudioLevelText.textContent = on
+      ? `Уровень: ${Number.isFinite(db) && db > -120 ? db.toFixed(0) + ' dBFS' : 'тишина'}`
+      : 'Уровень: нет данных';
+  }
+  if (el.screenAudioClip) el.screenAudioClip.hidden = !levels.clipping;
+  if (el.screenAudioVolume) el.screenAudioVolume.disabled = !on;
+  if (el.screenAudioMute) el.screenAudioMute.disabled = !on;
+}
+
 function renderDiagnostics(d) {
   const values = formatDiag(d);
   for (const id of DIAG_IDS) el[id].textContent = values[id];
@@ -618,6 +645,8 @@ function renderHost() {
   el.echoCancellation.disabled = !settings.micEnabled;
   el.autoGainControl.disabled = !settings.micEnabled;
   el.screenAudioMode.disabled = !systemAudioSupport.supported;
+  el.screenAudioVolume.disabled = !systemAudioSupport.supported;
+  el.screenAudioMute.disabled = !systemAudioSupport.supported;
   el.viewerMicEnabled.disabled = false;
   el.btnRefreshDevices.disabled = false;
   el.btnRefreshSources.disabled = false;
@@ -662,6 +691,7 @@ function renderHost() {
     el.viewerCount.textContent = `${connected} в эфире · ${viewers.length} из ${room.maxViewers}`;
     renderViewers(viewers, room.maxViewers);
     renderDiagnostics(host.getDiagnostics());
+    renderScreenAudioMixer();
   } else {
     renderedInviteKey = '';
     el.viewerCount.textContent = '';
@@ -717,6 +747,7 @@ function onHostEvent(type, payload) {
       break;
     case 'diag':
       if (host.active && payload) renderDiagnostics(payload);
+      renderScreenAudioMixer();
       break;
     case 'progress':
       renderStartup(payload);
@@ -1535,6 +1566,18 @@ function bind() {
   el.noiseSuppression.addEventListener('change', onMicProcessing);
   el.echoCancellation.addEventListener('change', onMicProcessing);
   el.autoGainControl.addEventListener('change', onMicProcessing);
+  el.screenAudioVolume.addEventListener('input', () => {
+    settings.screenAudioVolume = Math.max(0, Math.min(1, Number(el.screenAudioVolume.value)));
+    if (host.active) host.setScreenAudioVolume(settings.screenAudioVolume);
+    persist();
+  });
+  el.screenAudioVolume.addEventListener('change', () => renderScreenAudioMixer());
+  el.screenAudioMute.addEventListener('change', () => {
+    settings.screenAudioMuted = el.screenAudioMute.checked;
+    if (host.active) host.setScreenAudioMuted(settings.screenAudioMuted);
+    persist();
+    renderScreenAudioMixer();
+  });
   el.screenAudioMode.addEventListener('change', () => {
     const want = el.screenAudioMode.value === 'system';
     settings.systemAudio = want;

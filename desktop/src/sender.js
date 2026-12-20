@@ -149,6 +149,9 @@ export class HostSession {
     this.relayOnly = false;
     this.budgetNote = '';
     this.budgetState = 'unknown';
+    // Аудиомикшер системного звука.
+    this.screenAudioVolume = 1;
+    this.screenAudioMuted = false;
     // Явный общий лимит исходящего канала (0 = не задан).
     this.maxUplinkBps = 0;
     // Обработчик "ended" привязывается один раз к экземпляру: без этого
@@ -212,6 +215,9 @@ export class HostSession {
     this.allowViewerQuality = settings.allowViewerQuality !== false;
     this.contentHint = CONTENT_HINTS.includes(settings.contentHint) ? settings.contentHint : 'detail';
     this.maxBitrate = Number.isFinite(Number(settings.maxBitrate)) ? Math.max(0, Number(settings.maxBitrate)) : 0;
+    this.screenAudioVolume = Number.isFinite(Number(settings.screenAudioVolume))
+      ? Math.max(0, Math.min(1, Number(settings.screenAudioVolume))) : 1;
+    this.screenAudioMuted = settings.screenAudioMuted === true;
     // По умолчанию голос зрителя слышен (с предупреждением про эхо на одном ПК).
     this.viewerMicEnabled = settings.viewerMicEnabled !== false;
     this.micProcessing = {
@@ -798,6 +804,10 @@ export class HostSession {
       const track = await this.audioCapture.start();
       if (this.closing || this.destroyed) { await this.stopScreenAudio(); return; }
       this.screenAudioTrack = track;
+      if (this.audioCapture) {
+        this.audioCapture.setVolume(this.screenAudioVolume);
+        this.audioCapture.setMuted(this.screenAudioMuted);
+      }
       this.screenAudioInfo.active = true;
       const live = this.audioCapture.startStatus || {};
       this.screenAudioInfo.source = live.source || st.source || SYSTEM_AUDIO_SOURCE;
@@ -883,6 +893,29 @@ export class HostSession {
     if (this.screenAudioInfo) this.screenAudioInfo.enabled = true;
     this.emit('state');
     return { ok: true };
+  }
+
+  /* Громкость системного звука для зрителей (аудиомикшер). */
+  setScreenAudioVolume(v) {
+    const n = Number(v);
+    this.screenAudioVolume = Number.isFinite(n) ? Math.max(0, Math.min(1, n)) : 1;
+    if (this.audioCapture) this.audioCapture.setVolume(this.screenAudioVolume);
+    this.emit('state');
+    return this.screenAudioVolume;
+  }
+
+  /* Mute системного звука: громкость 0 без потери маршрута и настроек. */
+  setScreenAudioMuted(muted) {
+    this.screenAudioMuted = muted === true;
+    if (this.audioCapture) this.audioCapture.setMuted(this.screenAudioMuted);
+    this.emit('state');
+    return this.screenAudioMuted;
+  }
+
+  /* Уровни для индикаторов: пик, RMS, клиппинг. */
+  getScreenAudioLevels() {
+    if (!this.audioCapture) return { levelDb: -120, rmsDb: -120, clipping: false };
+    try { return this.audioCapture.levels(); } catch { return { levelDb: -120, rmsDb: -120, clipping: false }; }
   }
 
   /* Обработка микрофона на ходу: шумоподавление, эхоподавление, АРУ.
@@ -1073,6 +1106,11 @@ export class HostSession {
       screenAudioSource: audio ? audio.source : '',
       screenAudioFormat: audio ? audio.format : SYSTEM_AUDIO_FORMAT,
       screenAudioLevelDb: audio && Number.isFinite(audio.levelDb) ? audio.levelDb : -120,
+      screenAudioTargetPrebufferMs: (audio && audio.targetPrebufferMs) || 0,
+      screenAudioMode: (audio && audio.mode) || 'auto',
+      screenAudioDriftPpm: (audio && audio.driftPpm) || 0,
+      screenAudioVolume: this.screenAudioVolume,
+      screenAudioMuted: this.screenAudioMuted,
       screenAudioError: audio ? audio.error : '',
       screenAudioReconnects: audio ? (Number(audio.reconnects) || 0) : 0,
       screenAudioUnderruns: audio ? (Number(audio.underruns) || 0) : 0,
