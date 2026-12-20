@@ -1,4 +1,4 @@
-# Состояние реализации КАДР 4.0.5
+# Состояние реализации КАДР 4.0.6
 
 Обновляется после каждого этапа. Статусы: DONE, PARTIAL, BLOCKED,
 NOT TESTED, NOT IMPLEMENTED.
@@ -62,6 +62,22 @@ NOT TESTED, NOT IMPLEMENTED.
 | Глобальный выключатель микрофонов зрителей сохраняет персональный mute | DONE | тесты |
 | Автоматическая адаптация зрителя выше 60 к/с | NOT IMPLEMENTED | `deviceMaxFps: 60`; 90/120 — только ручной выбор ведущего |
 
+## Версия 4.0.6 — микрофон зрителя без режима звонка
+
+| Пункт | Статус | Примечание |
+|-------|--------|------------|
+| Сырой захват микрофона: все три системные обработки выключены по умолчанию | DONE | `buildRawMicConstraints`, `openMicStream`; тесты |
+| Системное эхоподавление — отдельный явный флаг, по умолчанию выключен | DONE | `index.html`, ключ настроек `kadr-viewer-mic-audio-v2`; тест разметки |
+| Своя обработка: ФВЧ 90 Гц + шумовой гейт/экспандер + АРУ | DONE (код, юнит-тесты); качество на реальных устройствах NOT TESTED | `software-mic-processing.js`, `mic-chain.js` |
+| AudioWorklet `kadr-mic` через Blob URL; запасной путь `DynamicsCompressor`; сырая дорожка при отсутствии Web Audio | DONE | тесты реального ворклета и обоих запасных путей |
+| `AudioContext` создаётся/запускается синхронно в жесте до `getUserMedia` | DONE | тест: один контекст, `resume()` до await, закрытие при сбое |
+| Закрытие цепочки/контекста при выключении, смене настроек, ошибке и конце сессии | DONE | `releaseMicCapture`, `discardMicCapture`, `endSessionCleanup` |
+| UI: пометки «в приложении» / «системное», пояснение про режим звонка, предупреждение для iOS | DONE | `viewer.js`, `mobile-ui.js`, `index.html` |
+| Android: сырой захват не включает communication mode | DONE по коду Chromium и юнит-тестам; живой замер NOT TESTED | Chromium: communication mode только при `effects() != NO_EFFECTS` |
+| iOS Safari: ухудшение воспроизведения при активном микрофоне | BLOCKED — ограничение WebKit 311451, средствами страницы не обходится | честное предупреждение в UI |
+| Реальная проверка на телефонах Android/iOS и двух устройствах | NOT TESTED | нет второго устройства и телефона |
+| Rust: `rustfmt --check` | DONE | отформатированы `audio_loopback.rs`, `firewall.rs`, `lib.rs`, `setup.rs` |
+
 ## Что остаётся не реализованным
 
 | Пункт | Статус |
@@ -73,10 +89,11 @@ NOT TESTED, NOT IMPLEMENTED.
 | Захват звука отдельного процесса | NOT IMPLEMENTED |
 | Native Video Engine (WGC + D3D11 + Media Foundation) | NOT IMPLEMENTED |
 | Аппаратное ускорение кодеков (NVENC/QuickSync/AMF) | NOT IMPLEMENTED (не гарантируется) |
-| Cloudflare kadr2-signaling / kadr2-viewer | BLOCKED — нет авторизации Cloudflare |
+| Cloudflare kadr2-signaling / kadr2-viewer | DONE через GitHub Actions (`deploy-signaling.yml`, `deploy-web.yml`): Worker `screen-share-signaling.daglydagly.workers.dev`, Pages `screen-share-bax.pages.dev`; имена проектов `screen-share*`, не `kadr2-*` |
 | Интеграционные тесты WebRTC/аудио | NOT TESTED (нужны браузер и два устройства) |
 | Проверка сети по сценариям A–F | NOT TESTED |
 | Реальная проверка новых разрешений, 90/120 Гц, кодеков и голоса зрителей | NOT TESTED |
+| Реальная проверка микрофона зрителя на Android/iOS | NOT TESTED; на iOS действует ограничение WebKit 311451 |
 
 ## Сборка и релиз 4.0.5
 
@@ -88,3 +105,16 @@ NOT TESTED, NOT IMPLEMENTED.
 | `cargo test --locked` | DONE — 12 passed, 1 ignored |
 | Windows installer NSIS | DONE — см. `RELEASE_CHECKLIST.md` |
 | GitHub Release v4.0.5 | см. `RELEASE_CHECKLIST.md` |
+
+## Сборка и релиз 4.0.6
+
+| Пункт | Статус |
+|-------|--------|
+| Версия 4.0.6 во всех файлах | DONE |
+| Документация (README, CHANGELOG, план, статус, архитектура, тесты, производительность, чек-лист) | DONE |
+| `node --test --test-reporter=tap "tests/*.test.mjs"` | DONE — 196/196 |
+| `cargo test --locked` | DONE — 12 passed, 1 ignored |
+| `rustfmt --check` | DONE |
+| Windows installer NSIS | DONE — см. `RELEASE_CHECKLIST.md` |
+| GitHub Release v4.0.6 | см. `RELEASE_CHECKLIST.md` |
+| Публикация Web Viewer через CI | см. `RELEASE_CHECKLIST.md` |

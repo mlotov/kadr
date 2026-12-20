@@ -1,4 +1,4 @@
-# Архитектура КАДР 4.0.5
+# Архитектура КАДР 4.0.6
 
 ## Общая схема
 
@@ -31,9 +31,11 @@ Desktop (Tauri 2 + Rust + WebView2)          Web Viewer (браузер)
 | `desktop/src/system-audio.js` | нативный системный звук (WASAPI → AudioWorklet) |
 | `desktop/src/mic-mixer.js` | микшер микрофона: громкость, mute, индикатор уровня (4.0.3) |
 | `desktop/src-tauri/src/audio_loopback.rs` | захват системного звука в Rust |
-| `web-viewer/src/viewer.js` | точка входа зрителя |
+| `web-viewer/src/viewer.js` | точка входа зрителя, захват и отправка микрофона |
+| `web-viewer/src/mic-chain.js` | Web Audio-цепочка микрофона зрителя: ФВЧ, AudioWorklet/компрессор, предзапуск AudioContext (4.0.6) |
 | `web-viewer/src/webrtc.js` | ViewerPeer: приём, порядок кодеков из offer, статистика |
 | `web-viewer/src/mobile-ui.js` | интерфейс и диагностика Web Viewer |
+| `shared/audio/software-mic-processing.js` | сырые ограничения захвата и DSP (гейт + АРУ) для микрофона зрителя (4.0.6) |
 | `shared/protocol/adaptive.js` | адаптация качества с гистерезисом |
 | `shared/protocol/control.js` | сообщения DataChannel |
 | `shared/webrtc/outbound-budget.js` | бюджет исходящего видео |
@@ -131,6 +133,30 @@ Desktop (Tauri 2 + Rust + WebView2)          Web Viewer (браузер)
   каждого зрителя свои `voiceVolume` и `voiceMuted`; глобальный
   `setViewerMicEnabled` их не сбрасывает. Настройки не покидают ПК
   ведущего и на других зрителей не влияют.
+- **Захват микрофона зрителя (4.0.6, подход Discord).** Системная
+  обработка браузера по умолчанию не запрашивается:
+  `echoCancellation/noiseSuppression/autoGainControl: false`. Причина:
+  при включённых эффектах Chromium на Android переводит ввод в
+  `AAUDIO_INPUT_PRESET_VOICE_COMMUNICATION`, а вывод — в
+  `AAUDIO_USAGE_VOICE_COMMUNICATION` (communication mode), iOS Safari
+  включает VoiceProcessingIO; из-за этого деградирует и воспроизведение
+  трансляции. Без эффектов Android остаётся на медиа-пути.
+  Своя обработка: `MediaStreamAudioSourceNode` → `BiquadFilter`
+  (ФВЧ 90 Гц) → `AudioWorkletNode('kadr-mic')` (шумовой гейт/экспандер
+  + медленная АРУ, ограничение ±1) → `MediaStreamAudioDestinationNode`;
+  обработанная дорожка уходит в тот же transceiver через `replaceTrack`.
+  Запасные пути: при недоступном AudioWorklet — `DynamicsCompressor` +
+  ФВЧ; при недоступном Web Audio — сырая дорожка. `AudioContext`
+  создаётся и запускается синхронно в жесте пользователя до ожидания
+  `getUserMedia`, чтобы Safari не оставил его приостановленным.
+  Системное эхоподавление остаётся явным выбором пользователя (для
+  громкой связи без наушников) и может вернуть режим звонка на телефоне.
+  На iOS ограничение WebKit 311451 (ухудшение вывода при любом активном
+  захвате) остаётся; в UI показывается предупреждение.
+- **Cloudflare:** Worker сигнализации и Web Viewer публикуются через
+  GitHub Actions при push в `main` (`deploy-signaling.yml`,
+  `deploy-web.yml`): Worker `screen-share-signaling`, Pages-проект
+  `screen-share` (адреса задаются переменной `SS_SIGNALING_URL`).
 
 ## Ограничения текущей реализации
 
@@ -142,3 +168,6 @@ Desktop (Tauri 2 + Rust + WebView2)          Web Viewer (браузер)
   каждый PeerConnection кодирует сам.
 - Ducking и захват звука отдельного процесса не реализованы.
 - Нативный видеодвижок (WGC/D3D11/Media Foundation) не реализован.
+- На iOS Safari активный захват микрофона по-прежнему может ухудшать
+  воспроизведение (ограничение WebKit, не обходится средствами страницы).
+- Качество программного гейта/АРУ на реальных устройствах не измерялось.

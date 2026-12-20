@@ -1,4 +1,4 @@
-# Развёртывание КАДР 4.0.0
+# Развёртывание КАДР 4.0.6
 
 ## Сервер сигнализации
 
@@ -37,11 +37,29 @@ cd desktop && npx tauri build --bundles nsis
 
 Если адреса не заданы, пользователь указывает их в настройках.
 
+## Автоматическая публикация (GitHub Actions)
+
+При push в `main` запускаются два workflow:
+
+- `Deploy Signaling Server (Cloudflare Workers)` — `signaling-server`,
+  публикует Worker (deploy-signaling.yml);
+- `Deploy Web Viewer (Cloudflare Pages)` — собирает `web-viewer/dist` с
+  `SS_SIGNALING_URL` из переменной репозитория и публикует Pages-проект
+  `screen-share` (deploy-web.yml).
+
+Нужны секреты репозитория `CLOUDFLARE_API_TOKEN`, `CLOUDFLARE_ACCOUNT_ID`
+и переменная `SS_SIGNALING_URL`. Фактические адреса на 4.0.6:
+https://screen-share-signaling.daglydagly.workers.dev (Worker) и
+https://screen-share-bax.pages.dev (Web Viewer). Имена проектов
+`screen-share` / `screen-share-signaling` исторические (не `kadr2-*`);
+старая инфраструктура `mlotov/kadr` не изменялась.
+
 ## Состояние для этой версии
 
-Ресурсы `kadr2-signaling` и `kadr2-viewer` **не созданы**: в сессии не
-было авторизации Cloudflare. Старая инфраструктура `mlotov/kadr` не
-изменялась. Установщик по умолчанию не содержит адресов.
+Локальный установщик по умолчанию не содержит адресов: их указывают в
+настройках приложения либо собирают с `SS_SIGNALING_URL` и `SS_VIEWER_URL`.
+Web Viewer, опубликованный через CI, содержит адрес Worker сигнализации из
+переменной репозитория.
 
 ## Совместимость
 

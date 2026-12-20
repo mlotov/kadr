@@ -1,4 +1,4 @@
-# Отчёт о тестировании КАДР 4.0.5
+# Отчёт о тестировании КАДР 4.0.6
 
 Дата: 20 декабря 2026.
 Окружение: Windows 11 x64, Node.js 26.13.0, Rust 1.100.1
@@ -12,11 +12,30 @@
 node --test "tests/*.test.mjs"
 ```
 
-Результат: **185 тестов, 185 пройдено, 0 провалено.**
+Результат: **196 тестов, 196 пройдено, 0 провалено.**
 
-Хронология: 123 (3.1.4) → 145 (4.0.0) → 169 (4.0.4) → **185 (4.0.5)**.
+Хронология: 123 (3.1.4) → 145 (4.0.0) → 169 (4.0.4) → 185 (4.0.5) →
+**196 (4.0.6)**.
 
-### Новые тесты 4.0.5 (`tests/v405-features.test.mjs`, 16 тестов)
+### Новые тесты 4.0.6 (`tests/mic-software-processing.test.mjs`, 11 тестов)
+
+| Группа | Что проверяется |
+|--------|-----------------|
+| Сырой захват | `buildRawMicConstraints()` по умолчанию: `echoCancellation/noiseSuppression/autoGainControl` — `false`, моно/48 кГц как `ideal`, без `deviceId` |
+| Явное эхоподавление и откат | `browserEcho: true` включает только `echoCancellation`; `deviceId` сохраняется как `exact`; `relaxedMicConstraints` снимает только частоту/каналы и не включает обработку тайно |
+| Шумовой гейт | тихий шум (-66 dBFS) ослабляется, громкий сигнал проходит; без шумоподавления сигнал не глохнет |
+| АРУ | тихий сигнал усиливается за 2 с, выход ограничен ±1, `NaN` не ломает состояние |
+| AudioWorklet | реальный исходник `micWorkletSource()` загружается в поддельный `AudioWorkletGlobalScope`, регистрирует `kadr-mic`, обрабатывает блоки, пустой вход даёт тишину, команда `stop` завершает процессор |
+| Web Audio-цепочка | сырой поток → `BiquadFilter` (ФВЧ 90 Гц) → ворклет → `MediaStreamAudioDestinationNode`; в графе нет вывода в динамики; Blob URL отзывается; параметры `processorOptions` доходят |
+| Запасные пути | без AudioWorklet — `DynamicsCompressor` (порог -28 дБ, ratio 4); без Web Audio — `null` (сырая дорожка); поток без дорожек — `null` |
+| AudioContext и жест | `primeMicAudioContext()` вызывает `resume()` синхронно; цепочка переиспользует готовый контекст (второй не создаётся); при сбое/пустом потоке контекст закрывается; `cleanup()` закрывает один раз |
+| UI и регрессия | флажок `micEchoCancellation` в `index.html` не имеет `checked`; `viewer.js` использует ключ `kadr-viewer-mic-audio-v2`, `buildRawMicConstraints` и `createSoftwareMicChain`, но не `buildMicConstraints` |
+
+Ранее существовавшие тесты 4.0.4 (`tests/mic-audio-fix.test.mjs`) не
+удалялись и не ослаблялись: стерео Opus, откат ограничений и
+предупреждения платформ по-прежнему проверяются.
+
+### Тесты 4.0.5 (`tests/v405-features.test.mjs`, 16 тестов)
 
 | Группа | Что проверяется |
 |--------|-----------------|
@@ -53,6 +72,16 @@ node --test "tests/*.test.mjs"
 восстановлен, добавлен тест реального применения (а не только чистой
 функции порядка). Пересобраны `web-viewer/dist` и `desktop/dist`.
 
+### Дефекты, найденные при ревью 4.0.6
+
+- Асинхронный `AudioContext` после `await getUserMedia()` мог остаться
+  приостановленным на iOS Safari (жест пользователя уже завершён), и
+  обработанная дорожка была бы без звука. Добавлен синхронный
+  `primeMicAudioContext()` в обработчике клика/change до ожидания
+  разрешения; поведение покрыто тестами.
+- CI на 4.0.5 падал на `cargo fmt --check` в четырёх Rust-файлах. Файлы
+  отформатированы, локальная проверка `rustfmt --check` проходит.
+
 ## Rust-тесты
 
 Команда (с MSYS2 binutils в PATH):
@@ -64,17 +93,18 @@ PATH="/c/msys64/mingw64/bin:$PATH" cargo test --locked
 Результат: **12 passed, 0 failed, 1 ignored** (`firewall::tests::live_firewall_status`
 — живая проверка брандмауэра, игнорируется намеренно). Сборка под
 GNU-таргетом выдаёт предупреждение линкера `.rsrc merge failure: multiple
-non-default manifests` — только warning.
+non-default manifests` — только warning. `rustfmt --check` по всем `.rs`
+файлам (`desktop/src-tauri/src`) — OK.
 
 ## Сборки
 
 | Команда | Результат |
 |---------|-----------|
-| `node scripts/build-web.mjs` | OK, 41 файл, 360.4 КБ |
-| `node scripts/build-desktop.mjs` | OK, 47 файлов, 655.9 КБ |
+| `node scripts/build-web.mjs` | OK, 43 файла, 378.5 КБ |
+| `node scripts/build-desktop.mjs` | OK, 48 файлов, 661.9 КБ |
 | `node --check` изменённых JS | OK |
 | `cargo test --locked` | 12 passed, 1 ignored |
-| `npx --no-install tauri build --bundles nsis` | OK, 4 мин 14 с; установщик `KADR_4.0.5_x64-setup.exe` 1 570 854 байт (см. `RELEASE_CHECKLIST.md`) |
+| `npx --no-install tauri build --bundles nsis` | OK, ~1.4 мин (инкрементальная сборка); установщик `KADR_4.0.6_x64-setup.exe` 1 573 043 байта (см. `RELEASE_CHECKLIST.md`) |
 
 ### Важно: окружение Rust
 
@@ -98,6 +128,11 @@ PATH="/c/msys64/mingw64/bin:$PATH" cargo test --locked
 - Согласование VP9/AV1/HEVC между ведущим и зрителем в реальных
   браузерах; поведение при смене кодека во время трансляции.
 - Воспроизведение голоса зрителя с персональной громкостью и mute.
+- Влияние микрофона зрителя на звук трансляции на реальных телефонах
+  (Android Chrome и iOS Safari): живого устройства нет. Для Android вывод
+  основан на коде Chromium (communication mode только при наличии
+  эффектов) и юнит-тестах; для iOS ограничение WebKit 311451 остаётся.
+- Качество шумового гейта и АРУ на реальных микрофонах и устройствах.
 - Аудиоинтеграционный тест `tests/audio-pc.integration.mjs`
   (требует Chromium/Playwright и звуковое устройство).
 - Сетевые сценарии A–F из ТЗ (нужен управляемый канал).

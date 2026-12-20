@@ -1,31 +1,34 @@
-# Чек-лист релиза КАДР 4.0.5
+# Чек-лист релиза КАДР 4.0.6
 
 ## Перед сборкой
 
-- [x] Версия 4.0.5 в `package.json`, `desktop/package.json`,
+- [x] Версия 4.0.6 в `package.json`, `desktop/package.json`,
       `desktop/src-tauri/Cargo.toml`, `desktop/src-tauri/Cargo.lock`,
       `desktop/src-tauri/tauri.conf.json`
 - [x] Идентификатор `dev.kadr.desktop` (параллельно со старым KADR)
 - [x] Ссылки на репозиторий ведут в `mlotov/kadr2`
 - [x] Секретов в репозитории и в установщике нет
-- [x] `node --test "tests/*.test.mjs"` — 185/185
+- [x] `node --test --test-reporter=tap "tests/*.test.mjs"` — 196/196
 - [x] `cargo test --locked` — 12 passed, 1 ignored
-- [x] `node scripts/build-web.mjs` — 41 файл, 360.4 КБ
-- [x] `node scripts/build-desktop.mjs` — 47 файлов, 655.9 КБ
+- [x] `rustfmt --check` по `desktop/src-tauri/src/*.rs` — OK
+- [x] `node scripts/build-web.mjs` — 43 файла, 378.5 КБ
+- [x] `node scripts/build-desktop.mjs` — 48 файлов, 661.9 КБ
 - [x] `node --check` изменённых JS — OK
 
 ## Сборка
 
 - [x] `npx --no-install tauri build --bundles nsis` (Tauri CLI 2.13.0,
-      Rust 1.100.1 GNU, MSYS2 binutils в PATH) — OK, 4 мин 14 с
-- [x] Установщик `KADR_4.0.5_x64-setup.exe` (NSIS, currentUser) —
-      1 570 854 байта
+      Rust 1.100.1 GNU, MSYS2 binutils в PATH) — OK, ~1.4 мин
+      (инкрементальная сборка)
+- [x] Установщик `KADR_4.0.6_x64-setup.exe` (NSIS, currentUser) —
+      1 573 043 байта
 - [x] SHA-256:
-      `fe01a70bde1de0c0b09146fd194d67e5672f1c9fb589eb4b391a9955fd94b1a9`
-- [x] `SHA256SUMS-4.0.5.txt` подготовлен в формате `hash *filename`
+      `2ff57c18798226739ef7e431e90edd817495ab512e9b52573861a5ab0db021f4`
+- [x] `SHA256SUMS-4.0.6.txt` подготовлен в формате `hash *filename`
 - [x] Копия установщика с ASCII-именем совпадает по размеру и SHA-256
       с оригиналом из `bundle/nsis`
 - [x] Authenticode: `NotSigned` (сертификат не предоставлен)
+- [x] VersionInfo файла: 4.0.6; PE-заголовок `MZ`
 
 ## Проверка установщика
 
@@ -34,38 +37,53 @@
 - [ ] Создание комнаты
 - [ ] Подключение Web Viewer в браузере
 - [ ] Передача видео и системного звука
-- [ ] Новые разрешения 540p/900p, FPS 25/50, кодеки
+- [ ] Включение микрофона зрителя на Android/iOS и сравнение звука
+      трансляции до/после (4.0.6)
 - [ ] Остановка трансляции
 - [ ] Повторный запуск
 - [ ] Удаление приложения
 
 Проверка установки не выполнялась: она меняет систему пользователя,
-а второго устройства для сквозной проверки трансляции не было.
-Установщик проверен как корректный NSIS-архив PE32 с версией 4.0.5;
+а второго устройства и телефона для сквозной проверки не было.
+Установщик проверен как корректный NSIS-архив PE с версией 4.0.6;
 размер и SHA-256 совпадают; запуск приложения не проверялся.
 
 ## Публикация
 
-- [x] Commit документации `cd4eb37` и тег `v4.0.5` (на `cd4eb37`)
-- [x] Push в `mlotov/kadr2` (ветка main и тег `v4.0.5`)
-- [x] GitHub Release v4.0.5 (не draft, не prerelease, latest):
-      https://github.com/mlotov/kadr2/releases/tag/v4.0.5
-      с установщиком, `SHA256SUMS-4.0.5.txt` и `CHANGELOG.md`
-- [x] Скачанный с GitHub установщик совпадает по SHA-256 с исходным:
-      `fe01a70bde1de0c0b09146fd194d67e5672f1c9fb589eb4b391a9955fd94b1a9`,
-      1 570 854 байта
-- [x] Ссылка на скачивание проверена:
-      https://github.com/mlotov/kadr2/releases/download/v4.0.5/KADR_4.0.5_x64-setup.exe
-- [x] Старый репозиторий `mlotov/kadr` не изменён
+- [ ] Коммит кода и документации 4.0.6 в `main`
+- [ ] Тег `v4.0.6`
+- [ ] Push в `mlotov/kadr2` (ветка `main` и тег `v4.0.6`)
+- [ ] GitHub Release `v4.0.6` (не draft, не prerelease, latest) с
+      установщиком, `SHA256SUMS-4.0.6.txt` и `CHANGELOG.md`
+- [ ] Скачанный с GitHub установщик совпадает по SHA-256 с исходным
+- [ ] Ссылка на скачивание проверена:
+      https://github.com/mlotov/kadr2/releases/download/v4.0.6/KADR_4.0.6_x64-setup.exe
+- [ ] Старый репозиторий `mlotov/kadr` не изменён
+
+## Публикация Web Viewer и сигнализации
+
+Публикация выполняется автоматически workflow `Deploy Web Viewer` и
+`Deploy Signaling Server` при push в `main` (секреты Cloudflare настроены
+в репозитории). Адреса: https://screen-share-bax.pages.dev и
+https://screen-share-signaling.daglydagly.workers.dev.
+
+- [ ] Workflow `Deploy Web Viewer` завершился успешно после push 4.0.6
+- [ ] Workflow `Deploy Signaling Server` завершился успешно
+- [ ] Опубликованный `viewer.js` содержит код 4.0.6 (`kadr-viewer-mic-audio-v2`,
+      `createSoftwareMicChain`), а не прежнюю сборку
 
 ## Известные ограничения релиза
 
 - Установщик не подписан сертификатом Authenticode: SmartScreen может
   показать предупреждение.
-- Адрес сервера сигнализации по умолчанию не задан: его нужно указать
-  в настройках приложения либо собрать с `SS_SIGNALING_URL`.
-- Новая инфраструктура Cloudflare (`kadr2-signaling`, `kadr2-viewer`) не
-  создана: нет авторизации Cloudflare у владельца.
+- Локальный установщик не содержит адресов сервера по умолчанию: их нужно
+  указать в настройках приложения либо собрать с `SS_SIGNALING_URL` /
+  `SS_VIEWER_URL`.
+- Cloudflare-инфраструктура развёрнута под именами `screen-share` и
+  `screen-share-signaling` (не `kadr2-*`).
 - Portable-версия и MSI не собирались: в проекте настроен только NSIS.
+- На iOS Safari активный микрофон зрителя по-прежнему может ухудшать
+  воспроизведение (ограничение WebKit 311451).
 - Реальная передача между двумя устройствами, 90/120 Гц, кодеки
-  VP9/AV1/HEVC и голос зрителей не проверялись вживую (NOT TESTED).
+  VP9/AV1/HEVC, голос зрителей и микрофон зрителя на Android/iOS
+  не проверялись вживую (NOT TESTED).

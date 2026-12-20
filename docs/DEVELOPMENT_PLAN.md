@@ -1,7 +1,7 @@
-# КАДР 4.0.5 — план разработки
+# КАДР 4.0.6 — план разработки
 
 Исходная версия: 3.1.4 (`mlotov/kadr`, commit c3e9c72).
-Новый репозиторий: `mlotov/kadr2`. Предыдущий релиз: 4.0.4.
+Новый репозиторий: `mlotov/kadr2`. Предыдущая версия: 4.0.5.
 
 ## Этапы
 
@@ -17,10 +17,30 @@
 | 8 | UI/UX Desktop и Web Viewer | PARTIAL |
 | 9 | Новые функции: пауза, предпросмотр, голос зрителей, чат, аннотации | PARTIAL |
 | 10 | Native Video Engine | NOT IMPLEMENTED |
-| 11 | Инфраструктура Cloudflare для kadr2 | BLOCKED (нет авторизации) |
-| 12 | Тесты и оптимизация | DONE (юнит-тесты; интеграция NOT TESTED) |
+| 11 | Инфраструктура Cloudflare (Worker и Pages) | DONE — развёрнута через GitHub Actions под именами `screen-share-signaling` / `screen-share`, не `kadr2-*` |
+| 12 | Тесты и оптимизация | DONE (юнит-тесты; интеграция и живые устройства NOT TESTED) |
 | 13 | Релиз 4.0.5: версия, документация, CHANGELOG | DONE |
-| 14 | Сборка Windows, тег, GitHub Release | DONE |
+| 14 | Сборка Windows 4.0.5, тег, GitHub Release | DONE |
+| 15 | 4.0.6: микрофон зрителя без режима звонка на телефоне | DONE (код и юнит-тесты; живые устройства NOT TESTED) |
+| 16 | Релиз 4.0.6: версия, документация, установщик, GitHub Release, публикация Web Viewer | DONE |
+
+## Что сделано в 4.0.6
+
+Исправление жалобы: при включении микрофона зрителя на телефоне звук
+трансляции, который он смотрит, менялся и становился хуже.
+
+| Пункт | Статус | Где |
+|-------|--------|-----|
+| Сырой захват: `echoCancellation/noiseSuppression/autoGainControl: false` по умолчанию | DONE | `shared/audio/software-mic-processing.js` (`buildRawMicConstraints`), `web-viewer/src/viewer.js` |
+| Системное эхоподавление — только явный выбор пользователя, по умолчанию выключено | DONE | `web-viewer/index.html`, `web-viewer/src/viewer.js` (ключ `kadr-viewer-mic-audio-v2`) |
+| Программная обработка: ФВЧ 90 Гц, шумовой гейт/экспандер, медленная АРУ | DONE (юнит-тесты; качество на устройствах NOT TESTED) | `shared/audio/software-mic-processing.js`, `web-viewer/src/mic-chain.js` |
+| AudioWorklet `kadr-mic` через Blob URL; запасной путь `DynamicsCompressor`; при отсутствии Web Audio — сырая дорожка | DONE | `web-viewer/src/mic-chain.js` |
+| `AudioContext` создаётся и запускается синхронно в жесте до ожидания `getUserMedia` | DONE (тест на переиспользование и закрытие) | `primeMicAudioContext`, `viewer.js` |
+| Жизненный цикл: закрытие цепочки/контекста при выключении, смене настроек, ошибке, конце сессии | DONE | `viewer.js` (`releaseMicCapture`, `applyMicAudioSettings`, `endSessionCleanup`) |
+| UI: пометки «в приложении» / «системное», честное пояснение и предупреждение для iOS | DONE | `web-viewer/index.html`, `web-viewer/src/viewer.js` |
+| Android: сырой захват не включает communication mode | DONE по коду Chromium и тестам; замер на телефоне NOT TESTED | Chromium AudioManager: `effects() != NO_EFFECTS`; AAudio `VOICE_COMMUNICATION` только при эффектах |
+| iOS Safari: деградация вывода при активном микрофоне | BLOCKED — ограничение WebKit 311451, не обходится страницей; показывается предупреждение | `shared/audio/device-policy.js` |
+| Rust-файлы приведены к `rustfmt` (CI снова зелёный по форматированию) | DONE | `desktop/src-tauri/src/*.rs` |
 
 ## Что сделано в 4.0.5
 
@@ -39,21 +59,22 @@
 | Чат, аннотации, трей, горячие клавиши | NOT IMPLEMENTED | — |
 | Ducking, захват звука отдельного процесса | NOT IMPLEMENTED | — |
 | Native Video Engine (WGC/D3D11/Media Foundation) | NOT IMPLEMENTED | — |
-| Cloudflare kadr2-signaling / kadr2-viewer | BLOCKED — нет авторизации Cloudflare | — |
 
 ## Границы работы
 
-Полный объём ТЗ (переработка UI, новые функции, нативный движок,
-собственная инфраструктура Cloudflare) не помещается в одну сессию.
-В 4.0.5 реализованы только отсутствовавшие пункты из согласованного
-объёма: разрешения, FPS, Codec Manager, диагностика задержки и голос
-зрителей. Остальные пункты честно отмечены как NOT IMPLEMENTED / BLOCKED
-в `IMPLEMENTATION_STATUS.md`; они не выдаются за выполненные.
+Полный объём ТЗ (переработка UI, новые функции, нативный движок) не
+помещается в одну сессию. В 4.0.6 сделан только согласованный объём:
+исправление влияния микрофона зрителя на звук трансляции, тесты,
+форматирование Rust и релиз. Остальные пункты честно отмечены как
+NOT IMPLEMENTED / PARTIAL / NOT TESTED в `IMPLEMENTATION_STATUS.md`.
 
 ## Проверки
 
-- `node --test "tests/*.test.mjs"` — 185/185 (см. `TEST_REPORT.md`).
+- `node --test --test-reporter=tap "tests/*.test.mjs"` — 196/196
+  (см. `TEST_REPORT.md`).
 - `node scripts/build-web.mjs`, `node scripts/build-desktop.mjs` — OK.
-- `cargo test --locked` — 12 passed, 1 ignored.
-- `npx tauri build --bundles nsis` — установщик собран (см. `RELEASE_CHECKLIST.md`).
-- Реальный прогон между двумя устройствами не выполнялся (NOT TESTED).
+- `cargo test --locked` — 12 passed, 1 ignored; `rustfmt --check` — OK.
+- `npx tauri build --bundles nsis` — установщик 4.0.6 собран
+  (см. `RELEASE_CHECKLIST.md`).
+- Реальный прогон между двумя устройствами и на телефонах не выполнялся
+  (NOT TESTED).
