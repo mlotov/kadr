@@ -1,4 +1,4 @@
-# Архитектура КАДР 4.0.0
+# Архитектура КАДР 4.0.5
 
 ## Общая схема
 
@@ -7,7 +7,7 @@ Desktop (Tauri 2 + Rust + WebView2)          Web Viewer (браузер)
   захват экрана (getDisplayMedia)              приём RTCPeerConnection
   WASAPI process loopback (Rust)               DataChannel управление
   AudioWorklet + ring buffer                   адаптация качества
-  RTCPeerConnection на каждого зрителя
+  RTCPeerConnection на каждого зрителя         разбор getStats()
         │        │        │
         └────────┴────────┴── P2P (SRTP, DTLS) ──► зрители
                        │
@@ -24,21 +24,30 @@ Desktop (Tauri 2 + Rust + WebView2)          Web Viewer (браузер)
 
 | Модуль | Назначение |
 |--------|------------|
-| `desktop/src/sender.js` | HostSession: комната, сигнализация, PeerConnection, качество |
+| `desktop/src/sender.js` | HostSession: комната, сигнализация, PeerConnection, качество, голос зрителей |
 | `desktop/src/watch.js` | режим «Смотреть» в Desktop |
 | `desktop/src/main.js` | интерфейс Desktop |
+| `desktop/src/rtc-utils.js` | предпочтения кодеков, параметры отправителя, диагностика |
 | `desktop/src/system-audio.js` | нативный системный звук (WASAPI → AudioWorklet) |
+| `desktop/src/mic-mixer.js` | микшер микрофона: громкость, mute, индикатор уровня (4.0.3) |
 | `desktop/src-tauri/src/audio_loopback.rs` | захват системного звука в Rust |
 | `web-viewer/src/viewer.js` | точка входа зрителя |
-| `web-viewer/src/webrtc.js` | ViewerPeer: приём, статистика |
+| `web-viewer/src/webrtc.js` | ViewerPeer: приём, порядок кодеков из offer, статистика |
+| `web-viewer/src/mobile-ui.js` | интерфейс и диагностика Web Viewer |
 | `shared/protocol/adaptive.js` | адаптация качества с гистерезисом |
 | `shared/protocol/control.js` | сообщения DataChannel |
 | `shared/webrtc/outbound-budget.js` | бюджет исходящего видео |
-| `shared/webrtc/stats.js` | расчёты по getStats() (v4.0.0) |
-| `shared/units/bitrate.js` | единицы битрейта (v4.0.0) |
+| `shared/webrtc/sender-params.js` | `setParameters` и проверка принятых значений |
+| `shared/webrtc/stats.js` | расчёты по `getStats()`: потери, время на кадр, `latencyBreakdown` |
+| `shared/webrtc/codecs.js` | применение порядка кодеков к transceiver |
+| `shared/video/codec-manager.js` | Codec Manager: выбор, порядок, fallback, разбор offer (4.0.5) |
+| `shared/video/fps-capability.js` | измерение refresh rate и доступность 90/120 к/с (4.0.5) |
+| `shared/audio/*` | адаптивный буфер, уровни, коррекция часов (4.0.2) |
+| `shared/units/bitrate.js` | единицы битрейта (4.0.0) |
+| `shared/settings/desktop-settings.js` | схема и нормализация настроек Desktop |
 | `shared/constants/index.js` | разрешения, FPS, битрейты, STUN, лимиты |
 
-## Качество видео в 4.0.0
+## Качество видео
 
 1. У каждого зрителя своё RTCPeerConnection и свой профиль.
 2. Потолок соединения считается по его собственному
@@ -52,19 +61,84 @@ Desktop (Tauri 2 + Rust + WebView2)          Web Viewer (браузер)
 6. Статичный источник не считается проблемой: низкий FPS на статике
    не снижает качество.
 
+### Разрешения и FPS (4.0.5)
+
+- Ступени высоты: 2160, 1440, 1080, 900, 720, 540, 480, 360.
+- Масштабирование задаётся через `scaleResolutionDownBy = baseHeight /
+  effHeight`: ширина не навязывается, пропорции источника сохраняются
+  (16:9, 21:9, вертикальные экраны). Подпись «до Ш×В» в списке —
+  ориентир для типичного 16:9, а не требование.
+- Частоты: 15, 24, 25, 30, 50, 60 к/с; лестница адаптации дополнительно
+  знает 90 и 120 (сверху вниз). Автоматический контроллер зрителя
+  ограничен `deviceMaxFps = 60`.
+- `shared/video/fps-capability.js`:
+  - `measureRefreshHz()` измеряет частоту обновления через
+    `requestAnimationFrame` за ~0.5 с;
+  - `fpsAvailable(f, { refreshHz, sourceFps })` требует для 90/120
+    подтверждения и экрана, и источника; при отсутствии данных — false;
+  - `fpsResult(requested, actual)` возвращает честное `shortfall`, если
+    браузер ограничил захват.
+- В Desktop 90/120 добавляются в список только после измерения
+  refresh rate ≥ 90 Гц. Сохранённое экспериментальное значение, не
+  подтверждённое экраном, откатывается на 60 к/с с сообщением.
+
+### Codec Manager (4.0.5)
+
+- `CODEC_CHOICES`: Авто, H.264, VP8, VP9, AV1, HEVC (H.265).
+- Порядок строится по `RTCRtpSender.getCapabilities('video')` /
+  `RTCRtpReceiver.getCapabilities('video')`, без User-Agent.
+- Выбранный кодек идёт первым (если доступен), затем совместимый
+  порядок: H.264 Baseline → прочие H.264 → VP8 → VP9 → AV1 → HEVC →
+  RTX → RED → ULPFEC.
+- `supportsCodec()` и `codecFallbackMessage()` дают честное сообщение
+  при недоступном кодеке.
+- Ведущий применяет порядок в `preferVideoCodec()` до создания offer.
+  Зритель в `preferViewerVideoCodecs(pc, offerSdp)` разбирает
+  `a=rtpmap` из offer и применяет порядок ведущего (отбрасывая
+  недоступное), чтобы не перебивать выбор ведущего.
+- Смена кодека в активной трансляции действует на новые подключения:
+  уже открытые PeerConnection не пересоздают SDP.
+- Наличие кодека в списке браузера не означает аппаратного ускорения.
+
+### Задержка и диагностика (4.0.5)
+
+- Ведущий: `encodeMs` = `1000 * ΔtotalEncodeTime / ΔframesEncoded`.
+- Зритель: `decodeMs` = `perFrameMs(totalDecodeTime, framesDecoded)`,
+  `jitterBufferMs` = `jitterBufferMs(jitterBufferDelay,
+  jitterBufferEmittedCount)` по дельтам между замерами.
+- `latencyBreakdown({ rtt, jitter, encodeMs, decodeMs, jitterBufferMs })`
+  возвращает измеренные компоненты; `e2eMs` всегда `null`, пока нет
+  реального измерения. RTT — время пакета туда и обратно, не сквозная
+  задержка.
+- Desktop показывает фактические и выбранные параметры, кодек
+  (фактический и выбранный), время кодирования кадра. Web Viewer
+  показывает RTT, потери, кодек, путь, jitter, декодирование, jitter-буфер
+  и «Сквозная задержка (оценка): Нет данных».
+
 ## Звук
 
-Системный звук: WASAPI process loopback в Rust (исключает WebView2 и его
-AudioService) → PCM 16 бит / 48 кГц / стерео → Tauri Channel → AudioWorklet
-→ кольцевой буфер с предбуфером и фейдами → MediaStreamTrack → Opus.
-
-Микрофон: отдельный поток, обработка (шумоподавление, эхоподавление, АРУ)
-применяется только к микрофону и никогда к системному звуку.
+- **Системный звук:** WASAPI process loopback в Rust (исключает WebView2
+  и его AudioService) → PCM 16 бит / 48 кГц / стерео → Tauri Channel →
+  AudioWorklet → кольцевой буфер → MediaStreamTrack → Opus. С 4.0.2
+  работают адаптивные режимы буфера (низкая задержка / баланс /
+  устойчивость / авто) и плавная коррекция рассинхронизации часов
+  (±0.5 %). В SDP для системного звука добавляется стерео Opus (4.0.4).
+- **Микрофон ведущего:** отдельный поток; шумоподавление, эхоподавление
+  и АРУ применяются только к микрофону. С 4.0.3 — граф Web Audio с
+  громкостью, mute и индикатором уровня. Голос зрителя в трансляцию не
+  возвращается.
+- **Микрофон зрителя:** воспроизводится только на ПК ведущего. С 4.0.5 у
+  каждого зрителя свои `voiceVolume` и `voiceMuted`; глобальный
+  `setViewerMicEnabled` их не сбрасывает. Настройки не покидают ПК
+  ведущего и на других зрителей не влияют.
 
 ## Ограничения текущей реализации
 
-- Адаптивный аудиобуфер и компенсация clock drift не реализованы:
-  предбуфер фиксирован (80 мс), передискретизация есть.
+- Сквозная задержка (e2e) не измеряется; доступны только компоненты.
+- Смена кодека в уже идущей трансляции не выполняет SDP-реинегосиацию.
+- Адаптация зрителя ограничена 60 к/с; 90/120 к/с — ручной
+  экспериментальный выбор ведущего.
 - Переиспользование одного кодирования между зрителями не гарантируется:
   каждый PeerConnection кодирует сам.
+- Ducking и захват звука отдельного процесса не реализованы.
 - Нативный видеодвижок (WGC/D3D11/Media Foundation) не реализован.
