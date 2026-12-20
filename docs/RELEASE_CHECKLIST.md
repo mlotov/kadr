@@ -46,13 +46,17 @@
 
 ## Публикация
 
-- [ ] Commit документации и тег `v4.0.5`
-- [ ] Push в `mlotov/kadr2` (ветка main)
-- [ ] GitHub Release v4.0.5 (не draft, не prerelease) с установщиком,
-      `SHA256SUMS-4.0.5.txt` и `CHANGELOG.md`
-- [ ] Скачанный с GitHub установщик совпадает по SHA-256 с исходным
-- [ ] Ссылка на скачивание проверена
-- [ ] Старый репозиторий `mlotov/kadr` не изменён
+- [x] Commit документации `cd4eb37` и тег `v4.0.5` (на `cd4eb37`)
+- [x] Push в `mlotov/kadr2` (ветка main и тег `v4.0.5`)
+- [x] GitHub Release v4.0.5 (не draft, не prerelease, latest):
+      https://github.com/mlotov/kadr2/releases/tag/v4.0.5
+      с установщиком, `SHA256SUMS-4.0.5.txt` и `CHANGELOG.md`
+- [x] Скачанный с GitHub установщик совпадает по SHA-256 с исходным:
+      `fe01a70bde1de0c0b09146fd194d67e5672f1c9fb589eb4b391a9955fd94b1a9`,
+      1 570 854 байта
+- [x] Ссылка на скачивание проверена:
+      https://github.com/mlotov/kadr2/releases/download/v4.0.5/KADR_4.0.5_x64-setup.exe
+- [x] Старый репозиторий `mlotov/kadr` не изменён
 
 ## Известные ограничения релиза
 
