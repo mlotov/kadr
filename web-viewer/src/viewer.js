@@ -10,9 +10,9 @@ import { AdaptiveQualityController } from '../shared/protocol/adaptive.js';
 import { QUALITY_FAIL_TEXT } from '../shared/protocol/control.js';
 import { parseInviteLocation, isValidRoomId, isValidToken } from '../shared/protocol/invite.js';
 import { DEFAULT_STUN, ERROR_MESSAGES, RESOLUTIONS, FPS_OPTIONS } from '../shared/constants/index.js';
-import {
-  micProcessingSupport, buildMicConstraints, readMicProcessing, micProcessingStates,
-} from '../shared/webrtc/mic-processing.js';
+import { micProcessingSupport } from '../shared/webrtc/mic-processing.js';
+import { buildRawMicConstraints } from '../shared/audio/software-mic-processing.js';
+import { createSoftwareMicChain, primeMicAudioContext } from './mic-chain.js';
 import { detectMobilePlatform, micDegradationNote } from '../shared/audio/device-policy.js';
 import { relaxedMicConstraints } from '../shared/webrtc/mic-fallback.js';
 
@@ -42,8 +42,10 @@ let freshTimer = 0;
 let freshAttempts = 0;
 let wakeLock = null;
 let hiddenAt = 0;
-let micStream = null;
-let micTrack = null;
+let micStream = null;        // сырой захват getUserMedia (стоп при выключении)
+let micChain = null;         // программная обработка Web Audio (mic-chain.js)
+let micTrack = null;         // дорожка, которая реально уходит ведущему
+let micAudioCtx = null;      // AudioContext, запущенный синхронно в жесте до getUserMedia
 let micOn = false;
 let micBusy = false;
 // Микрофон считается включённым для ведущего только после подтверждения
@@ -51,23 +53,29 @@ let micBusy = false;
 let micConfirmed = false;
 let micConfirmTimer = 0;
 let micWarnTimer = 0;
-let micActual = { noiseSuppression: null, echoCancellation: null, autoGainControl: null, deviceId: '' };
-let micAudioSupport = { noiseSuppression: true, echoCancellation: true, autoGainControl: true };
+// 'worklet' — гейт + АРУ в приложении; 'compressor' — только АРУ; 'raw' — без обработки.
+let micProcessMode = '';
+const micAudioSupport = micProcessingSupport();
 
-const MIC_AUDIO_KEY = 'kadr-viewer-mic-audio-v1';
+/* Настройки обработки микрофона зрителя. Шумоподавление и АРУ всегда
+   программные (в приложении) и не запрашиваются у браузера. Системное
+   эхоподавление браузера по умолчанию ВЫКЛЮЧЕНО: именно оно переключает
+   аудиосессию телефона в режим звонка и ухудшает звук трансляции (тот же
+   приём, что в Discord: свой захват и своя обработка вместо системной).
+   Ключ v2 — чтобы старые сохранённые значения с echoCancellation: true
+   не включили режим звонка незаметно после обновления. */
+const MIC_AUDIO_KEY = 'kadr-viewer-mic-audio-v2';
 
-/* Настройки обработки микрофона зрителя: хранятся локально, по умолчанию
-   все включены. Показываем только то, что поддерживает браузер. */
 function loadMicAudioPrefs() {
-  const out = { noiseSuppression: true, echoCancellation: true, autoGainControl: true };
+  const out = { noiseSuppression: true, autoGainControl: true, echoCancellation: false };
   try {
     const raw = JSON.parse(localStorage.getItem(MIC_AUDIO_KEY) || 'null');
     if (raw && typeof raw === 'object') {
       for (const k of Object.keys(out)) if (typeof raw[k] === 'boolean') out[k] = raw[k];
     }
   } catch { /* приватный режим или повреждённые данные */ }
-  // Неподдерживаемые ограничения не запрашиваем и не показываем.
-  for (const k of Object.keys(out)) if (!micAudioSupport[k]) out[k] = false;
+  // Системное эхоподавление недоступно — не запрашиваем и не показываем.
+  if (!micAudioSupport.echoCancellation) out.echoCancellation = false;
   return out;
 }
 
@@ -75,8 +83,7 @@ function saveMicAudioPrefs() {
   try { localStorage.setItem(MIC_AUDIO_KEY, JSON.stringify(micAudioPrefs)); } catch { /* закрыто */ }
 }
 
-let micAudioPrefs = { noiseSuppression: true, echoCancellation: true, autoGainControl: true };
-micAudioSupport = micProcessingSupport();
+let micAudioPrefs = { noiseSuppression: true, autoGainControl: true, echoCancellation: false };
 micAudioPrefs = loadMicAudioPrefs();
 
 const store = {
@@ -505,15 +512,49 @@ function clearMicTimers() {
   if (micWarnTimer) { clearTimeout(micWarnTimer); micWarnTimer = 0; }
 }
 
+/* Закрывает ещё не переданный в цепочку AudioContext. */
+function releaseMicAudioContext() {
+  const ctx = micAudioCtx;
+  micAudioCtx = null;
+  if (ctx) {
+    try { if (ctx.state !== 'closed' && typeof ctx.close === 'function') ctx.close(); } catch { /* уже */ }
+  }
+}
+
+/* Освобождает захват: цепочку Web Audio, отправляемую дорожку и сырой
+   поток. Сама отправка в PeerConnection отключается отдельно. */
+function releaseMicCapture() {
+  const stream = micStream;
+  const chain = micChain;
+  const sent = micTrack;
+  micStream = null;
+  micChain = null;
+  micTrack = null;
+  micProcessMode = '';
+  releaseMicAudioContext();
+  if (chain) { try { chain.cleanup(); } catch { /* уже */ } }
+  if (sent && (!stream || !stream.getTracks().includes(sent))) {
+    try { sent.stop(); } catch { /* уже */ }
+  }
+  if (stream) {
+    try { stream.getTracks().forEach((t) => { try { t.stop(); } catch { /* уже */ } }); } catch { /* уже */ }
+  }
+}
+
+/* Разовый захват, который не стал текущим (ошибка/откат): останавливаем. */
+function discardMicCapture(stream, chain, sent) {
+  if (chain) { try { chain.cleanup(); } catch { /* уже */ } }
+  if (sent) { try { sent.stop(); } catch { /* уже */ } }
+  if (stream) {
+    try { stream.getTracks().forEach((t) => { try { t.stop(); } catch { /* уже */ } }); } catch { /* уже */ }
+  }
+}
+
 function stopViewerMicLocal() {
   micOn = false;
   micConfirmed = false;
   clearMicTimers();
-  if (micTrack) { try { micTrack.stop(); } catch { /* уже */ } }
-  if (micStream) { try { micStream.getTracks().forEach((t) => { try { t.stop(); } catch { /* уже */ } }); } catch { /* уже */ } }
-  micTrack = null;
-  micStream = null;
-  micActual = { noiseSuppression: null, echoCancellation: null, autoGainControl: null, deviceId: '' };
+  releaseMicCapture();
   if (peer) peer.disableMic().catch(() => {});
   applyMicAudioUi();
 }
@@ -533,21 +574,38 @@ function syncMicUi() {
   ui.setMicState(state);
 }
 
-/* Показывает переключатели только для поддерживаемых браузером
-   ограничений и фактические применённые значения, когда микрофон включён. */
+/* Показывает переключатели обработки и честное пояснение, что именно
+   применяется. Шумоподавление и АРУ — программные (работают всегда, если
+   включены); эхоподавление — системное, только по явному выбору. */
 function applyMicAudioUi() {
-  const sup = micProcessingSupport();
-  for (const k of ['noiseSuppression', 'echoCancellation', 'autoGainControl']) {
-    if (!sup[k]) micAudioPrefs[k] = false;
-  }
+  const browser = micProcessingSupport();
+  const sup = {
+    noiseSuppression: true,
+    autoGainControl: true,
+    echoCancellation: browser.echoCancellation,
+  };
+  if (!sup.echoCancellation) micAudioPrefs.echoCancellation = false;
   let note = '';
   if (micOn) {
-    const st = micProcessingStates(micActual);
-    const word = (v) => (v === 'on' ? 'вкл' : v === 'off' ? 'выкл' : 'не подтверждено');
-    note = `Применено: шумоподавление ${word(st.noiseSuppression)}, эхоподавление ${word(st.echoCancellation)}, АРУ ${word(st.autoGainControl)}.`;
+    const word = (v) => (v ? 'вкл' : 'выкл');
+    if (micProcessMode === 'raw') {
+      note = 'Обработка в приложении недоступна — микрофон отправляется без неё.';
+    } else {
+      note = `Обработка в приложении: шумоподавление ${word(micAudioPrefs.noiseSuppression)}, `
+        + `АРУ ${word(micAudioPrefs.autoGainControl)}.`;
+      if (micProcessMode === 'compressor') {
+        note += ' Шумоподавление в приложении недоступно: работает только фильтр и АРУ.';
+      }
+    }
+    if (micAudioPrefs.echoCancellation) {
+      note += ' Системное эхоподавление браузера включено: на телефоне звук трансляции может уйти в режим звонка.';
+    } else {
+      note += ' Системное эхоподавление браузера выключено: на Android звук трансляции не переключается в режим звонка. Для громкой связи используйте наушники или включите эхоподавление.';
+    }
     if (micFallbackNote) note += ' ' + micFallbackNote;
-    const platformNote = micDegradationNote(detectMobilePlatform(navigator.userAgent, navigator.maxTouchPoints));
-    if (platformNote) note += ' ' + platformNote;
+    const platform = detectMobilePlatform(navigator.userAgent, navigator.maxTouchPoints);
+    if (platform === 'ios') note += ' ' + micDegradationNote('ios');
+    else if (platform === 'android' && micAudioPrefs.echoCancellation) note += ' ' + micDegradationNote('android');
   }
   ui.setMicAudio(micAudioPrefs, sup, note);
 }
@@ -573,11 +631,13 @@ function micConstraintError(name) {
 }
 
 async function openMicStream() {
-  // Обработка и выбранное устройство передаются как есть. Откат не должен
-  // молча включать эхоподавление (на iOS с ним вывод трещит) и не должен
-  // незаметно менять микрофон: это меняет звук трансляции без согласия.
+  // Захват «сырой»: системная обработка браузера не запрашивается (кроме
+  // эхоподавления, если пользователь включил его сам). Иначе Android
+  // переводит звук в режим связи, а iOS — в VoiceProcessingIO, и звук
+  // трансляции деградирует. Обработка — в приложении (prepareMicSend).
+  // Откат не должен молча включать обработку или менять микрофон.
   micFallbackNote = '';
-  const audio = buildMicConstraints(micAudioPrefs);
+  const audio = buildRawMicConstraints({ browserEcho: micAudioPrefs.echoCancellation === true });
   const md = navigator.mediaDevices;
   try {
     return await md.getUserMedia({ audio, video: false });
@@ -600,25 +660,63 @@ async function openMicStream() {
   }
 }
 
+/* Готовит дорожку к отправке: сырой захват прогоняется через программную
+   обработку Web Audio (гейт + АРУ + ФВЧ). Возвращает дорожку, цепочку и
+   режим ('worklet'/'compressor'/'raw'). Если Web Audio недоступен,
+   отправляется сырая дорожка — без выдумок. */
+async function prepareMicSend(stream) {
+  const rawTrack = stream.getAudioTracks()[0];
+  if (!rawTrack) {
+    releaseMicAudioContext();
+    return null;
+  }
+  // Контекст, запущенный в жесте, переходит во владение цепочки
+  // (при неудаче цепочка сама его закроет).
+  const primed = micAudioCtx;
+  micAudioCtx = null;
+  let chain = null;
+  try { chain = await createSoftwareMicChain(stream, micAudioPrefs, globalThis, primed); } catch { chain = null; }
+  if (!chain || !chain.track) {
+    // На случай исключения до передачи контекста в цепочку.
+    if (primed && primed.state !== 'closed') {
+      try { primed.close(); } catch { /* уже */ }
+    }
+    return { track: rawTrack, chain: null, mode: 'raw' };
+  }
+  return { track: chain.track, chain, mode: chain.mode };
+}
+
+/* Открывает новый захват, готовит программную обработку и отправляет
+   дорожку ведущему. При успехе сохраняет состояние; при ошибке всё
+   освобождает. Исключения getUserMedia пробрасывает. */
+async function enableMicWithFreshCapture() {
+  const stream = await openMicStream();
+  const prepared = await prepareMicSend(stream);
+  if (!prepared || !prepared.track) {
+    discardMicCapture(stream, prepared && prepared.chain, null);
+    return false;
+  }
+  let ok = false;
+  if (peer && !peer.closed) {
+    try { ok = await peer.enableMic(prepared.track); } catch { ok = false; }
+  }
+  if (!ok) {
+    discardMicCapture(stream, prepared.chain, prepared.track);
+    return false;
+  }
+  micStream = stream;
+  micChain = prepared.chain;
+  micTrack = prepared.track;
+  micProcessMode = prepared.mode;
+  return true;
+}
+
 /* Повторное открытие микрофона с текущими настройками после неудачной
    смены обработки: голос не должен пропасть. */
 async function reopenMicWithPrefs() {
   if (!micOn || !peer || peer.closed) return;
   try {
-    const stream = await openMicStream();
-    const track = stream.getAudioTracks()[0];
-    if (!track) {
-      stream.getTracks().forEach((t) => { try { t.stop(); } catch { /* уже */ } });
-      return;
-    }
-    const ok = await peer.enableMic(track);
-    if (!ok) {
-      stream.getTracks().forEach((t) => { try { t.stop(); } catch { /* уже */ } });
-      return;
-    }
-    micStream = stream;
-    micTrack = track;
-    micActual = readMicProcessing(track);
+    if (await enableMicWithFreshCapture()) applyMicAudioUi();
   } catch { /* микрофон вернётся при следующем включении */ }
   applyMicAudioUi();
 }
@@ -656,21 +754,15 @@ async function toggleViewerMic() {
   }
   micBusy = true;
   syncMicUi();
+  // Запускаем AudioContext синхронно в жесте, пока не начали ждать
+  // разрешение на микрофон (иначе iOS Safari может его приостановить).
+  releaseMicAudioContext();
+  micAudioCtx = primeMicAudioContext();
   try {
-    const stream = await openMicStream();
-    const track = stream.getAudioTracks()[0];
-    if (!track) {
-      stream.getTracks().forEach((t) => { try { t.stop(); } catch { /* уже */ } });
-      throw Object.assign(new Error('Нет аудиодорожки'), { name: 'NotFoundError' });
-    }
-    const ok = await peer.enableMic(track);
+    const ok = await enableMicWithFreshCapture();
     if (!ok) {
-      stream.getTracks().forEach((t) => { try { t.stop(); } catch { /* уже */ } });
       ui.toast('Не удалось включить микрофон');
     } else {
-      micStream = stream;
-      micTrack = track;
-      micActual = readMicProcessing(track);
       micOn = true;
       micConfirmed = false;
       clearMicTimers();
@@ -687,6 +779,7 @@ async function toggleViewerMic() {
     ui.toast(micErrorText(e));
   } finally {
     micBusy = false;
+    releaseMicAudioContext();
     syncMicUi();
     applyMicAudioUi();
   }
@@ -704,19 +797,12 @@ async function applyMicAudioSettings() {
   // аудиосессию и могут ухудшить воспроизведение. Поэтому старый поток
   // закрывается до открытия нового; при ошибке возвращаем прежние настройки.
   const prevPrefs = { ...micAudioPrefs };
-  if (micStream) micStream.getTracks().forEach((t) => { try { t.stop(); } catch { /* уже */ } });
-  micStream = null;
-  micTrack = null;
+  releaseMicCapture();
+  // Новый контекст — снова синхронно в обработчике изменения флажка.
+  micAudioCtx = primeMicAudioContext();
   try {
-    const stream = await openMicStream();
-    const track = stream.getAudioTracks()[0];
-    if (!track) {
-      stream.getTracks().forEach((t) => { try { t.stop(); } catch { /* уже */ } });
-      throw Object.assign(new Error('Нет аудиодорожки'), { name: 'NotFoundError' });
-    }
-    const ok = await peer.enableMic(track);
+    const ok = await enableMicWithFreshCapture();
     if (!ok) {
-      stream.getTracks().forEach((t) => { try { t.stop(); } catch { /* уже */ } });
       ui.toast('Не удалось применить настройки микрофона');
       // Возвращаем прежний захват, чтобы голос не пропал.
       micAudioPrefs = prevPrefs;
@@ -724,9 +810,6 @@ async function applyMicAudioSettings() {
       await reopenMicWithPrefs();
       return;
     }
-    micStream = stream;
-    micTrack = track;
-    micActual = readMicProcessing(track);
     ui.toast('Настройки обработки микрофона применены');
   } catch (e) {
     micAudioPrefs = prevPrefs;
@@ -735,6 +818,7 @@ async function applyMicAudioSettings() {
     await reopenMicWithPrefs();
   } finally {
     micSettingsBusy = false;
+    releaseMicAudioContext();
     applyMicAudioUi();
   }
 }

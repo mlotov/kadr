@@ -126,9 +126,10 @@
       </div>
       <div class="audio-pick" id="audioPick">
         <div class="audio-pick-title">Обработка микрофона (если вы его включите)</div>
-        <label class="check" id="wrapMicNoise"><input id="micNoiseSuppression" type="checkbox" checked><span>Шумоподавление</span></label>
-        <label class="check" id="wrapMicEcho"><input id="micEchoCancellation" type="checkbox" checked><span>Эхоподавление</span></label>
-        <label class="check" id="wrapMicGain"><input id="micAutoGainControl" type="checkbox" checked><span>Автоматическая громкость</span></label>
+        <p class="hint">Шумоподавление и АРУ работают в приложении и не переключают звук телефона в режим звонка — звук трансляции не меняется. Системное эхоподавление нужно для громкой связи; на телефоне оно может ухудшить звук трансляции, поэтому по умолчанию выключено. Если включаете микрофон без наушников и слышите эхо — включите его.</p>
+        <label class="check" id="wrapMicNoise"><input id="micNoiseSuppression" type="checkbox" checked><span>Шумоподавление (в приложении)</span></label>
+        <label class="check" id="wrapMicGain"><input id="micAutoGainControl" type="checkbox" checked><span>Автоматическая громкость (в приложении)</span></label>
+        <label class="check" id="wrapMicEcho"><input id="micEchoCancellation" type="checkbox"><span>Эхоподавление (системное, может ухудшить звук трансляции на телефоне)</span></label>
         <p class="hint" id="micAudioNote" hidden></p>
       </div>
       <p class="hint">Видео и звук идут напрямую с компьютера отправителя по WebRTC P2P и не записываются на сервере. Если прямое соединение невозможно (строгий файрвол, CGNAT, блокировка UDP), сайт сообщит об этом. Когда телефон блокируется или браузер выгружает вкладку, мобильная система может приостановить воспроизведение — после возврата оно восстанавливается автоматически, когда это позволяет браузер.</p>
